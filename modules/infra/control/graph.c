@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024 Robin Jarry
 
+#include "datapath.h"
 #include "graph.h"
 #include "log.h"
 #include "module.h"
@@ -85,10 +86,12 @@ static struct iface_info_port *find_port(vec struct iface_info_port **ports, uin
 	return port;
 }
 
-static struct gr_graph_conf graph_conf = {
+struct gr_graph_conf graph_conf = {
 	.rx_burst_max = 64,
 	.vector_max = 64,
 };
+
+struct rate_limits *rate_limits;
 
 static int
 worker_graph_new(struct worker *worker, uint8_t index, vec struct iface_info_port **ports) {
@@ -615,7 +618,7 @@ static struct api_out graph_conf_get(const void * /*request*/, struct api_ctx *)
 }
 
 static struct api_out graph_conf_set(const void *request, struct api_ctx *) {
-	const struct gr_graph_conf *req = request;
+	const struct gr_graph_conf_set_req *req = request;
 	vec struct iface_info_port **ports = NULL;
 	struct gr_graph_conf prev = graph_conf;
 	struct iface *iface = NULL;
@@ -628,6 +631,10 @@ static struct api_out graph_conf_set(const void *request, struct api_ctx *) {
 		graph_conf.rx_burst_max = req->rx_burst_max;
 	if (req->vector_max > 0)
 		graph_conf.vector_max = req->vector_max;
+	for (gr_rate_limit_t id = 0; id < GR_RATE_LIMIT_COUNT; id++) {
+		if (req->set_rates & GR_BIT16(id))
+			graph_conf.rates[id] = req->rates[id];
+	}
 
 	if (graph_conf.rx_burst_max == prev.rx_burst_max
 	    && graph_conf.vector_max == prev.vector_max)
@@ -657,6 +664,11 @@ static struct api_out graph_conf_set(const void *request, struct api_ctx *) {
 static void graph_init(struct event_base *) {
 	struct rte_node_register *reg;
 	struct gr_node_info *info;
+
+	// zeroed buckets are refilled to their maximum on first use
+	rate_limits = rte_zmalloc(__func__, sizeof(*rate_limits), RTE_CACHE_LINE_SIZE);
+	if (rate_limits == NULL)
+		ABORT("rte_zmalloc(rate_limits)");
 
 	// register nodes first
 	STAILQ_FOREACH (info, &node_infos, next) {
@@ -704,6 +716,8 @@ static void graph_fini(struct event_base *) {
 	vec_free(base_node_names);
 	strvec_free(rx_node_names);
 	strvec_free(tx_node_names);
+	rte_free(rate_limits);
+	rate_limits = NULL;
 }
 
 static struct module graph_module = {

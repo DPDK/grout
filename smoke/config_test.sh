@@ -43,6 +43,9 @@ grcli route add 2521:112::/64 via id 45
 grcli route add 2521:113::/64 via id 47
 grcli graph config set vector-max 256 rx-burst-max 64
 grcli -j graph config show | jq -e 'select(.vector_max == 256 and .rx_burst_max == 64)'
+grcli graph config set arp-rate 100 ndp-rate 200 icmp-echo-rate 300
+grcli graph config set icmp-input-error-rate 400 icmp-error-rate 500
+grcli -j graph config show | jq -e 'select(.arp_rate == 100 and .ndp_rate == 200 and .icmp_echo_rate == 300 and .icmp_input_error_rate == 400 and .icmp_error_rate == 500)'
 grcli interface set port p0 rxqs 2
 grcli interface set port p1 rxqs 2
 grcli interface set port p2 description "peering link"

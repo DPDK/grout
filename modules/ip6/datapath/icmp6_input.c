@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024 Robin Jarry
 
+#include "datapath.h"
 #include "graph.h"
 #include "icmp6.h"
 #include "ip6.h"
@@ -18,6 +19,7 @@ enum {
 	INVALID,
 	UNSUPPORTED,
 	NO_LOCAL_ADDR,
+	RATE_LIMITED,
 	EDGE_COUNT,
 };
 
@@ -42,8 +44,10 @@ static inline bool icmp6_is_error(uint8_t type) {
 
 static uint16_t
 icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
 	struct ip6_local_mbuf_data *d;
 	struct rte_ipv6_addr tmp_ip;
+	gr_rate_limit_t limit;
 	struct rte_mbuf *mbuf;
 	struct icmp6 *icmp6;
 	rte_edge_t next;
@@ -63,13 +67,71 @@ icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 			next = INVALID;
 			goto next;
 		}
+
+		// Sort the message into its rate limit class before doing any
+		// expensive work, so that a flood of one type cannot starve the
+		// others and unsupported types cost nothing.
+		switch (icmp6->type) {
+		case ICMP6_TYPE_ECHO_REQUEST:
+			limit = GR_RATE_LIMIT_ICMP_ECHO;
+			next = ICMP6_OUTPUT;
+			break;
+		case ICMP6_TYPE_NEIGH_SOLICIT:
+			limit = GR_RATE_LIMIT_NDP;
+			next = NEIGH_SOLICIT;
+			break;
+		case ICMP6_TYPE_NEIGH_ADVERT:
+			limit = GR_RATE_LIMIT_NDP;
+			next = NEIGH_ADVERT;
+			break;
+		case ICMP6_TYPE_ROUTER_SOLICIT:
+			limit = GR_RATE_LIMIT_NDP;
+			next = ROUTER_SOLICIT;
+			break;
+		case ICMP6_TYPE_ROUTER_ADVERT:
+			// Grout does not process router advertisements itself.
+			// Punt them to the control plane so that a routing daemon
+			// (e.g. FRR) running on top of grout can consume them. BGP
+			// unnumbered peering relies on received RAs to discover the
+			// peer link-local next hop; without this the packets would
+			// be dropped as unsupported and the session would never come
+			// up.
+			limit = GR_RATE_LIMIT_NDP;
+			next = DELIVER;
+			break;
+		case ICMP6_TYPE_ECHO_REPLY:
+			limit = GR_RATE_LIMIT_ICMP_ECHO;
+			next = DELIVER;
+			break;
+		case ICMP6_ERR_DEST_UNREACH:
+		case ICMP6_ERR_TTL_EXCEEDED:
+		case ICMP6_ERR_PKT_TOO_BIG:
+		case ICMP6_ERR_PARAM_PROBLEM:
+			limit = GR_RATE_LIMIT_ICMP_INPUT_ERROR;
+			next = DELIVER;
+			break;
+		default:
+			next = UNSUPPORTED;
+			goto next;
+		}
+
+		if (rate_limited(limit, now, hz)) {
+			next = RATE_LIMITED;
+			goto next;
+		}
+
 		if (icmp6_cksum_verify(d, icmp6) < 0) {
 			next = BAD_CHECKSUM;
 			goto next;
 		}
 
-		switch (icmp6->type) {
-		case ICMP6_TYPE_ECHO_REQUEST:
+		if (icmp6_is_error(icmp6->type)
+		    && d->len < GR_ICMP6_HDR_LEN + sizeof(struct rte_ipv6_hdr)) {
+			next = INVALID;
+			goto next;
+		}
+
+		if (icmp6->type == ICMP6_TYPE_ECHO_REQUEST) {
 			if (icmp6->code != 0) {
 				next = INVALID;
 				goto next;
@@ -90,40 +152,6 @@ icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 			}
 			d->dst = d->src;
 			d->src = tmp_ip;
-			next = ICMP6_OUTPUT;
-			break;
-		case ICMP6_TYPE_NEIGH_SOLICIT:
-			next = NEIGH_SOLICIT;
-			break;
-		case ICMP6_TYPE_NEIGH_ADVERT:
-			next = NEIGH_ADVERT;
-			break;
-		case ICMP6_TYPE_ROUTER_SOLICIT:
-			next = ROUTER_SOLICIT;
-			break;
-		case ICMP6_TYPE_ECHO_REPLY:
-		case ICMP6_ERR_DEST_UNREACH:
-		case ICMP6_ERR_TTL_EXCEEDED:
-		case ICMP6_ERR_PKT_TOO_BIG:
-		case ICMP6_ERR_PARAM_PROBLEM:
-			if (icmp6_is_error(icmp6->type)
-			    && d->len < GR_ICMP6_HDR_LEN + sizeof(struct rte_ipv6_hdr)) {
-				next = INVALID;
-				goto next;
-			}
-			// fallthrough
-		case ICMP6_TYPE_ROUTER_ADVERT:
-			// Grout does not process router advertisements itself.
-			// Punt them to the control plane so that a routing daemon
-			// (e.g. FRR) running on top of grout can consume them. BGP
-			// unnumbered peering relies on received RAs to discover the
-			// peer link-local next hop; without this the packets would
-			// be dropped as unsupported and the session would never come
-			// up.
-			next = DELIVER;
-			break;
-		default:
-			next = UNSUPPORTED;
 		}
 next:
 		rte_node_enqueue_x1(graph, node, next, mbuf);
@@ -152,6 +180,7 @@ static struct rte_node_register icmp6_input_node = {
 		[INVALID] = "icmp6_input_invalid",
 		[UNSUPPORTED] = "icmp6_input_unsupported",
 		[NO_LOCAL_ADDR] = "icmp6_input_no_local_addr",
+		[RATE_LIMITED] = "error_rate_limited",
 	},
 };
 
@@ -176,6 +205,9 @@ GR_DROP_REGISTER(icmp6_input_no_local_addr);
 #include <stddef.h>
 
 int gr_rte_log_type;
+struct gr_graph_conf graph_conf;
+static struct rate_limits test_rate_limits;
+struct rate_limits *rate_limits = &test_rate_limits;
 struct log_types log_types = STAILQ_HEAD_INITIALIZER(log_types);
 struct node_infos node_infos = STAILQ_HEAD_INITIALIZER(node_infos);
 mock_func(rte_edge_t, gr_node_attach_parent(const char *, const char *));

@@ -12,13 +12,35 @@
 
 #include <stdio.h>
 
+static const struct {
+	const char *arg; // CLI argument holding the rate
+	const char *field; // name of the rate in the show output
+	gr_rate_limit_t id;
+} rate_limits[] = {
+	{"ARP_RATE", "arp_rate", GR_RATE_LIMIT_ARP},
+	{"NDP_RATE", "ndp_rate", GR_RATE_LIMIT_NDP},
+	{"ICMP_ECHO_RATE", "icmp_echo_rate", GR_RATE_LIMIT_ICMP_ECHO},
+	{"ICMP_INPUT_ERROR_RATE", "icmp_input_error_rate", GR_RATE_LIMIT_ICMP_INPUT_ERROR},
+	{"ICMP_ERROR_RATE", "icmp_error_rate", GR_RATE_LIMIT_ICMP_ERROR},
+	{"ICMP_PMTU_RATE", "icmp_pmtu_rate", GR_RATE_LIMIT_ICMP_PMTU},
+};
+
 static cmd_status_t graph_conf_set(struct gr_api_client *c, const struct ec_pnode *p) {
-	struct gr_graph_conf req = {0};
+	struct gr_graph_conf_set_req req = {0};
 
 	if (arg_u16(p, "VECTOR", &req.vector_max) < 0 && errno != ENOENT)
 		return CMD_ERROR;
 	if (arg_u16(p, "BURST", &req.rx_burst_max) < 0 && errno != ENOENT)
 		return CMD_ERROR;
+
+	for (unsigned i = 0; i < ARRAY_DIM(rate_limits); i++) {
+		gr_rate_limit_t id = rate_limits[i].id;
+
+		if (arg_u16(p, rate_limits[i].arg, &req.rates[id]) == 0)
+			req.set_rates |= GR_BIT16(id);
+		else if (errno != ENOENT)
+			return CMD_ERROR;
+	}
 
 	if (gr_api_client_send_recv(c, GR_GRAPH_CONF_SET, sizeof(req), &req, NULL) < 0)
 		return CMD_ERROR;
@@ -38,6 +60,10 @@ static cmd_status_t graph_conf_show(struct gr_api_client *c, const struct ec_pno
 	struct gr_object *o = gr_object_new(NULL);
 	gr_object_field(o, "vector_max", GR_DISP_INT, "%u", sizes->vector_max);
 	gr_object_field(o, "rx_burst_max", GR_DISP_INT, "%u", sizes->rx_burst_max);
+	for (unsigned i = 0; i < ARRAY_DIM(rate_limits); i++) {
+		uint16_t rate = sizes->rates[rate_limits[i].id];
+		gr_object_field(o, rate_limits[i].field, GR_DISP_INT, "%u", rate);
+	}
 	gr_object_free(o);
 
 	free(resp_ptr);
@@ -76,14 +102,41 @@ static int ctx_init(struct ec_node *root) {
 
 	ret = CLI_COMMAND(
 		CONF_CTX(root),
-		"set (vector-max VECTOR),(rx-burst-max BURST)",
+		"set (vector-max VECTOR),(rx-burst-max BURST),(arp-rate ARP_RATE),"
+		"(ndp-rate NDP_RATE),(icmp-echo-rate ICMP_ECHO_RATE),"
+		"(icmp-input-error-rate ICMP_INPUT_ERROR_RATE),(icmp-error-rate ICMP_ERROR_RATE),"
+		"(icmp-pmtu-rate ICMP_PMTU_RATE)",
 		graph_conf_set,
-		"Configure maximum burst sizes of the packet processing graph.",
+		"Configure packet processing graph parameters.",
 		with_help(
 			"Maximum size of graph vectors.", ec_node_uint("VECTOR", 1, UINT16_MAX, 10)
 		),
 		with_help(
 			"Maximum size of RX queue burst.", ec_node_uint("BURST", 1, UINT16_MAX, 10)
+		),
+		with_help(
+			"Received ARP packets/sec per worker (0 = no limit).",
+			ec_node_uint("ARP_RATE", 0, UINT16_MAX, 10)
+		),
+		with_help(
+			"Received NDP packets/sec per worker (0 = no limit).",
+			ec_node_uint("NDP_RATE", 0, UINT16_MAX, 10)
+		),
+		with_help(
+			"Received ICMP/ICMPv6 echo packets/sec per worker (0 = no limit).",
+			ec_node_uint("ICMP_ECHO_RATE", 0, UINT16_MAX, 10)
+		),
+		with_help(
+			"Received ICMP/ICMPv6 errors/sec per worker (0 = no limit).",
+			ec_node_uint("ICMP_INPUT_ERROR_RATE", 0, UINT16_MAX, 10)
+		),
+		with_help(
+			"Generated ICMP/ICMPv6 errors/sec per worker (0 = no limit).",
+			ec_node_uint("ICMP_ERROR_RATE", 0, UINT16_MAX, 10)
+		),
+		with_help(
+			"Generated ICMP fragmentation needed/sec per worker (0 = no limit).",
+			ec_node_uint("ICMP_PMTU_RATE", 0, UINT16_MAX, 10)
 		)
 	);
 	if (ret < 0)

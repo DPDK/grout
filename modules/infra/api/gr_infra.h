@@ -481,14 +481,31 @@ struct gr_graph_dump_resp {
 
 GR_REQ(GR_GRAPH_DUMP, struct gr_graph_dump_req, struct gr_graph_dump_resp);
 
+// Classes of packets that can be rate limited.
+typedef enum : uint8_t {
+	GR_RATE_LIMIT_ARP, // received ARP requests and replies
+	GR_RATE_LIMIT_NDP, // received NDP solicitations and advertisements
+	GR_RATE_LIMIT_ICMP_ECHO, // received ICMP/ICMPv6 echo requests and replies
+	GR_RATE_LIMIT_ICMP_INPUT_ERROR, // received ICMP/ICMPv6 errors
+	GR_RATE_LIMIT_ICMP_ERROR, // locally generated ICMP/ICMPv6 errors
+	GR_RATE_LIMIT_ICMP_PMTU, // locally generated ICMP fragmentation needed
+	GR_RATE_LIMIT_COUNT,
+} gr_rate_limit_t;
+
 struct gr_graph_conf {
 	uint16_t rx_burst_max; // default 64, max 256
 	uint16_t vector_max; // default 64, max 256
+	uint16_t rates[GR_RATE_LIMIT_COUNT]; // packets/sec per worker, default 0 = no limit
 };
 
 GR_REQ(GR_GRAPH_CONF_GET, struct gr_empty, struct gr_graph_conf);
 
-GR_REQ(GR_GRAPH_CONF_SET, struct gr_graph_conf, struct gr_empty);
+struct gr_graph_conf_set_req {
+	struct gr_graph_conf;
+	uint16_t set_rates; // bitmask of GR_BIT16(gr_rate_limit_t) to update
+};
+
+GR_REQ(GR_GRAPH_CONF_SET, struct gr_graph_conf_set_req, struct gr_empty);
 
 // packet tracing //////////////////////////////////////////////////////////////
 

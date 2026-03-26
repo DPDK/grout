@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024 Christophe Fontaine
 
+#include "datapath.h"
 #include "graph.h"
 #include "icmp6.h"
 #include "ip6.h"
@@ -10,6 +11,7 @@
 #include "mbuf.h"
 
 #include <rte_common.h>
+#include <rte_ip.h>
 
 GR_NODE_CTX_TYPE(ip6_error_ctx, {
 	icmp6_type_t icmp_type;
@@ -22,11 +24,13 @@ enum edges {
 	ICMP_OUTPUT = 0,
 	NO_HEADROOM,
 	NO_IP,
+	RATE_LIMITED,
 	EDGE_COUNT,
 };
 
 static uint16_t
 ip6_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
 	const struct ip6_error_ctx *ctx = ip6_error_ctx(node);
 	struct icmp6_err_dest_unreach *du;
 	struct icmp6_err_ttl_exceeded *te;
@@ -44,6 +48,13 @@ ip6_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 
 		if (gr_mbuf_is_traced(mbuf))
 			gr_mbuf_trace_add(mbuf, node, 0);
+
+		// Charge the budget only once it is certain that an error would be
+		// emitted, so that interfaces which ignore errors cost nothing.
+		if (rate_limited(GR_RATE_LIMIT_ICMP_ERROR, now, hz)) {
+			edge = RATE_LIMITED;
+			goto next;
+		}
 
 		// Get the pointer to the start of the ipv6 header before
 		// prepending any data
@@ -130,6 +141,7 @@ static struct rte_node_register dest_unreach_node = {
 		[ICMP_OUTPUT] = "icmp6_output",
 		[NO_HEADROOM] = "error_no_headroom",
 		[NO_IP] = "error_no_local_ip",
+		[RATE_LIMITED] = "error_rate_limited",
 	},
 	.init = no_route_init,
 };
@@ -142,6 +154,7 @@ static struct rte_node_register ttl_exceeded_node = {
 		[ICMP_OUTPUT] = "icmp6_output",
 		[NO_HEADROOM] = "error_no_headroom",
 		[NO_IP] = "error_no_local_ip",
+		[RATE_LIMITED] = "error_rate_limited",
 	},
 	.init = ttl_exceeded_init,
 };

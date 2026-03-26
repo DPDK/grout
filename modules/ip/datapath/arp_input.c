@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024 Robin Jarry
 
+#include "datapath.h"
 #include "eth.h"
 #include "graph.h"
 #include "mbuf.h"
@@ -14,6 +15,7 @@ enum {
 	OP_REPLY,
 	OP_UNSUPP,
 	PROTO_UNSUPP,
+	RATE_LIMITED,
 	EDGE_COUNT,
 };
 
@@ -21,13 +23,26 @@ static uint16_t
 arp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct rte_arp_hdr *arp, *t;
 	struct rte_mbuf *mbuf;
+	uint16_t granted;
 	rte_edge_t edge;
+
+	granted = rate_limit_grant(GR_RATE_LIMIT_ARP, nb_objs, rte_rdtsc(), rte_get_tsc_hz());
+	if (granted == 0) {
+		rte_node_next_stream_move(graph, node, RATE_LIMITED);
+		return nb_objs;
+	}
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
+		arp = rte_pktmbuf_mtod(mbuf, struct rte_arp_hdr *);
+
+		// Only the first granted packets of the vector fit in the budget.
+		if (i >= granted) {
+			edge = RATE_LIMITED;
+			goto next;
+		}
 
 		// ARP protocol sanity checks.
-		arp = rte_pktmbuf_mtod(mbuf, struct rte_arp_hdr *);
 		if (arp->arp_hardware != RTE_BE16(RTE_ARP_HRD_ETHER)) {
 			edge = PROTO_UNSUPP;
 			goto next;
@@ -73,6 +88,7 @@ static struct rte_node_register node = {
 		[OP_REPLY] = "arp_input_reply",
 		[OP_UNSUPP] = "arp_input_op_unsupp",
 		[PROTO_UNSUPP] = "arp_input_proto_unsupp",
+		[RATE_LIMITED] = "error_rate_limited",
 	},
 };
 
