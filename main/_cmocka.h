@@ -17,6 +17,7 @@
 #define check_expected_uint(parameter) check_expected(parameter)
 #define expect_int_value(function, parameter, value) expect_value(function, parameter, value)
 #define expect_uint_value(function, parameter, value) expect_value(function, parameter, value)
+#define assert_uint_in_range(value, minimum, maximum) assert_in_range(value, minimum, maximum)
 #endif
 
 #define mock_func(type, func, ...)                                                                 \

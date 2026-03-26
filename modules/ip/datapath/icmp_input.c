@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024 Robin Jarry
 
+#include "datapath.h"
 #include "graph.h"
 #include "ip4_datapath.h"
 #include "mbuf.h"
@@ -13,6 +14,7 @@ enum {
 	DELIVER,
 	INVALID,
 	UNSUPPORTED,
+	RATE_LIMITED,
 	EDGE_COUNT,
 };
 
@@ -50,8 +52,10 @@ static inline bool icmp_quoted_datagram_valid(const struct rte_icmp_hdr *icmp, u
 
 static uint16_t
 icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
 	struct ip_local_mbuf_data *ip_data;
 	struct rte_icmp_hdr *icmp;
+	gr_rate_limit_t limit;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
 	uint16_t cksum;
@@ -61,15 +65,53 @@ icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 		mbuf = objs[i];
 		icmp = rte_pktmbuf_mtod(mbuf, struct rte_icmp_hdr *);
 		ip_data = ip_local_mbuf_data(mbuf);
-		cksum = ~rte_raw_cksum(icmp, ip_data->len);
 
-		if (ip_data->len < ICMP_MIN_SIZE || cksum) {
+		if (ip_data->len < ICMP_MIN_SIZE) {
 			edge = INVALID;
 			goto next;
 		}
 
+		// Sort the message into its rate limit class before doing any
+		// expensive work, so that a flood of one type cannot starve the
+		// others and unsupported types cost nothing.
 		switch (icmp->icmp_type) {
 		case RTE_ICMP_TYPE_ECHO_REQUEST:
+			limit = GR_RATE_LIMIT_ICMP_ECHO;
+			edge = OUTPUT;
+			break;
+		case RTE_ICMP_TYPE_ECHO_REPLY:
+			limit = GR_RATE_LIMIT_ICMP_ECHO;
+			edge = DELIVER;
+			break;
+		case RTE_ICMP_TYPE_DEST_UNREACHABLE:
+		case RTE_ICMP_TYPE_TTL_EXCEEDED:
+		case RTE_ICMP_TYPE_PARAM_PROBLEM:
+			limit = GR_RATE_LIMIT_ICMP_INPUT_ERROR;
+			edge = DELIVER;
+			break;
+		default:
+			edge = UNSUPPORTED;
+			goto next;
+		}
+
+		if (rate_limited(limit, now, hz)) {
+			edge = RATE_LIMITED;
+			goto next;
+		}
+
+		cksum = ~rte_raw_cksum(icmp, ip_data->len);
+		if (cksum) {
+			edge = INVALID;
+			goto next;
+		}
+
+		if (icmp_quotes_datagram(icmp->icmp_type)
+		    && !icmp_quoted_datagram_valid(icmp, ip_data->len)) {
+			edge = INVALID;
+			goto next;
+		}
+
+		if (icmp->icmp_type == RTE_ICMP_TYPE_ECHO_REQUEST) {
 			if (icmp->icmp_code != 0) {
 				edge = INVALID;
 				goto next;
@@ -78,21 +120,6 @@ icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 			ip = ip_data->dst;
 			ip_data->dst = ip_data->src;
 			ip_data->src = ip;
-			edge = OUTPUT;
-			break;
-		case RTE_ICMP_TYPE_DEST_UNREACHABLE:
-		case RTE_ICMP_TYPE_TTL_EXCEEDED:
-		case RTE_ICMP_TYPE_PARAM_PROBLEM:
-		case RTE_ICMP_TYPE_ECHO_REPLY:
-			if (icmp_quotes_datagram(icmp->icmp_type)
-			    && !icmp_quoted_datagram_valid(icmp, ip_data->len)) {
-				edge = INVALID;
-				goto next;
-			}
-			edge = DELIVER;
-			break;
-		default:
-			edge = UNSUPPORTED;
 		}
 next:
 		if (gr_mbuf_is_traced(mbuf)) {
@@ -120,6 +147,7 @@ static struct rte_node_register icmp_input_node = {
 		[DELIVER] = "icmp_input_deliver",
 		[INVALID] = "icmp_input_invalid",
 		[UNSUPPORTED] = "icmp_input_unsupported",
+		[RATE_LIMITED] = "error_rate_limited",
 	},
 };
 
@@ -142,6 +170,9 @@ GR_DROP_REGISTER(icmp_input_unsupported);
 #include <stddef.h>
 
 int gr_rte_log_type;
+struct gr_graph_conf graph_conf;
+static struct rate_limits test_rate_limits;
+struct rate_limits *rate_limits = &test_rate_limits;
 struct log_types log_types = STAILQ_HEAD_INITIALIZER(log_types);
 struct node_infos node_infos = STAILQ_HEAD_INITIALIZER(node_infos);
 mock_func(rte_edge_t, gr_node_attach_parent(const char *, const char *));
@@ -266,6 +297,88 @@ static void icmp_input_error_valid(void **) {
 	icmp_input_process(NULL, NULL, &obj, 1);
 }
 
+#define TEST_HZ 1000000
+#define TEST_RATE 1000
+#define TEST_TOKEN_TICKS (TEST_HZ / TEST_RATE)
+
+static void rate_limit_refill(void **) {
+	struct rate_limit_ctx ctx = {0};
+	unsigned taken = 0;
+	uint64_t now;
+
+	// An unlimited bucket grants everything that is asked for.
+	assert_int_equal(
+		rate_limit_grant_bucket(&ctx, 0, RTE_GRAPH_BURST_SIZE, 0, TEST_HZ),
+		RTE_GRAPH_BURST_SIZE
+	);
+
+	assert_int_equal(
+		rate_limit_grant_bucket(&ctx, TEST_RATE, 1, TEST_TOKEN_TICKS - 1, TEST_HZ), 0
+	);
+	assert_int_equal(rate_limit_grant_bucket(&ctx, TEST_RATE, 1, TEST_TOKEN_TICKS, TEST_HZ), 1);
+	assert_int_equal(
+		rate_limit_grant_bucket(&ctx, TEST_RATE, 1, TEST_TOKEN_TICKS + 1, TEST_HZ), 0
+	);
+
+	ctx = (struct rate_limit_ctx) {0};
+	for (now = 0; now <= TEST_HZ; now += TEST_TOKEN_TICKS * 19 / 10) {
+		while (rate_limit_grant_bucket(&ctx, TEST_RATE, 1, now, TEST_HZ))
+			taken++;
+	}
+	assert_uint_in_range(taken, TEST_RATE - 2, TEST_RATE);
+}
+
+static void rate_limit_idle(void **) {
+	struct rate_limit_ctx ctx = {0};
+
+	assert_int_equal(
+		rate_limit_grant_bucket(&ctx, TEST_RATE, 1, 131100ULL * TEST_TOKEN_TICKS, TEST_HZ),
+		1
+	);
+	assert_int_equal(ctx.tokens, TEST_RATE - 1);
+
+	ctx = (struct rate_limit_ctx) {0};
+	assert_int_equal(rate_limit_grant_bucket(&ctx, UINT16_MAX, 1, UINT64_MAX / 2, TEST_HZ), 1);
+	assert_int_equal(ctx.tokens, UINT16_MAX - 1);
+}
+
+// A vector larger than the remaining budget is granted up to that budget only.
+static void rate_limit_vector(void **) {
+	struct rate_limit_ctx ctx = {.tokens = 10};
+
+	assert_int_equal(
+		rate_limit_grant_bucket(&ctx, TEST_RATE, RTE_GRAPH_BURST_SIZE, 0, TEST_HZ), 10
+	);
+	assert_int_equal(ctx.tokens, 0);
+	assert_int_equal(
+		rate_limit_grant_bucket(&ctx, TEST_RATE, RTE_GRAPH_BURST_SIZE, 0, TEST_HZ), 0
+	);
+
+	ctx = (struct rate_limit_ctx) {.tokens = TEST_RATE};
+	assert_int_equal(rate_limit_grant_bucket(&ctx, 10, 1, TEST_HZ / 10, TEST_HZ), 1);
+	assert_int_equal(ctx.tokens, 10 - 1);
+}
+
+// Each class draws from a bucket of its own, in the slot of the running worker.
+static void rate_limit_classes(void **) {
+	RTE_PER_LCORE(_lcore_id) = 0;
+	graph_conf.rates[GR_RATE_LIMIT_ICMP_ECHO] = 1;
+	graph_conf.rates[GR_RATE_LIMIT_ICMP_INPUT_ERROR] = 1;
+
+	assert_false(rate_limited(GR_RATE_LIMIT_ICMP_ECHO, TEST_HZ, TEST_HZ));
+	assert_true(rate_limited(GR_RATE_LIMIT_ICMP_ECHO, TEST_HZ, TEST_HZ));
+	assert_false(rate_limited(GR_RATE_LIMIT_ICMP_INPUT_ERROR, TEST_HZ, TEST_HZ));
+
+	// An unlimited class never consumes anything.
+	assert_int_equal(
+		rate_limit_grant(GR_RATE_LIMIT_ARP, UINT16_MAX, TEST_HZ, TEST_HZ), UINT16_MAX
+	);
+	assert_int_equal(test_rate_limits.lcores[0].buckets[GR_RATE_LIMIT_ARP].last_refill, 0);
+
+	graph_conf = (struct gr_graph_conf) {0};
+	test_rate_limits = (struct rate_limits) {0};
+}
+
 int main(void) {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(icmp_input_too_short),
@@ -274,6 +387,10 @@ int main(void) {
 		cmocka_unit_test(icmp_input_error_too_short),
 		cmocka_unit_test(icmp_input_error_inner_ihl_too_long),
 		cmocka_unit_test(icmp_input_error_valid),
+		cmocka_unit_test(rate_limit_refill),
+		cmocka_unit_test(rate_limit_idle),
+		cmocka_unit_test(rate_limit_vector),
+		cmocka_unit_test(rate_limit_classes),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
