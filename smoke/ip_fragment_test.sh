@@ -52,3 +52,39 @@ ip netns exec n0 ping -i0.01 -c3 -s 1260 -M dont -n 172.16.1.2
 ip netns exec n0 ip route flush cache
 ip netns exec n0 tracepath -n 172.16.1.2 | tee $tmp/tracepath
 grep -qw 'pmtu 1280' $tmp/tracepath || fail "tracepath did not discover the path MTU"
+
+# Test 5: fragmentation needed messages draw from a budget of their own. A
+# flood of other ICMP errors (e.g. the TTL exceeded burst of a traceroute)
+# must not starve path MTU discovery.
+grcli graph config set icmp-error-rate 1 icmp-pmtu-rate 1000
+grcli stats reset
+
+# Keep the generic ICMP error budget drained with TTL exceeded for the whole
+# duration of the path MTU probe below. ping is not usable here, it gives up
+# as soon as the first error comes back.
+ip netns exec n0 python3 -c "
+from scapy.layers.inet import IP, UDP
+from scapy.sendrecv import send
+
+send(IP(dst='172.16.1.2', ttl=1) / UDP(dport=33434), count=1000, inter=0.01, verbose=0)
+" &
+flood_pid=$!
+
+# Probe only once the generic budget is known to be exhausted.
+SECONDS=0
+until grcli -j stats show software brief pattern error_rate_limited |
+	jq -e '.error_rate_limited > 0' >/dev/null
+do
+	[ "$SECONDS" -lt 10 ] || fail "icmp error rate limiting did not drop any packet"
+	sleep 0.1
+done
+
+ip netns exec n0 ip route flush cache
+out=$(ip netns exec n0 ping -c1 -W2 -s 1260 -M do -n 172.16.1.2 2>&1 || true)
+echo "$out"
+echo "$out" | grep -qF 'mtu = 1280' ||
+	fail "fragmentation needed starved by the generic ICMP error budget"
+
+kill_wait $flood_pid 2 || true
+
+grcli graph config set icmp-error-rate 0 icmp-pmtu-rate 0
