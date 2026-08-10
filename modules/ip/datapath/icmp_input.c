@@ -15,6 +15,7 @@ enum {
 	INVALID,
 	UNSUPPORTED,
 	RATE_LIMITED,
+	IGNORED,
 	EDGE_COUNT,
 };
 
@@ -55,6 +56,7 @@ icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
 	struct ip_local_mbuf_data *ip_data;
 	struct rte_icmp_hdr *icmp;
+	const struct iface *iface;
 	gr_rate_limit_t limit;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
@@ -76,6 +78,13 @@ icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 		// others and unsupported types cost nothing.
 		switch (icmp->icmp_type) {
 		case RTE_ICMP_TYPE_ECHO_REQUEST:
+			// Interfaces that ignore pings must not spend any echo token.
+			iface = mbuf_data(mbuf)->iface;
+			assert(iface != NULL);
+			if (iface->flags & GR_IFACE_F_PING_IGNORE) {
+				edge = IGNORED;
+				goto next;
+			}
 			limit = GR_RATE_LIMIT_ICMP_ECHO;
 			edge = OUTPUT;
 			break;
@@ -148,6 +157,7 @@ static struct rte_node_register icmp_input_node = {
 		[INVALID] = "icmp_input_invalid",
 		[UNSUPPORTED] = "icmp_input_unsupported",
 		[RATE_LIMITED] = "error_rate_limited",
+		[IGNORED] = "ping_ignored",
 	},
 };
 
@@ -162,6 +172,7 @@ GR_NODE_REGISTER(icmp_input_info);
 
 GR_DROP_REGISTER(icmp_input_invalid);
 GR_DROP_REGISTER(icmp_input_unsupported);
+GR_DROP_REGISTER(ping_ignored);
 
 #ifdef __GROUT_UNIT_TEST__
 #include "_cmocka.h"
@@ -190,6 +201,8 @@ struct fake_mbuf {
 	uint8_t priv_data[GR_MBUF_PRIV_MAX_SIZE];
 };
 
+static struct iface dummy_iface;
+
 static void fake_mbuf_init(struct fake_mbuf *fm, uint8_t type, uint16_t len) {
 	struct ip_local_mbuf_data *d;
 
@@ -208,6 +221,7 @@ static void fake_mbuf_init(struct fake_mbuf *fm, uint8_t type, uint16_t len) {
 	fm->mbuf.nb_segs = 1;
 
 	d = ip_local_mbuf_data(&fm->mbuf);
+	d->iface = &dummy_iface;
 	d->src = RTE_IPV4(192, 168, 0, 1);
 	d->dst = RTE_IPV4(192, 168, 0, 2);
 	d->len = len;

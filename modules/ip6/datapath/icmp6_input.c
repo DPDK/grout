@@ -20,6 +20,7 @@ enum {
 	UNSUPPORTED,
 	NO_LOCAL_ADDR,
 	RATE_LIMITED,
+	IGNORED,
 	EDGE_COUNT,
 };
 
@@ -47,6 +48,7 @@ icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
 	struct ip6_local_mbuf_data *d;
 	struct rte_ipv6_addr tmp_ip;
+	const struct iface *iface;
 	gr_rate_limit_t limit;
 	struct rte_mbuf *mbuf;
 	struct icmp6 *icmp6;
@@ -73,6 +75,13 @@ icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		// others and unsupported types cost nothing.
 		switch (icmp6->type) {
 		case ICMP6_TYPE_ECHO_REQUEST:
+			// Interfaces that ignore pings must not spend any echo token.
+			iface = mbuf_data(mbuf)->iface;
+			assert(iface != NULL);
+			if (iface->flags & GR_IFACE_F_PING_IGNORE) {
+				next = IGNORED;
+				goto next;
+			}
 			limit = GR_RATE_LIMIT_ICMP_ECHO;
 			next = ICMP6_OUTPUT;
 			break;
@@ -181,6 +190,7 @@ static struct rte_node_register icmp6_input_node = {
 		[UNSUPPORTED] = "icmp6_input_unsupported",
 		[NO_LOCAL_ADDR] = "icmp6_input_no_local_addr",
 		[RATE_LIMITED] = "error_rate_limited",
+		[IGNORED] = "ping_ignored",
 	},
 };
 
@@ -228,6 +238,8 @@ struct fake_mbuf {
 	uint8_t priv_data[GR_MBUF_PRIV_MAX_SIZE];
 };
 
+static struct iface dummy_iface;
+
 static void fake_mbuf_init(struct fake_mbuf *fm, uint8_t type, uint16_t len) {
 	struct ip6_local_mbuf_data *d;
 
@@ -242,6 +254,7 @@ static void fake_mbuf_init(struct fake_mbuf *fm, uint8_t type, uint16_t len) {
 	fm->mbuf.nb_segs = 1;
 
 	d = ip6_local_mbuf_data(&fm->mbuf);
+	d->iface = &dummy_iface;
 	memset(&d->src, 0x11, sizeof(d->src));
 	memset(&d->dst, 0x22, sizeof(d->dst));
 	d->len = len;
