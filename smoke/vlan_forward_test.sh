@@ -26,3 +26,17 @@ done
 
 ip netns exec n0 ping -i0.01 -c3 -n 172.16.1.2
 ip netns exec n1 ping -i0.01 -c3 -n 172.16.0.2
+
+# An unknown tag on a VRF interface without a matching VLAN subinterface must
+# be dropped. Give p0 an address in the tag's subnet so that ignoring the tag
+# would make it reply.
+grcli address add 172.16.44.1/24 iface p0
+ip -n n0 link add v44 link x-p0 type vlan id 44
+ip -n n0 link set v44 up
+ip -n n0 addr add 172.16.44.2/24 dev v44
+grcli stats reset
+if ip netns exec n0 ping -I v44 -c1 -W1 -n 172.16.44.1; then
+	fail "unknown VLAN reached the VRF interface"
+fi
+grcli -j stats show software brief |
+	jq -e '.iface_input_unknown_vlan > 0'
