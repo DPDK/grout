@@ -217,15 +217,26 @@ static void fix_l4_csum(struct rte_mbuf *m) {
 	m->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_GOOD;
 }
 
-uint16_t rx_virtio_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
+// Always inlined with constant flags so that each variant only keeps the
+// branches that it needs.
+static __rte_always_inline uint16_t
+rx_burst(struct rte_graph *graph, struct rte_node *node, const rxtx_flags_t flags) {
 	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
 	const struct rx_node_ctx *ctx = rx_node_ctx(node);
+	const struct iface *iface = ctx->iface;
 	struct iface_mbuf_data *d;
+	struct rte_ether_hdr *eth;
 	struct rte_mbuf *m;
 	uint16_t rx;
 
 	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
+
+	if (flags & RXTX_F_BOND) {
+		iface = get_bond(ctx->iface);
+		if (iface == NULL)
+			return 0;
+	}
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
 	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
@@ -234,362 +245,81 @@ uint16_t rx_virtio_process(struct rte_graph *graph, struct rte_node *node, void 
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
-		d = iface_mbuf_data(m);
-		d->iface = ctx->iface;
+		if (flags & RXTX_F_VLAN_OFFLOAD)
+			rte_prefetch0(rte_pktmbuf_mtod(m, void *));
 
-		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
+		d = iface_mbuf_data(m);
+		d->iface = iface;
+		d->vlan_id = 0;
+
+		// Ports without RSS are virtual devices: they may or may not strip VLAN
+		// headers, so handle both cases here rather than doubling the variants.
+		if ((flags & (RXTX_F_VLAN_OFFLOAD | RXTX_F_SOFT_RSS))
+		    && (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED)) {
 			d->vlan_id = m->vlan_tci & 0xfff;
 			m->ol_flags &= ~RTE_MBUF_F_RX_VLAN_STRIPPED;
-		} else {
-			d->vlan_id = 0;
+		} else if (!(flags & RXTX_F_VLAN_OFFLOAD) || (flags & RXTX_F_BOND)) {
+			eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
+			if (!(flags & RXTX_F_VLAN_OFFLOAD)
+			    && eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_VLAN))
+				d->vlan_id = strip_vlan(m, eth);
+			else if (
+				(flags & RXTX_F_BOND)
+				&& unlikely(eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_SLOW))
+			)
+				d->iface = ctx->iface;
 		}
 
-		fix_l4_csum(m);
-		soft_rss(m);
+		if (flags & RXTX_F_VIRTIO)
+			fix_l4_csum(m);
+		if (flags & RXTX_F_SOFT_RSS)
+			soft_rss(m);
+		if (flags & RXTX_F_BOND)
+			capture_enqueue(ctx->iface, GR_CAPTURE_DIR_IN, m);
 	}
 
-	trace_log(
-		RXTX_F_VIRTIO | RXTX_F_VLAN_OFFLOAD | RXTX_F_SOFT_RSS, ctx->iface, node, mbufs, rx
-	);
+	trace_log(flags, ctx->iface, node, mbufs, rx);
 
 	node->idx = rx;
 	rte_node_next_stream_move(graph, node, IFACE_INPUT);
 
 	return rx;
+}
+
+uint16_t rx_virtio_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
+	return rx_burst(graph, node, RXTX_F_VIRTIO | RXTX_F_VLAN_OFFLOAD | RXTX_F_SOFT_RSS);
 }
 
 uint16_t rx_offload_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
-	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
-	const struct rx_node_ctx *ctx = rx_node_ctx(node);
-	struct iface_mbuf_data *d;
-	struct rte_mbuf *m;
-	uint16_t rx;
-
-	if (!port_is_started(iface_info_port(ctx->iface)))
-		return 0;
-
-	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
-	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
-	if (rx == 0)
-		return 0;
-
-	for (unsigned r = 0; r < rx; r++) {
-		m = mbufs[r];
-		rte_prefetch0(rte_pktmbuf_mtod(m, void *));
-
-		d = iface_mbuf_data(m);
-		d->iface = ctx->iface;
-
-		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
-			d->vlan_id = m->vlan_tci & 0xfff;
-			m->ol_flags &= ~RTE_MBUF_F_RX_VLAN_STRIPPED;
-		} else {
-			d->vlan_id = 0;
-		}
-	}
-
-	trace_log(RXTX_F_VLAN_OFFLOAD, ctx->iface, node, mbufs, rx);
-
-	node->idx = rx;
-	rte_node_next_stream_move(graph, node, IFACE_INPUT);
-
-	return rx;
+	return rx_burst(graph, node, RXTX_F_VLAN_OFFLOAD);
 }
 
 uint16_t rx_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
-	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
-	const struct rx_node_ctx *ctx = rx_node_ctx(node);
-	struct iface_mbuf_data *d;
-	struct rte_ether_hdr *eth;
-	struct rte_mbuf *m;
-	uint16_t rx;
-
-	if (!port_is_started(iface_info_port(ctx->iface)))
-		return 0;
-
-	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
-	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
-	if (rx == 0)
-		return 0;
-
-	for (unsigned r = 0; r < rx; r++) {
-		m = mbufs[r];
-		d = iface_mbuf_data(m);
-		d->iface = ctx->iface;
-
-		eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-		if (eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_VLAN)) {
-			d->vlan_id = strip_vlan(m, eth);
-		} else {
-			d->vlan_id = 0;
-		}
-	}
-
-	trace_log(0, ctx->iface, node, mbufs, rx);
-
-	node->idx = rx;
-	rte_node_next_stream_move(graph, node, IFACE_INPUT);
-
-	return rx;
+	return rx_burst(graph, node, 0);
 }
 
-// Ports without RSS are virtual devices: they may or may not strip VLAN
-// headers, so handle both cases here rather than doubling the variants.
 uint16_t rx_soft_rss_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
-	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
-	const struct rx_node_ctx *ctx = rx_node_ctx(node);
-	struct iface_mbuf_data *d;
-	struct rte_ether_hdr *eth;
-	struct rte_mbuf *m;
-	uint16_t rx;
-
-	if (!port_is_started(iface_info_port(ctx->iface)))
-		return 0;
-
-	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
-	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
-	if (rx == 0)
-		return 0;
-
-	for (unsigned r = 0; r < rx; r++) {
-		m = mbufs[r];
-		d = iface_mbuf_data(m);
-		d->iface = ctx->iface;
-
-		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
-			d->vlan_id = m->vlan_tci & 0xfff;
-			m->ol_flags &= ~RTE_MBUF_F_RX_VLAN_STRIPPED;
-		} else {
-			eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-			if (eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_VLAN))
-				d->vlan_id = strip_vlan(m, eth);
-			else
-				d->vlan_id = 0;
-		}
-
-		soft_rss(m);
-	}
-
-	trace_log(RXTX_F_SOFT_RSS, ctx->iface, node, mbufs, rx);
-
-	node->idx = rx;
-	rte_node_next_stream_move(graph, node, IFACE_INPUT);
-
-	return rx;
+	return rx_burst(graph, node, RXTX_F_SOFT_RSS);
 }
 
 uint16_t rx_bond_virtio_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
-	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
-	const struct rx_node_ctx *ctx = rx_node_ctx(node);
-	const struct rte_ether_hdr *eth;
-	struct iface_mbuf_data *d;
-	const struct iface *iface;
-	struct rte_mbuf *m;
-	uint16_t rx;
-
-	if (!port_is_started(iface_info_port(ctx->iface)))
-		return 0;
-
-	iface = get_bond(ctx->iface);
-	if (iface == NULL)
-		return 0;
-
-	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
-	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
-	if (rx == 0)
-		return 0;
-
-	for (unsigned r = 0; r < rx; r++) {
-		m = mbufs[r];
-		d = iface_mbuf_data(m);
-
-		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
-			d->vlan_id = m->vlan_tci & 0xfff;
-			m->ol_flags &= ~RTE_MBUF_F_RX_VLAN_STRIPPED;
-			d->iface = iface;
-		} else {
-			d->vlan_id = 0;
-			eth = rte_pktmbuf_mtod(m, const struct rte_ether_hdr *);
-			if (unlikely(eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_SLOW)))
-				d->iface = ctx->iface;
-			else
-				d->iface = iface;
-		}
-
-		fix_l4_csum(m);
-		soft_rss(m);
-	}
-
-	trace_log(
-		RXTX_F_VIRTIO | RXTX_F_VLAN_OFFLOAD | RXTX_F_BOND | RXTX_F_SOFT_RSS,
-		ctx->iface,
-		node,
-		mbufs,
-		rx
+	return rx_burst(
+		graph, node, RXTX_F_VIRTIO | RXTX_F_VLAN_OFFLOAD | RXTX_F_BOND | RXTX_F_SOFT_RSS
 	);
-
-	node->idx = rx;
-	rte_node_next_stream_move(graph, node, IFACE_INPUT);
-
-	return rx;
 }
 
 uint16_t
 rx_bond_offload_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
-	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
-	const struct rx_node_ctx *ctx = rx_node_ctx(node);
-	const struct rte_ether_hdr *eth;
-	struct iface_mbuf_data *d;
-	const struct iface *iface;
-	struct rte_mbuf *m;
-	uint16_t rx;
-
-	if (!port_is_started(iface_info_port(ctx->iface)))
-		return 0;
-
-	iface = get_bond(ctx->iface);
-	if (iface == NULL)
-		return 0;
-
-	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
-	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
-	if (rx == 0)
-		return 0;
-
-	for (unsigned r = 0; r < rx; r++) {
-		m = mbufs[r];
-		d = iface_mbuf_data(m);
-
-		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
-			d->vlan_id = m->vlan_tci & 0xfff;
-			m->ol_flags &= ~RTE_MBUF_F_RX_VLAN_STRIPPED;
-			d->iface = iface;
-		} else {
-			d->vlan_id = 0;
-			eth = rte_pktmbuf_mtod(m, const struct rte_ether_hdr *);
-			if (unlikely(eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_SLOW)))
-				d->iface = ctx->iface;
-			else
-				d->iface = iface;
-		}
-		capture_enqueue(ctx->iface, GR_CAPTURE_DIR_IN, m);
-	}
-
-	trace_log(RXTX_F_VLAN_OFFLOAD | RXTX_F_BOND, ctx->iface, node, mbufs, rx);
-
-	node->idx = rx;
-	rte_node_next_stream_move(graph, node, IFACE_INPUT);
-
-	return rx;
+	return rx_burst(graph, node, RXTX_F_VLAN_OFFLOAD | RXTX_F_BOND);
 }
 
 uint16_t rx_bond_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
-	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
-	const struct rx_node_ctx *ctx = rx_node_ctx(node);
-	struct iface_mbuf_data *d;
-	struct rte_ether_hdr *eth;
-	const struct iface *iface;
-	struct rte_mbuf *m;
-	uint16_t rx;
-
-	if (!port_is_started(iface_info_port(ctx->iface)))
-		return 0;
-
-	iface = get_bond(ctx->iface);
-	if (iface == NULL)
-		return 0;
-
-	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
-	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
-	if (rx == 0)
-		return 0;
-
-	for (unsigned r = 0; r < rx; r++) {
-		m = mbufs[r];
-		d = iface_mbuf_data(m);
-		eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-
-		switch (eth->ether_type) {
-		case RTE_BE16(RTE_ETHER_TYPE_VLAN):
-			d->iface = iface;
-			d->vlan_id = strip_vlan(m, eth);
-			break;
-		case RTE_BE16(RTE_ETHER_TYPE_SLOW):
-			d->iface = ctx->iface;
-			d->vlan_id = 0;
-			break;
-		default:
-			d->iface = iface;
-			d->vlan_id = 0;
-		}
-		capture_enqueue(ctx->iface, GR_CAPTURE_DIR_IN, m);
-	}
-
-	trace_log(RXTX_F_BOND, ctx->iface, node, mbufs, rx);
-
-	node->idx = rx;
-	rte_node_next_stream_move(graph, node, IFACE_INPUT);
-
-	return rx;
+	return rx_burst(graph, node, RXTX_F_BOND);
 }
 
 uint16_t
 rx_bond_soft_rss_process(struct rte_graph *graph, struct rte_node *node, void **, uint16_t) {
-	struct rte_mbuf **mbufs = (struct rte_mbuf **)node->objs;
-	const struct rx_node_ctx *ctx = rx_node_ctx(node);
-	struct iface_mbuf_data *d;
-	struct rte_ether_hdr *eth;
-	const struct iface *iface;
-	struct rte_mbuf *m;
-	uint16_t rx;
-
-	if (!port_is_started(iface_info_port(ctx->iface)))
-		return 0;
-
-	iface = get_bond(ctx->iface);
-	if (iface == NULL)
-		return 0;
-
-	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
-	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
-	if (rx == 0)
-		return 0;
-
-	for (unsigned r = 0; r < rx; r++) {
-		m = mbufs[r];
-		d = iface_mbuf_data(m);
-
-		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
-			d->vlan_id = m->vlan_tci & 0xfff;
-			m->ol_flags &= ~RTE_MBUF_F_RX_VLAN_STRIPPED;
-			d->iface = iface;
-		} else {
-			eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-			switch (eth->ether_type) {
-			case RTE_BE16(RTE_ETHER_TYPE_VLAN):
-				d->iface = iface;
-				d->vlan_id = strip_vlan(m, eth);
-				break;
-			case RTE_BE16(RTE_ETHER_TYPE_SLOW):
-				d->iface = ctx->iface;
-				d->vlan_id = 0;
-				break;
-			default:
-				d->iface = iface;
-				d->vlan_id = 0;
-			}
-		}
-
-		soft_rss(m);
-		capture_enqueue(ctx->iface, GR_CAPTURE_DIR_IN, m);
-	}
-
-	trace_log(RXTX_F_BOND | RXTX_F_SOFT_RSS, ctx->iface, node, mbufs, rx);
-
-	node->idx = rx;
-	rte_node_next_stream_move(graph, node, IFACE_INPUT);
-
-	return rx;
+	return rx_burst(graph, node, RXTX_F_BOND | RXTX_F_SOFT_RSS);
 }
 
 static void *lcore_cb_handle;
