@@ -38,3 +38,9 @@ if not get_option('grtcpdump').disabled()
     install_dir: get_option('datadir') / 'bash-completion/completions',
   )
 endif
+
+install_data(
+  files('dhcpcd-hook', 'odhcp6c-script', 'udhcpc-script'),
+  install_dir: get_option('libexecdir') / 'grout',
+  install_mode: 'rwxr-xr-x',
+)
