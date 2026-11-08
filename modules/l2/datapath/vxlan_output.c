@@ -94,6 +94,8 @@ static uint16_t vxlan_output_process(
 			vh4->ip.dst_addr = d->vtep.ipv4;
 			vh4->ip.total_length = rte_cpu_to_be_16(len + sizeof(*vh4));
 			vh4->ip.hdr_checksum = rte_ipv4_cksum(&vh4->ip);
+			if (vxlan->flags & GR_VXLAN_F_UDP_CKSUM)
+				vh4->udp.dgram_cksum = rte_ipv4_udptcp_cksum(&vh4->ip, &vh4->udp);
 
 			edge = IP_OUTPUT;
 			break;
@@ -118,7 +120,8 @@ static uint16_t vxlan_output_process(
 			);
 			vh6->ip.dst_addr = d->vtep.ipv6;
 			vh6->ip.payload_len = vh6->udp.dgram_len;
-			vh6->udp.dgram_cksum = rte_ipv6_udptcp_cksum(&vh6->ip, &vh6->udp);
+			if (vxlan->flags & GR_VXLAN_F_UDP_CKSUM)
+				vh6->udp.dgram_cksum = rte_ipv6_udptcp_cksum(&vh6->ip, &vh6->udp);
 
 			edge = IP6_OUTPUT;
 			break;
