@@ -214,6 +214,9 @@ fail:
 }
 
 int nexthop_config_set(const struct gr_nexthop_config *c) {
+	uint32_t lifetime_unreachable = nh_conf.lifetime_unreachable_sec;
+	uint32_t lifetime_reachable = nh_conf.lifetime_reachable_sec;
+
 	if (nexthop_config_allocate(c) < 0)
 		return -errno;
 
@@ -227,6 +230,11 @@ int nexthop_config_set(const struct gr_nexthop_config *c) {
 		nh_conf.max_ucast_probes = c->max_ucast_probes;
 	if (c->max_bcast_probes != 0)
 		nh_conf.max_bcast_probes = c->max_bcast_probes;
+
+	// Ageing deadlines depend on the lifetimes, recompute them if they changed.
+	if (nh_conf.lifetime_reachable_sec != lifetime_reachable
+	    || nh_conf.lifetime_unreachable_sec != lifetime_unreachable)
+		nexthop_l3_ageing_rearm_all();
 
 	return 0;
 }
