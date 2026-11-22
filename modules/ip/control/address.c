@@ -373,8 +373,7 @@ int addr4_delete(uint16_t iface_id, ip4_addr_t ip, uint16_t prefixlen) {
 
 	addr4_clear_exposed(nh);
 	nexthop_routes_cleanup(nh, true);
-	while (nh->ref_count > 0)
-		nexthop_decref(nh);
+	nexthop_force_destroy(nh);
 
 	vec_del(addrs->nh, i);
 	if (vec_len(addrs->nh) == 0) {

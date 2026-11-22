@@ -71,8 +71,7 @@ static struct api_out nh_del(const void *request, struct api_ctx *) {
 	// The nexthop *may* still have one ref_count when it has been created
 	// manually from the API (see nh_add()). Implicit nexthops created when
 	// creating a gateway route will not have that extra ref_count.
-	while (nh->ref_count > 0)
-		nexthop_decref(nh);
+	nexthop_force_destroy(nh);
 
 	return api_out(0, 0, NULL);
 }
@@ -143,8 +142,7 @@ static struct api_out nh_flush(const void *request, struct api_ctx *) {
 				continue;
 		}
 		nexthop_routes_cleanup(nh, true);
-		while (nh->ref_count > 0)
-			nexthop_decref(nh);
+		nexthop_force_destroy(nh);
 	}
 
 	return api_out(0, 0, NULL);

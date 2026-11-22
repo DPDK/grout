@@ -203,7 +203,7 @@ static void remove_l3_ref_cb(struct nexthop *nh, void *deleted) {
 		priv->l3_nh = NULL;
 }
 
-static void srv6_local_remove_references(struct nexthop *nh) {
+static void srv6_local_unindex(struct nexthop *nh) {
 	if (nh->type == GR_NH_T_SR6_LOCAL) {
 		struct nexthop_info_srv6_local *priv = nexthop_info_srv6_local(nh);
 		struct srv6_local_key key;
@@ -211,6 +211,9 @@ static void srv6_local_remove_references(struct nexthop *nh) {
 		set_srv6_local_key(&key, nh->iface_id, &priv->base);
 		rte_hash_del_key(srv6_local_hash, &key);
 	}
+}
+
+static void srv6_local_remove_referrers(struct nexthop *nh) {
 	nexthop_iter(remove_l3_ref_cb, nh);
 }
 
@@ -226,7 +229,8 @@ static struct nexthop_type_ops nh_ops = {
 	.lookup = srv6_local_nh_lookup,
 	.import_info = srv6_local_nh_import_info,
 	.to_api = srv6_local_nh_to_api,
-	.remove_references = srv6_local_remove_references,
+	.unindex = srv6_local_unindex,
+	.remove_referrers = srv6_local_remove_referrers,
 	.free = srv6_local_nh_free,
 };
 

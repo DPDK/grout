@@ -490,8 +490,7 @@ static void nh_cleanup_interface_cb(struct nexthop *nh, void *priv) {
 				return; // addresses are cleaned per address family
 		}
 		nexthop_routes_cleanup(nh, !gr_config.skip_route_events_on_iface_down);
-		while (nh->ref_count)
-			nexthop_decref(nh);
+		nexthop_force_destroy(nh);
 	}
 }
 
@@ -528,8 +527,8 @@ void nexthop_destroy(struct nexthop *nh) {
 
 	gr_nh_type_t t;
 	nexthop_type_ops_foreach (t, ops) {
-		if (ops->remove_references != NULL)
-			ops->remove_references(nh);
+		if (ops->unindex != NULL)
+			ops->unindex(nh);
 	}
 	nexthop_id_put(nh);
 
@@ -547,6 +546,21 @@ void nexthop_destroy(struct nexthop *nh) {
 	if (ops != NULL && ops->free != NULL)
 		ops->free(nh);
 	rte_mempool_put(pool, nh);
+}
+
+void nexthop_force_destroy(struct nexthop *nh) {
+	const struct nexthop_type_ops *ops;
+	gr_nh_type_t t;
+
+	// Other nexthops may hold references on this one. Clear them so that
+	// the loop below can bring the refcount down to zero without leaving
+	// dangling pointers behind.
+	nexthop_type_ops_foreach (t, ops) {
+		if (ops->remove_referrers != NULL)
+			ops->remove_referrers(nh);
+	}
+	while (nh->ref_count > 0)
+		nexthop_decref(nh);
 }
 
 void nexthop_decref(struct nexthop *nh) {

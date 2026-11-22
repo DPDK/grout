@@ -131,7 +131,7 @@ static void remove_group_member_cb(struct nexthop *nh, void *deleted) {
 	}
 }
 
-static void group_remove_references(struct nexthop *nh) {
+static void group_remove_referrers(struct nexthop *nh) {
 	nexthop_iter(remove_group_member_cb, nh);
 }
 
@@ -269,7 +269,7 @@ static struct gr_nexthop *group_to_api(const struct nexthop *nh, size_t *len) {
 
 static struct nexthop_type_ops group_nh_ops = {
 	.equal = group_equal,
-	.remove_references = group_remove_references,
+	.remove_referrers = group_remove_referrers,
 	.free = group_free,
 	.import_info = group_import_info,
 	.to_api = group_to_api,

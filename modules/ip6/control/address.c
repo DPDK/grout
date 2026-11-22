@@ -534,8 +534,7 @@ int addr6_delete(uint16_t iface_id, const struct rte_ipv6_addr *ip, uint8_t pref
 
 	addr6_clear_exposed(nh);
 	nexthop_routes_cleanup(nh, true);
-	while (nh->ref_count > 0)
-		nexthop_decref(nh);
+	nexthop_force_destroy(nh);
 
 	// shift the remaining addresses
 	vec_del(addrs->nh, i);

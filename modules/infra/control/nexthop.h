@@ -196,6 +196,10 @@ static inline void nexthop_route_decref(struct nexthop *nh) {
 // Return the nexthop to the global pool regardless of its refcount.
 void nexthop_destroy(struct nexthop *);
 
+// Destroy a nexthop even though it may still be referenced: clear the
+// references held by other nexthops, then release all the remaining ones.
+void nexthop_force_destroy(struct nexthop *);
+
 // Callback for nh_iter().
 typedef void (*nh_iter_cb_t)(struct nexthop *nh, void *priv);
 
@@ -230,7 +234,13 @@ struct nexthop_type_ops {
 	int (*reconfig)(const struct gr_nexthop_config *);
 	struct nexthop *(*lookup)(const struct gr_nexthop_base *, const void *info);
 	// Callback that will be invoked the nexthop refcount reaches zero.
-	void (*remove_references)(struct nexthop *);
+	// Must remove the nexthop from the type specific lookup structures.
+	void (*unindex)(struct nexthop *);
+	// Callback invoked by nexthop_force_destroy(). Must clear the references
+	// that other nexthops of this type hold on this one. Such references are
+	// counted in ref_count: a referenced nexthop can never reach a zero
+	// refcount by itself, only a forced destroy can get rid of it.
+	void (*remove_referrers)(struct nexthop *);
 	void (*free)(struct nexthop *);
 	bool (*equal)(const struct nexthop *, const struct nexthop *);
 	// Copy public info structure to internal info structure.
