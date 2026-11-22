@@ -179,7 +179,7 @@ void nexthop_routes_cleanup_iface(uint16_t iface_id, bool notify) {
 	}
 }
 
-static void l3_remove_references(struct nexthop *nh) {
+static void l3_unindex(struct nexthop *nh) {
 	if (nh->type == GR_NH_T_L3) {
 		struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
 
@@ -350,7 +350,7 @@ static void l3_free(struct nexthop *nh) {
 static struct nexthop_type_ops l3_nh_ops = {
 	.reconfig = l3_reconfig,
 	.lookup = l3_lookup,
-	.remove_references = l3_remove_references,
+	.unindex = l3_unindex,
 	.free = l3_free,
 	.equal = l3_equal,
 	.import_info = l3_import_info,
