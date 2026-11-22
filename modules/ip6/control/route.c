@@ -363,9 +363,9 @@ static int rib6_insert_or_replace(
 		);
 	}
 
-	nexthop_incref(nh);
+	nexthop_route_incref(nh);
 	if (existing)
-		nexthop_decref(existing);
+		nexthop_route_decref(existing);
 
 	return 0;
 }
@@ -436,7 +436,7 @@ int rib6_delete(
 	assert(route_prefixlens[vrf_id][prefixlen] > 0);
 	route_prefixlens[vrf_id][prefixlen]--;
 
-	nexthop_decref(nh);
+	nexthop_route_decref(nh);
 
 	return 0;
 }
@@ -725,22 +725,68 @@ static void rib6_cleanup_run(struct rib6_cleanup_ctx *ctx, bool notify) {
 	vec_free(ctx->entries);
 }
 
-void rib6_cleanup(struct nexthop *nh, bool notify) {
+// L3 nexthops own an implicit /128 route whose destination is the nexthop
+// address itself. There is no need to look for it in the whole RIB.
+//
+// Beware: deleting that route drops a reference and may destroy the nexthop.
+static bool rib6_delete_host_route(struct nexthop *nh, bool internal_only, bool notify) {
+	struct rte_fib6 *fib = get_fib6(nh->vrf_id);
+	const struct rte_ipv6_addr *scoped_ip;
+	const struct nexthop_info_l3 *l3;
+	struct rte_ipv6_addr ip, tmp;
+	struct rte_rib6_node *rn;
+	uint16_t iface_id;
+	uintptr_t nh_id;
+
+	if (nh->type != GR_NH_T_L3 || fib == NULL)
+		return false;
+
+	l3 = nexthop_info_l3(nh);
+	if (l3->af != GR_AF_IP6)
+		return false;
+
+	ip = l3->ipv6;
+	iface_id = nh->iface_id;
+	scoped_ip = addr6_linklocal_scope(&ip, &tmp, iface_id);
+	rn = rte_rib6_lookup_exact(rte_fib6_get_rib(fib), scoped_ip, RTE_IPV6_MAX_DEPTH);
+	if (rn == NULL)
+		return false;
+
+	// The /128 may have been installed by someone else for another
+	// nexthop. Only an exact match is known to be ours.
+	rte_rib6_get_nh(rn, &nh_id);
+	if (nh_id_to_ptr(nh_id) != nh)
+		return false;
+
+	if (internal_only && *(gr_nh_origin_t *)rte_rib6_get_ext(rn) != GR_NH_ORIGIN_INTERNAL)
+		return false;
+
+	return rib6_delete(nh->vrf_id, iface_id, &ip, RTE_IPV6_MAX_DEPTH, nh->type, notify) == 0;
+}
+
+static void rib6_cleanup_nh(struct nexthop *nh, bool internal_only, bool notify) {
+	uint32_t remaining = nh->route_count;
+
+	// Sample route_count before: nh may be freed by the deletion below.
+	if (rib6_delete_host_route(nh, internal_only, notify))
+		remaining--;
+	if (remaining == 0)
+		return;
+
 	struct rib6_cleanup_ctx ctx = {
 		.nh = nh,
 		.iface_id = GR_IFACE_ID_UNDEF,
-		.entries = NULL,
+		.internal_only = internal_only,
 	};
 	rib6_cleanup_run(&ctx, notify);
 }
 
+void rib6_cleanup(struct nexthop *nh, bool notify) {
+	rib6_cleanup_nh(nh, false, notify);
+}
+
 void rib6_cleanup_learned(struct nexthop *nh) {
-	struct rib6_cleanup_ctx ctx = {
-		.nh = nh,
-		.iface_id = GR_IFACE_ID_UNDEF,
-		.internal_only = true,
-	};
-	rib6_cleanup_run(&ctx, false);
+	rib6_cleanup_nh(nh, true, false);
 }
 
 void rib6_cleanup_iface(uint16_t iface_id, bool notify) {
@@ -883,7 +929,7 @@ static int fib6_migrate_cb(
 					}
 				);
 			}
-			nexthop_decref((struct nexthop *)nh);
+			nexthop_route_decref((struct nexthop *)nh);
 		}
 		return 0;
 	}
