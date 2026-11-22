@@ -325,9 +325,9 @@ static int rib4_insert_or_replace(
 		);
 	}
 
-	nexthop_incref(nh);
+	nexthop_route_incref(nh);
 	if (existing)
-		nexthop_decref(existing);
+		nexthop_route_decref(existing);
 
 	return 0;
 }
@@ -393,7 +393,7 @@ int rib4_delete(
 	assert(route_prefixlens[vrf_id][prefixlen] > 0);
 	route_prefixlens[vrf_id][prefixlen]--;
 
-	nexthop_decref(nh);
+	nexthop_route_decref(nh);
 
 	return 0;
 }
@@ -666,22 +666,64 @@ static void rib4_cleanup_run(struct rib4_cleanup_ctx *ctx, bool notify) {
 	vec_free(ctx->entries);
 }
 
-void rib4_cleanup(struct nexthop *nh, bool notify) {
+// L3 nexthops own an implicit /32 route whose destination is the nexthop
+// address itself. There is no need to look for it in the whole RIB.
+//
+// Beware: deleting that route drops a reference and may destroy the nexthop.
+static bool rib4_delete_host_route(struct nexthop *nh, bool internal_only, bool notify) {
+	struct rte_fib *fib = get_fib(nh->vrf_id);
+	const struct nexthop_info_l3 *l3;
+	struct rte_rib_node *rn;
+	uintptr_t nh_id;
+	ip4_addr_t ip;
+
+	if (nh->type != GR_NH_T_L3 || fib == NULL)
+		return false;
+
+	l3 = nexthop_info_l3(nh);
+	if (l3->af != GR_AF_IP4)
+		return false;
+
+	ip = l3->ipv4;
+	rn = rte_rib_lookup_exact(rte_fib_get_rib(fib), rte_be_to_cpu_32(ip), 32);
+	if (rn == NULL)
+		return false;
+
+	// The /32 may have been installed by someone else for another nexthop.
+	// Only an exact match is known to be ours.
+	rte_rib_get_nh(rn, &nh_id);
+	if (nh_id_to_ptr(nh_id) != nh)
+		return false;
+
+	if (internal_only && *(gr_nh_origin_t *)rte_rib_get_ext(rn) != GR_NH_ORIGIN_INTERNAL)
+		return false;
+
+	return rib4_delete(nh->vrf_id, ip, 32, nh->type, notify) == 0;
+}
+
+static void rib4_cleanup_nh(struct nexthop *nh, bool internal_only, bool notify) {
+	uint32_t remaining = nh->route_count;
+
+	// Sample route_count before: nh may be freed by the deletion below.
+	if (rib4_delete_host_route(nh, internal_only, notify))
+		remaining--;
+	if (remaining == 0)
+		return;
+
 	struct rib4_cleanup_ctx ctx = {
 		.nh = nh,
 		.iface_id = GR_IFACE_ID_UNDEF,
-		.entries = NULL,
+		.internal_only = internal_only,
 	};
 	rib4_cleanup_run(&ctx, notify);
 }
 
+void rib4_cleanup(struct nexthop *nh, bool notify) {
+	rib4_cleanup_nh(nh, false, notify);
+}
+
 void rib4_cleanup_learned(struct nexthop *nh) {
-	struct rib4_cleanup_ctx ctx = {
-		.nh = nh,
-		.iface_id = GR_IFACE_ID_UNDEF,
-		.internal_only = true,
-	};
-	rib4_cleanup_run(&ctx, false);
+	rib4_cleanup_nh(nh, true, false);
 }
 
 void rib4_cleanup_iface(uint16_t iface_id, bool notify) {
@@ -830,7 +872,7 @@ static int fib4_migrate_cb(
 					}
 				);
 			}
-			nexthop_decref((struct nexthop *)nh);
+			nexthop_route_decref((struct nexthop *)nh);
 		}
 		return 0;
 	}
