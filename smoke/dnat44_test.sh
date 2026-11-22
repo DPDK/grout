@@ -27,3 +27,8 @@ ip netns exec n0 ping -i0.01 -c3 -n 172.16.0.99
 
 grcli dnat44 show
 grcli nexthop show type dnat
+
+# both the rule nexthop and the internal nexthop that answers ARP requests for
+# the matched address must be deleted along with the interface
+grcli interface del p0
+grcli -j dnat44 show | jq -e 'length == 0' || fail "dnat44 rule still present"

@@ -30,7 +30,7 @@ static bool dnat44_nh_equal(const struct nexthop *a, const struct nexthop *b) {
 	return ad->match == bd->match && ad->replace == bd->replace;
 }
 
-static void dnat44_nh_remove_references(struct nexthop *nh) {
+static void dnat44_nh_unindex(struct nexthop *nh) {
 	if (nh->type == GR_NH_T_DNAT) {
 		struct nexthop_info_dnat *dnat = nexthop_info_dnat(nh);
 		struct iface *iface = iface_from_id(nh->iface_id);
@@ -43,8 +43,20 @@ static void dnat44_nh_remove_references(struct nexthop *nh) {
 static void dnat44_nh_free(struct nexthop *nh) {
 	struct nexthop_info_dnat *dnat = nexthop_info_dnat(nh);
 	if (dnat->arp)
-		nexthop_decref(dnat->arp);
+		nexthop_nh_decref(dnat->arp);
 	dnat->arp = NULL;
+}
+
+static void remove_arp_ref_cb(struct nexthop *nh, void *deleted) {
+	if (nh->type != GR_NH_T_DNAT)
+		return;
+	struct nexthop_info_dnat *dnat = nexthop_info_dnat(nh);
+	if (dnat->arp == deleted)
+		dnat->arp = NULL;
+}
+
+static void dnat44_remove_referrers(struct nexthop *nh) {
+	nexthop_iter(remove_arp_ref_cb, nh);
 }
 
 static int dnat44_nh_import_info(struct nexthop *nh, const void *info) {
@@ -92,9 +104,10 @@ static int dnat44_nh_import_info(struct nexthop *nh, const void *info) {
 	priv->base = *pub;
 	if (arp != NULL) {
 		struct nexthop *old_arp = priv->arp;
+		arp->nh_count++; // reuse the creation reference
 		priv->arp = arp;
 		if (old_arp != NULL)
-			nexthop_decref(old_arp);
+			nexthop_nh_decref(old_arp);
 	}
 
 	// Delete old policy if any.
@@ -227,7 +240,8 @@ static struct api_out dnat44_list(const void *request, struct api_ctx *ctx) {
 static struct nexthop_type_ops nh_ops = {
 	.lookup = dnat44_nh_lookup,
 	.equal = dnat44_nh_equal,
-	.remove_references = dnat44_nh_remove_references,
+	.unindex = dnat44_nh_unindex,
+	.remove_referrers = dnat44_remove_referrers,
 	.free = dnat44_nh_free,
 	.import_info = dnat44_nh_import_info,
 	.to_api = dnat44_nh_to_api,
