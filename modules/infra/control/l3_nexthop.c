@@ -348,6 +348,7 @@ static void l3_free(struct nexthop *nh) {
 }
 
 static struct nexthop_type_ops l3_nh_ops = {
+	.stats = true,
 	.reconfig = l3_reconfig,
 	.lookup = l3_lookup,
 	.unindex = l3_unindex,
