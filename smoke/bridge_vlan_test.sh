@@ -24,7 +24,7 @@ for kind in port bond; do
 	move_to_netns x-$wire $wire
 	ip -n $wire addr add 172.16.0.1/24 dev x-$wire
 	for vid in 42 43; do
-		grcli interface add vlan ${kind}v$vid parent $parent vlan_id $vid domain ${kind}br$vid
+		grcli interface add vlan ${kind}v$vid parent $parent vlan-id $vid domain ${kind}br$vid
 		ip -n $wire link add v$vid link x-$wire type vlan id $vid
 		ip -n $wire link set v$vid up
 		ip -n $wire addr add 172.16.$vid.1/24 dev v$vid
