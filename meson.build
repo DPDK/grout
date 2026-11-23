@@ -89,6 +89,7 @@ dpdk_libs = [
   'graph',
   'gso',
   'hash',
+  'ip_frag',
   'pcapng',
   'rib',
   'security',
