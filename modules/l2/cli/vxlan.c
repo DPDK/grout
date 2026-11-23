@@ -203,14 +203,10 @@ out:
 			"UDP destination port (default 4789).",                                    \
 			ec_node_uint("DST_PORT", 1, 65535, 10)                                     \
 		),                                                                                 \
-		with_help(                                                                         \
-			"Enable/disable dynamic MAC learning when bridged (default on).",          \
-			EC_NODE_OR("LEARN", ec_node_str("", "on"), ec_node_str("", "off"))         \
+		ON_OFF_ARG(                                                                        \
+			"Enable/disable dynamic MAC learning when bridged (default on).", "LEARN"  \
 		),                                                                                 \
-		with_help(                                                                         \
-			"Enable/disable outer UDP checksum (default off).",                        \
-			EC_NODE_OR("UDP_CKSUM", ec_node_str("", "on"), ec_node_str("", "off"))     \
-		)
+		ON_OFF_ARG("Enable/disable outer UDP checksum (default off).", "UDP_CKSUM")
 
 static int ctx_init(struct ec_node *root) {
 	int ret;
