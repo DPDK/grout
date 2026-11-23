@@ -490,7 +490,7 @@ typedef enum : uint8_t {
 	GR_RATE_LIMIT_ICMP_ECHO, // received ICMP/ICMPv6 echo requests and replies
 	GR_RATE_LIMIT_ICMP_INPUT_ERROR, // received ICMP/ICMPv6 errors
 	GR_RATE_LIMIT_ICMP_ERROR, // locally generated ICMP/ICMPv6 errors
-	GR_RATE_LIMIT_ICMP_PMTU, // locally generated ICMP fragmentation needed
+	GR_RATE_LIMIT_ICMP_PMTU, // locally generated ICMP frag needed and ICMPv6 packet too big
 	GR_RATE_LIMIT_COUNT,
 } gr_rate_limit_t;
 
