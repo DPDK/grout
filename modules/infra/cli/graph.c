@@ -135,7 +135,7 @@ static int ctx_init(struct ec_node *root) {
 			ec_node_uint("ICMP_ERROR_RATE", 0, UINT16_MAX, 10)
 		),
 		with_help(
-			"Generated ICMP fragmentation needed/sec per worker (0 = no limit).",
+			"Generated ICMP/ICMPv6 path MTU errors/sec per worker (0 = no limit).",
 			ec_node_uint("ICMP_PMTU_RATE", 0, UINT16_MAX, 10)
 		)
 	);

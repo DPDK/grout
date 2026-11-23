@@ -95,6 +95,7 @@ ip6_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 		}
 
 		if (rte_pktmbuf_pkt_len(mbuf) > iface->mtu) {
+			ip6_too_big_mbuf_data(mbuf)->mtu = iface->mtu;
 			edge = TOO_BIG;
 			goto next;
 		}
@@ -157,7 +158,7 @@ static struct rte_node_register output_node = {
 		[HOLD] = "ip6_hold",
 		[ERROR] = "ip6_output_error",
 		[DEST_UNREACH] = "ip6_error_dest_unreach",
-		[TOO_BIG] = "ip6_output_too_big",
+		[TOO_BIG] = "ip6_error_pkt_too_big",
 	},
 };
 
@@ -171,4 +172,3 @@ static struct gr_node_info info = {
 GR_NODE_REGISTER(info);
 
 GR_DROP_REGISTER(ip6_output_error);
-GR_DROP_REGISTER(ip6_output_too_big);
