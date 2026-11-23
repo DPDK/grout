@@ -30,7 +30,7 @@ static inline const char *gr_bridge_flag_name(gr_bridge_flags_t f) {
 	case GR_BRIDGE_F_LEARN:
 		return "learn";
 	case GR_BRIDGE_F_NEIGH_SUPPRESS:
-		return "neigh_suppress";
+		return "neigh-suppress";
 	}
 	return "?";
 }
@@ -78,7 +78,7 @@ static inline const char *gr_vxlan_flag_name(gr_vxlan_flags_t f) {
 	case GR_VXLAN_F_LEARN:
 		return "learn";
 	case GR_VXLAN_F_UDP_CKSUM:
-		return "udp_cksum";
+		return "udp-cksum";
 	}
 	return "?";
 }

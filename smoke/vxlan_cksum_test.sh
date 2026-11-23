@@ -8,7 +8,7 @@ port_add p0
 
 grcli address add 10.0.0.1/24 iface p0
 grcli interface add bridge br100
-grcli interface add vxlan vxlan100 vni 100 local 10.0.0.1 domain br100 udp_cksum on
+grcli interface add vxlan vxlan100 vni 100 local 10.0.0.1 domain br100 udp-cksum on
 grcli flood vtep add 10.0.0.2 vni 100
 
 grcli address add 192.168.100.1/24 iface br100
