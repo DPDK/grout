@@ -43,6 +43,10 @@ if debug
   extra_configure_option += ' --enable-dev-build'
 endif
 
+if dependency('netsnmp-agent', required: false).found()
+  extra_configure_option += ' --enable-snmp'
+endif
+
 if meson.is_cross_build()
   host_triplet = host_machine.cpu_family() + '-' + host_machine.system() + '-gnu'
   extra_configure_option += ' --host=' + host_triplet
