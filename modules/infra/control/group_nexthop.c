@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Robin Jarry
 
+#include "event.h"
+#include "iface.h"
 #include "log.h"
 #include "nexthop.h"
 #include "rcu.h"
@@ -24,6 +26,17 @@ static bool group_equal(const struct nexthop *a, const struct nexthop *b) {
 	return true;
 }
 
+static bool group_member_usable(const struct nexthop *nh) {
+	const struct iface *iface;
+
+	if (nh->iface_id == GR_IFACE_ID_UNDEF)
+		return true;
+
+	iface = iface_from_id(nh->iface_id);
+
+	return iface == NULL || (iface->state & GR_IFACE_S_RUNNING);
+}
+
 static void group_reta_distribute(
 	const uint16_t n_members,
 	const uint16_t reta_size,
@@ -31,9 +44,20 @@ static void group_reta_distribute(
 	struct nexthop **reta
 ) {
 	// Fill the reta table with weighted distribution
+	struct nexthop *first = NULL;
 	uint32_t total_weight = 0;
-	for (uint16_t i = 0; i < n_members; i++)
-		total_weight += members[i].weight;
+	bool all = false;
+
+	for (uint16_t i = 0; i < n_members; i++) {
+		if (group_member_usable(members[i].nh))
+			total_weight += members[i].weight;
+	}
+	if (total_weight == 0) {
+		// No usable member: keep them all.
+		all = true;
+		for (uint16_t i = 0; i < n_members; i++)
+			total_weight += members[i].weight;
+	}
 
 	assert(total_weight > 0);
 
@@ -41,6 +65,11 @@ static void group_reta_distribute(
 	uint32_t entries;
 
 	for (uint16_t i = 0; i < n_members && reta_idx < reta_size; i++) {
+		if (!all && !group_member_usable(members[i].nh))
+			continue;
+		if (first == NULL)
+			first = members[i].nh;
+
 		entries = (members[i].weight * reta_size + total_weight / 2) / total_weight;
 
 		if (entries == 0 && members[i].weight > 0)
@@ -51,8 +80,31 @@ static void group_reta_distribute(
 	}
 
 	// Fill remaining entries with the first member if any slots left
-	while (reta_idx < reta_size && n_members > 0)
-		reta[reta_idx++] = members[0].nh;
+	while (reta_idx < reta_size && first != NULL)
+		reta[reta_idx++] = first;
+}
+
+static void group_iface_status_cb(struct nexthop *nh, void *priv) {
+	const struct iface *iface = priv;
+	struct nexthop_info_group *g;
+
+	if (nh->type != GR_NH_T_GROUP)
+		return;
+
+	g = nexthop_info_group(nh);
+	if (g->n_members < 2)
+		return;
+
+	for (uint32_t i = 0; i < g->n_members; i++) {
+		if (g->members[i].nh->iface_id == iface->id) {
+			group_reta_distribute(g->n_members, g->reta_size, g->members, g->reta);
+			return;
+		}
+	}
+}
+
+static void group_iface_status(uint32_t /*event*/, const void *obj) {
+	nexthop_iter(group_iface_status_cb, (void *)obj);
 }
 
 static void remove_group_member_cb(struct nexthop *nh, void *deleted) {
@@ -225,4 +277,6 @@ static struct nexthop_type_ops group_nh_ops = {
 
 RTE_INIT(init) {
 	nexthop_type_ops_register(GR_NH_T_GROUP, &group_nh_ops);
+	event_subscribe(GR_EVENT_IFACE_STATUS_UP, group_iface_status);
+	event_subscribe(GR_EVENT_IFACE_STATUS_DOWN, group_iface_status);
 }
