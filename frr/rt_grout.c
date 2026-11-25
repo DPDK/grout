@@ -1032,6 +1032,10 @@ void grout_nexthop_change(bool new, struct gr_nexthop *gr_nh, bool startup) {
 		zebra_nhg_kernel_del(gr_nh->nh_id, vrf_grout_to_frr(gr_nh->vrf_id));
 		return;
 	}
+	if (!startup && is_selfroute(gr_nh->origin)) {
+		gr_log_debug("self-originated nexthop notification, skip");
+		return;
+	}
 
 	nh = nexthop_new();
 
