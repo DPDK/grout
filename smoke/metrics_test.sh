@@ -38,3 +38,39 @@ EOF
 
 # dump all metrics
 curl --fail --noproxy '*' http://localhost:9111/metrics
+
+scrape() {
+	curl --fail --silent --globoff --noproxy '*' "http://localhost:9111/metrics$1" |
+		sed -En 's/^# TYPE (grout_[a-z0-9_]+) .*/\1/p' | sort -u
+}
+
+scrape '?collect[]=nexthop' > $tmp/metrics
+[ "$(cat $tmp/metrics)" = grout_nexthop_count ] || fail "collect[]=nexthop returns $(cat $tmp/metrics)"
+scrape '?collect[]=rib4&collect[]=rib6' > $tmp/metrics
+grep -q '^grout_rib4_' $tmp/metrics || fail "collect[]=rib4 has no rib4 metric"
+grep -q '^grout_rib6_' $tmp/metrics || fail "collect[]=rib6 has no rib6 metric"
+grep -qv '^grout_[fr]ib[46]_' $tmp/metrics && fail "collect[]=rib4&collect[]=rib6 has other metrics"
+
+curl --fail --silent --noproxy '*' http://localhost:9111/collectors > $tmp/collectors
+grep -qx control_queue $tmp/collectors || fail "/collectors does not list control_queue"
+grep -vx '[a-z0-9_]\+' $tmp/collectors && fail "/collectors has invalid names"
+
+# prometheus encodes the brackets
+scrape '?collect%5B%5D=nexthop' > $tmp/metrics
+[ "$(cat $tmp/metrics)" = grout_nexthop_count ] || fail "collect%5B%5D=nexthop returns $(cat $tmp/metrics)"
+
+scrape '?exclude[]=iface&exclude[]=graph' > $tmp/metrics
+grep -q '^grout_iface_\|^grout_node_' $tmp/metrics && fail "excluded collectors are returned"
+grep -q '^grout_nexthop_count$' $tmp/metrics || fail "exclude[] drops other collectors"
+
+scrape '?collect[]=nexthop&exclude[]=nexthop' > $tmp/metrics
+[ -s $tmp/metrics ] && fail "an excluded collector is returned"
+
+curl --silent --globoff --noproxy '*' -o $tmp/body -w '%{http_code}' \
+	'http://localhost:9111/metrics?collect[]=nope' > $tmp/code
+[ "$(cat $tmp/code)" = 400 ] || fail "unknown collector: HTTP $(cat $tmp/code)"
+[ "$(cat $tmp/body)" = "Unknown collector" ] || fail "unknown collector: $(cat $tmp/body)"
+
+curl --silent --globoff --noproxy '*' -o /dev/null -w '%{http_code}' \
+	'http://localhost:9111/metrics?collect[]=nexthop&foo' > $tmp/code
+[ "$(cat $tmp/code)" = 400 ] || fail "malformed query: HTTP $(cat $tmp/code)"

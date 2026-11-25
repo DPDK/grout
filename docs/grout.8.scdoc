@@ -35,6 +35,12 @@ Grout is a software router based on DPDK _rte_graph_.
 	Set the listen address and port or unix socket where openmetrics will be
 	exported via HTTP GET in a dedicated thread. To disable, use *-M* _:0_.
 
+	The metrics are grouped in collectors. A request may ask for some of
+	them only with _collect[]=NAME_ parameters, or for all but some with
+	_exclude[]=NAME_ parameters, as the Prometheus exporters have them:
+	_/metrics?collect[]=iface&collect[]=rib4_. The valid names are listed,
+	one per line, at _/collectors_.
+
 	Default: _[::]:9111_
 
 *-m*, *--socket-mode* _PERMISSIONS_

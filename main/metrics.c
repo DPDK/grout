@@ -12,6 +12,7 @@
 #include <event2/buffer.h>
 #include <event2/event.h>
 #include <event2/http.h>
+#include <event2/keyvalq_struct.h>
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -178,6 +179,70 @@ void metric_emit_histogram(
 	);
 }
 
+#define QUERY_COLLECT "collect[]"
+#define QUERY_EXCLUDE "exclude[]"
+
+static int query_parse(const struct evhttp_uri *uri, struct evkeyvalq *query) {
+	const char *str = uri != NULL ? evhttp_uri_get_query(uri) : NULL;
+	struct evkeyval *kv;
+	char *key;
+
+	if (str == NULL)
+		return 0;
+	if (evhttp_parse_query_str(str, query) < 0)
+		return -1;
+
+	// libevent only decodes the values. Prometheus also encodes the brackets in the keys.
+	TAILQ_FOREACH (kv, query, next) {
+		key = evhttp_uridecode(kv->key, true, NULL);
+		if (key == NULL)
+			return -1;
+		// The decoded string is never longer than the encoded one.
+		strcpy(kv->key, key);
+		free(key);
+	}
+	return 0;
+}
+
+static bool collector_exists(const char *name) {
+	const struct metrics_collector *col;
+
+	STAILQ_FOREACH (col, &collectors, next) {
+		if (strcmp(col->name, name) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool query_valid(const struct evkeyvalq *query) {
+	const struct evkeyval *kv;
+
+	TAILQ_FOREACH (kv, query, next) {
+		if (strcmp(kv->key, QUERY_COLLECT) != 0 && strcmp(kv->key, QUERY_EXCLUDE) != 0)
+			continue;
+		if (!collector_exists(kv->value))
+			return false;
+	}
+	return true;
+}
+
+static bool collector_wanted(const struct evkeyvalq *query, const char *name) {
+	bool collect = false, chosen = false;
+	const struct evkeyval *kv;
+
+	TAILQ_FOREACH (kv, query, next) {
+		if (strcmp(kv->key, QUERY_EXCLUDE) == 0) {
+			if (strcmp(kv->value, name) == 0)
+				return false;
+		} else if (strcmp(kv->key, QUERY_COLLECT) == 0) {
+			collect = true;
+			if (strcmp(kv->value, name) == 0)
+				chosen = true;
+		}
+	}
+	return chosen || !collect;
+}
+
 // Same as evhttp_send_error() but with a plain text body instead of HTML.
 static void send_error(struct evhttp_request *req, int code, const char *reason) {
 	struct evbuffer *buf = evbuffer_new();
@@ -189,7 +254,24 @@ static void send_error(struct evhttp_request *req, int code, const char *reason)
 		evbuffer_free(buf);
 }
 
+static void collectors_handler(struct evhttp_request *req, void *) {
+	struct evbuffer *buf = evbuffer_new();
+	if (buf == NULL) {
+		LOG(ERR, "evbuffer_new: %s", strerror(errno));
+		send_error(req, HTTP_INTERNAL, "Internal error");
+		return;
+	}
+
+	const struct metrics_collector *col;
+	STAILQ_FOREACH (col, &collectors, next)
+		evbuffer_add_printf(buf, "%s\n", col->name);
+	evhttp_send_reply(req, HTTP_OK, NULL, buf);
+	evbuffer_free(buf);
+}
+
 static void metrics_handler(struct evhttp_request *req, void *) {
+	struct evkeyvalq query = TAILQ_HEAD_INITIALIZER(query);
+
 	if (gr_config.log_level >= RTE_LOG_DEBUG) {
 		struct evhttp_connection *conn = evhttp_request_get_connection(req);
 		char *peer_addr = NULL;
@@ -199,6 +281,15 @@ static void metrics_handler(struct evhttp_request *req, void *) {
 		LOG(DEBUG, "GET %s - %s:%u", evhttp_request_get_uri(req), peer_addr, peer_port);
 	}
 
+	if (query_parse(evhttp_request_get_evhttp_uri(req), &query) < 0) {
+		send_error(req, HTTP_BADREQUEST, "Malformed query");
+		goto out;
+	}
+	if (!query_valid(&query)) {
+		send_error(req, HTTP_BADREQUEST, "Unknown collector");
+		goto out;
+	}
+
 	struct metrics_writer writer = {
 		.buf = evbuffer_new(),
 		.emitted = NULL,
@@ -206,17 +297,21 @@ static void metrics_handler(struct evhttp_request *req, void *) {
 	if (writer.buf == NULL) {
 		LOG(ERR, "evbuffer_new: %s", strerror(errno));
 		send_error(req, HTTP_INTERNAL, "Internal error");
-		return;
+		goto out;
 	}
 
 	struct metrics_collector *col;
-	STAILQ_FOREACH (col, &collectors, next)
-		col->collect(&writer);
+	STAILQ_FOREACH (col, &collectors, next) {
+		if (collector_wanted(&query, col->name))
+			col->collect(&writer);
+	}
 
 	evhttp_send_reply(req, HTTP_OK, NULL, writer.buf);
 
 	vec_free(writer.emitted);
 	evbuffer_free(writer.buf);
+out:
+	evhttp_clear_headers(&query);
 }
 
 static struct event_base *ev_base;
@@ -285,6 +380,7 @@ static void *metrics_thread(void *) {
 	evhttp_set_max_headers_size(http, 4096);
 	evhttp_set_max_body_size(http, 0);
 	evhttp_set_allowed_methods(http, EVHTTP_REQ_GET);
+	evhttp_set_cb(http, "/collectors", collectors_handler, NULL);
 	evhttp_set_gencb(http, metrics_handler, NULL);
 	evhttp_set_default_content_type(http, "text/plain; version=0.0.4; charset=utf-8");
 
