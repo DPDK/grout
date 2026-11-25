@@ -132,10 +132,22 @@ static int stats_reload(const struct rte_graph *graph, struct stats_context *ctx
 		LOG(ERR, "rte_zmalloc_socket: %s", rte_strerror(rte_errno));
 		goto err;
 	}
+	ctx->w_stats->n_stats = graph->nb_nodes;
+
+	const struct rte_node *node;
+	rte_node_t max_id = 0;
+	rte_graph_off_t off;
+	rte_node_t count;
+	rte_graph_foreach_node (count, off, graph, node) {
+		vec_add(nodes, node);
+		if (node->id > max_id)
+			max_id = node->id;
+	}
+
 	rte_free(ctx->node_to_index);
 	ctx->node_to_index = rte_calloc_socket(
 		__func__,
-		rte_node_max_count() + 1,
+		max_id + 1,
 		sizeof(*ctx->node_to_index),
 		RTE_CACHE_LINE_SIZE,
 		graph->socket
@@ -144,13 +156,6 @@ static int stats_reload(const struct rte_graph *graph, struct stats_context *ctx
 		LOG(ERR, "rte_calloc_socket: %s", rte_strerror(rte_errno));
 		goto err;
 	}
-	ctx->w_stats->n_stats = graph->nb_nodes;
-
-	const struct rte_node *node;
-	rte_graph_off_t off;
-	rte_node_t count;
-	rte_graph_foreach_node (count, off, graph, node)
-		vec_add(nodes, node);
 
 	// sort by name first to ensure stable topo_sort
 	qsort(nodes, count, sizeof(void *), node_name_cmp);
