@@ -53,6 +53,7 @@ static int iface_vlan_reconfig(
 		if ((cur_parent = iface_from_id(cur->parent_id)) == NULL)
 			return -errno;
 	}
+	next_parent = cur_parent;
 
 	if (set_attrs & (GR_VLAN_SET_PARENT | GR_VLAN_SET_VLAN)
 	    && memcmp(&next_key, &cur_key, sizeof(cur_key)) != 0) {
