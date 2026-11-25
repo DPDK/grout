@@ -169,6 +169,12 @@ cleanup() {
 
 	sh -x $tmp/cleanup
 
+	if [ -n "${frr_logdir:-}" ] &&
+		grep -hs 'Received signal [0-9]* at' "$frr_logdir"/*.log >&2; then
+		echo "fail: a daemon of frr crashed" >&2
+		[ "$status" -ne 0 ] || status=1
+	fi
+
 	if socat FILE:/dev/null UNIX-CONNECT:$GROUT_SOCK_PATH 2>/dev/null; then
 		# delete interfaces in reverse dependency order
 		for type in vlan port bond vxlan ipip bridge vrf; do
