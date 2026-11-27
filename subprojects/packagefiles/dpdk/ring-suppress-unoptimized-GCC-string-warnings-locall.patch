@@ -1,0 +1,85 @@
+From db626a25643ebb946efeb43671738a7d6daeebe4 Mon Sep 17 00:00:00 2001
+From: Robin Jarry <rjarry@redhat.com>
+Date: Mon, 30 Nov 2026 12:10:50 +0100
+Subject: [PATCH dpdk 2/2] ring: suppress unoptimized GCC string warnings
+ locally
+
+GCC 14 and 16 at -O0 diagnose unreachable 128-bit enqueue copies as
+over-reads for a 24-byte item. GCC 14 also diagnoses a dequeue overflow
+for an 8-byte pointer. DPDK disables these flow-insensitive warnings
+in its unoptimized build, but applications compiling ring headers do
+not inherit those flags.
+
+Suppress the warnings only around the 128-bit copy helpers at -O0.
+Keep application diagnostics enabled and retain the 32-byte copies
+for optimized builds.
+
+Fixes: 812a18c167f4 ("build: disable GCC string op warnings when unoptimized")
+Cc: stable@dpdk.org
+Signed-off-by: Robin Jarry <rjarry@redhat.com>
+---
+
+Notes:
+    v3: replaced nonsense hack with local warnings suppressions
+    
+    v2: also fix the dequeue path
+
+ lib/ring/rte_ring_elem_pvt.h | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/lib/ring/rte_ring_elem_pvt.h b/lib/ring/rte_ring_elem_pvt.h
+index 77a2efafe119..185c26281005 100644
+--- a/lib/ring/rte_ring_elem_pvt.h
++++ b/lib/ring/rte_ring_elem_pvt.h
+@@ -90,6 +90,13 @@ __rte_ring_enqueue_elems_64(void *ring_table, const void *obj_table,
+ 	}
+ }
+ 
++/* DPDK's -O0 warning flags do not apply to applications including this header. */
++#if defined(RTE_TOOLCHAIN_GCC) && !defined(__OPTIMIZE__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wstringop-overflow"
++#pragma GCC diagnostic ignored "-Wstringop-overread"
++#endif
++
+ static __rte_always_inline void
+ __rte_ring_enqueue_elems_128(void *ring_table, const void *obj_table,
+ 	uint32_t size, uint32_t idx, uint32_t n)
+@@ -119,6 +126,10 @@ __rte_ring_enqueue_elems_128(void *ring_table, const void *obj_table,
+ 	}
+ }
+ 
++#if defined(RTE_TOOLCHAIN_GCC) && !defined(__OPTIMIZE__)
++#pragma GCC diagnostic pop
++#endif
++
+ /* the actual enqueue of elements on the ring.
+  * Placed here since identical code needed in both
+  * single and multi producer enqueue functions.
+@@ -233,6 +244,12 @@ __rte_ring_dequeue_elems_64(void *obj_table, const void *ring_table,
+ 	}
+ }
+ 
++#if defined(RTE_TOOLCHAIN_GCC) && !defined(__OPTIMIZE__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wstringop-overflow"
++#pragma GCC diagnostic ignored "-Wstringop-overread"
++#endif
++
+ static __rte_always_inline void
+ __rte_ring_dequeue_elems_128(void *obj_table, const void *ring_table,
+ 	uint32_t size, uint32_t idx, uint32_t n)
+@@ -257,6 +274,10 @@ __rte_ring_dequeue_elems_128(void *obj_table, const void *ring_table,
+ 	}
+ }
+ 
++#if defined(RTE_TOOLCHAIN_GCC) && !defined(__OPTIMIZE__)
++#pragma GCC diagnostic pop
++#endif
++
+ /* the actual dequeue of elements from the ring.
+  * Placed here since identical code needed in both
+  * single and multi producer enqueue functions.
+-- 
+2.56.1
+
