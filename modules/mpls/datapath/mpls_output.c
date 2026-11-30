@@ -36,6 +36,9 @@ enum {
 	ETH_OUTPUT = 0,
 	HOLD,
 	NO_ROUTE,
+	TRANSIT_FRAG_NEEDED,
+	TRANSIT_PKT_TOO_BIG,
+	MTU_EXCEEDED,
 	EDGE_COUNT,
 };
 
@@ -43,11 +46,15 @@ static uint16_t
 mpls_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct eth_output_mbuf_data *eth_data;
 	const struct nexthop_info_l3 *l3;
+	const struct rte_ipv4_hdr *ip4;
 	const struct nexthop *via_nh;
 	const struct iface *iface;
 	const struct nexthop *nh;
+	struct rte_mpls_hdr *m;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
+	uint32_t depth;
+	uint8_t ver;
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -76,6 +83,28 @@ mpls_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		iface = iface_from_id(via_nh->iface_id);
 		if (iface == NULL) {
 			edge = NO_ROUTE;
+			goto next;
+		}
+
+		if (rte_pktmbuf_pkt_len(mbuf) > iface->mtu) {
+			m = rte_pktmbuf_mtod(mbuf, struct rte_mpls_hdr *);
+			depth = 0;
+			while (depth < GR_MPLS_MAX_STACK_DEPTH && !m->bs) {
+				m++;
+				depth++;
+			}
+			ver = *(const uint8_t *)PAYLOAD(m) >> 4;
+			if (ver == 6) {
+				edge = TRANSIT_PKT_TOO_BIG;
+			} else if (ver == 4) {
+				ip4 = PAYLOAD(m);
+				edge = (ip4->fragment_offset
+					& rte_cpu_to_be_16(RTE_IPV4_HDR_DF_FLAG)) ?
+					TRANSIT_FRAG_NEEDED :
+					MTU_EXCEEDED;
+			} else {
+				edge = MTU_EXCEEDED;
+			}
 			goto next;
 		}
 
@@ -116,6 +145,9 @@ static struct rte_node_register mpls_output_node_reg = {
 		[ETH_OUTPUT] = "eth_output",
 		[HOLD] = "ip_hold",
 		[NO_ROUTE] = "mpls_output_no_route",
+		[TRANSIT_FRAG_NEEDED] = "mpls_output_frag_needed",
+		[TRANSIT_PKT_TOO_BIG] = "mpls_output_pkt_too_big",
+		[MTU_EXCEEDED] = "mpls_output_mtu_exceeded",
 	},
 };
 
@@ -132,3 +164,4 @@ static struct gr_node_info info = {
 GR_NODE_REGISTER(info);
 
 GR_DROP_REGISTER(mpls_output_no_route);
+GR_DROP_REGISTER(mpls_output_mtu_exceeded);
