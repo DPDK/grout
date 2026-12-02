@@ -185,7 +185,7 @@ out:
 }
 
 #define VXLAN_ATTRS_CMD                                                                            \
-	"(encap_vrf ENCAP_VRF),(mac MAC),(dst_port DST_PORT),(learn LEARN),(udp_cksum UDP_CKSUM)"
+	"(encap-vrf ENCAP_VRF),(mac MAC),(dst-port DST_PORT),(learn LEARN),(udp-cksum UDP_CKSUM)"
 
 #define VXLAN_ATTRS_ARGS                                                                           \
 	IFACE_ATTRS_ARGS,                                                                          \
@@ -203,14 +203,10 @@ out:
 			"UDP destination port (default 4789).",                                    \
 			ec_node_uint("DST_PORT", 1, 65535, 10)                                     \
 		),                                                                                 \
-		with_help(                                                                         \
-			"Enable/disable dynamic MAC learning when bridged (default on).",          \
-			EC_NODE_OR("LEARN", ec_node_str("", "on"), ec_node_str("", "off"))         \
+		ON_OFF_ARG(                                                                        \
+			"Enable/disable dynamic MAC learning when bridged (default on).", "LEARN"  \
 		),                                                                                 \
-		with_help(                                                                         \
-			"Enable/disable outer UDP checksum (default off).",                        \
-			EC_NODE_OR("UDP_CKSUM", ec_node_str("", "on"), ec_node_str("", "off"))     \
-		)
+		ON_OFF_ARG("Enable/disable outer UDP checksum (default off).", "UDP_CKSUM")
 
 static int ctx_init(struct ec_node *root) {
 	int ret;
