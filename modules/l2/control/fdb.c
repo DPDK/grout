@@ -409,9 +409,6 @@ static void fdb_event_cb(uint32_t event, const void *obj) {
 	if (bridge == NULL)
 		return;
 
-	// we have no clear idea what to do with a vlan_id if one got pushed by FRR
-	assert(fdb->vlan_id == 0);
-
 	if (event == GR_EVENT_FDB_UPDATE) {
 		if (fdb->prev_iface_id == fdb->iface_id)
 			return;
@@ -449,8 +446,6 @@ void fdb_sync_hardware(const struct iface *bridge, struct iface *member, bool ad
 		if (member->id == fdb->iface_id)
 			continue;
 
-		// we have no clear idea what to do with a vlan_id if one got pushed by FRR
-		assert(fdb->vlan_id == 0);
 		push_mac_to_hw(member, &fdb->mac, add);
 	}
 }
