@@ -47,6 +47,9 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	gr_clock_ns_t failed_since;
 
 	bool snoop_only;
+	// Set once the learned routes referencing this nexthop have been removed
+	// after it aged out. Cleared when the nexthop becomes failed again.
+	bool expired;
 
 	uint8_t ucast_probes;
 	uint8_t bcast_probes;
@@ -60,7 +63,20 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	// answer ARP/NDP for it in addition to the owning interface (strong host
 	// model bypass). Control plane only.
 	vec uint16_t *exposed_iface_ids;
+
+	// Ageing timer. Only allocated for dynamically learned nexthops.
+	struct event *ageing_ev;
+	// Absolute deadline of the armed ageing timer, 0 when not armed.
+	gr_clock_ns_t ageing_deadline;
 });
+
+// Arm, rearm or stop the ageing timer of an L3 nexthop according to its
+// origin and current state. The timer is only rearmed when the nexthop deadline
+// moves earlier; otherwise the pending timer reschedules it when it fires.
+void nexthop_l3_ageing_update(struct nexthop *);
+
+// Recompute the ageing timers of all learned L3 nexthops.
+void nexthop_l3_ageing_rearm_all(void);
 
 static inline bool nexthop_l3_hold_queue_full(const struct nexthop *nh) {
 	if (nh->type != GR_NH_T_L3)

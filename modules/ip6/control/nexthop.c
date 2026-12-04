@@ -203,6 +203,7 @@ hold:
 		if (l3->state != GR_NH_S_PENDING) {
 			nh6_solicit(nh);
 			l3->state = GR_NH_S_PENDING;
+			nexthop_l3_ageing_update(nh);
 		}
 		return;
 	} else {
@@ -313,8 +314,6 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			goto free;
 		}
 		nexthop_info_l3(nh)->snoop_only = snoop_only;
-		if (nexthop_info_l3(nh)->state == GR_NH_S_REACHABLE)
-			nexthop_info_l3(nh)->last_reply = clock_ns();
 
 		// Snoop-only neighbors belong in the neighbor cache, not the FIB.
 		if (!snoop_only) {
@@ -359,6 +358,7 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			l3->ucast_probes = 0;
 			l3->bcast_probes = 0;
 			l3->mac = mac;
+			nexthop_l3_ageing_update(nh);
 			if (nh->origin != GR_NH_ORIGIN_INTERNAL)
 				event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 		}
