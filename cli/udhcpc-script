@@ -1,0 +1,179 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Robin Jarry
+
+# Apply DHCPv4 leases obtained by udhcpc to a grout interface.
+#
+# udhcpc delegates all address and route configuration to its script. Pass this
+# script with -s:
+#
+#   udhcpc -B -O staticroutes -i p0 -s /usr/libexec/grout/udhcpc-script
+#
+# IMPORTANT: udhcpc must run in the same network namespace as grout, otherwise
+# it cannot open the control plane TAP. If grout runs in a dedicated netns:
+#
+#   ip netns exec grout udhcpc -B -O staticroutes -i p0 -s /usr/libexec/grout/udhcpc-script
+#
+# -B asks the server to broadcast its replies. Until the leased address is
+# configured in grout, a unicast reply cannot be routed to the control plane
+# TAP.
+# Request option 121 with -O staticroutes to receive classless static routes.
+#
+# The interface name is the grout control plane TAP, which has the same name as
+# the grout interface. Routes are installed with the dhcp origin so that a DHCP
+# client can only remove the routes it owns.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}
+export PATH
+
+iface=${interface:?missing interface}
+state_file=/run/grout-dhcp.$iface
+
+# grout interfaces are backed by a kernel TAP with the same name. It only
+# exists in the network namespace where grout runs.
+grout_tap()
+{
+	local link
+
+	link=$(ip link show dev "$iface" 2>/dev/null) || return 1
+	# iproute2 prints the interface alias, busybox ip does not. When it is
+	# available, make sure this is grout's control plane TAP and not an
+	# unrelated interface with the same name.
+	case "$link" in
+	*"alias Grout control plane interface") return 0 ;;
+	*"alias "*) return 1 ;;
+	esac
+	return 0
+}
+
+if ! grout_tap; then
+	echo "grout-dhcp: $iface is not a grout control plane interface in this network namespace" >&2
+	echo "grout-dhcp: udhcpc must run in the same network namespace as grout" >&2
+	exit 1
+fi
+
+grout_vrf()
+{
+	local vrf
+	vrf=$(grcli -j interface show name "$iface" |
+		sed -n 's/.*"vrf"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+	[ "$vrf" = main ] && vrf=
+	printf '%s' "$vrf"
+}
+
+add_route()
+{
+	local dest=$1 gw=$2 vrf=$3
+	set -- route add "$dest" via "$gw"
+	[ -n "$vrf" ] && set -- "$@" vrf "$vrf"
+	grcli "$@" origin dhcp
+}
+
+del_route()
+{
+	local dest=$1 vrf=$2
+	set -- route del "$dest"
+	[ -n "$vrf" ] && set -- "$@" vrf "$vrf"
+	grcli "$@" origin dhcp
+}
+
+configure()
+{
+	local addr dest gw prev prev_addr type vrf new_routes
+
+	[ -n "${ip:-}" ] || return 0
+	[ -n "${mask:-}" ] || return 0
+
+	addr="$ip/$mask"
+	vrf=$(grout_vrf)
+	new_routes=
+	if [ -n "${staticroutes:-}" ]; then
+		set -- $staticroutes
+		while [ $# -ge 2 ]; do
+			new_routes="$new_routes $1"
+			shift 2
+		done
+	elif [ -n "${router:-}" ] && [ "${router%% *}" != 0.0.0.0 ]; then
+		new_routes=' 0.0.0.0/0'
+	fi
+
+	prev=
+	prev_addr=
+	[ -f "$state_file" ] && while read -r type dest gw; do
+		case "$type" in
+		route) prev="$prev $dest" ;;
+		addr) prev_addr=$dest ;;
+		esac
+	done < "$state_file"
+	for dest in $prev; do
+		case " $new_routes " in
+		*" $dest "*) ;;
+		*) del_route "$dest" "$vrf" || : ;;
+		esac
+	done
+
+	ip link set dev "$iface" up || return 1
+	if [ -n "$prev_addr" ] && [ "$prev_addr" != "$addr" ]; then
+		grcli address del "$prev_addr" iface "$iface" || :
+	fi
+	grcli address add "$addr" iface "$iface" || return 1
+	: > "$state_file"
+	printf 'addr %s\n' "$addr" >> "$state_file"
+
+	if [ -n "${staticroutes:-}" ]; then
+		# RFC 3442: option 121 takes precedence over option 3.
+		set -- $staticroutes
+		while [ $# -ge 2 ]; do
+			dest=$1
+			gw=$2
+			shift 2
+			if ! add_route "$dest" "$gw" "$vrf"; then
+				echo "grout-dhcp: cannot add route $dest via $gw" >&2
+				continue
+			fi
+			printf 'route %s %s\n' "$dest" "$gw" >> "$state_file"
+		done
+	else
+		gw=${router:-}
+		gw=${gw%% *}
+		case "$gw" in
+		"" | 0.0.0.0) gw= ;;
+		esac
+		if [ -n "$gw" ]; then
+			if add_route 0.0.0.0/0 "$gw" "$vrf"; then
+				printf 'route 0.0.0.0/0 %s\n' "$gw" >> "$state_file"
+			else
+				echo "grout-dhcp: cannot add default route via $gw" >&2
+			fi
+		fi
+	fi
+}
+
+deconfigure()
+{
+	local type dest gw vrf
+
+	[ -f "$state_file" ] || return 0
+	vrf=$(grout_vrf)
+
+	while read -r type dest gw; do
+		[ "$type" = route ] || continue
+		# The route may have been taken over by another origin, ignore failures.
+		del_route "$dest" "$vrf" || :
+	done < "$state_file"
+	while read -r type dest gw; do
+		[ "$type" = addr ] || continue
+		grcli address del "$dest" iface "$iface" || :
+	done < "$state_file"
+	rm -f "$state_file"
+}
+
+case "${1:-}" in
+bound|renew)
+	configure
+	;;
+deconfig|leasefail|nak)
+	deconfigure
+	ip link set dev "$iface" up
+	;;
+esac
