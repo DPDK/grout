@@ -34,15 +34,16 @@ capture_error() {
 	wait_event -t10 "capture start"
 	"$@" && fail "unexpected success: $*"
 	wait $pid || fail "no ICMPv6 error of type $type"
-	tcpdump -r $tmp/error.pcapng -nv | tee $tmp/error.txt
 }
 
 # A large invoking packet is truncated: the error is 1280 bytes long.
 capture_error 3 ip netns exec n0 ping -c1 -W1 -t1 -s 1400 -n fd00:ba4:1::2
-grep -qF 'payload length: 1240' $tmp/error.txt || fail "error larger than the minimum MTU"
+$pktcheck read $tmp/error.pcapng --equal IPv6.plen=1240 ||
+	fail "error larger than the minimum MTU"
 # A small one is copied as a whole.
 capture_error 3 ip netns exec n0 ping -c1 -W1 -t1 -n fd00:ba4:1::2
-grep -qF 'payload length: 112' $tmp/error.txt || fail "invoking packet not copied as a whole"
+$pktcheck read $tmp/error.pcapng --equal IPv6.plen=112 ||
+	fail "invoking packet not copied as a whole"
 
 counter() {
 	grcli -j stats show software | jq -r --arg n "$1" \
@@ -52,8 +53,10 @@ counter() {
 # A packet which is larger than the MTU of the output interface is not
 # forwarded: its source is notified, with the MTU and no more than 1280 bytes.
 capture_error 2 ip netns exec n0 ping -c1 -W1 -s 1400 -n fd00:ba4:1::2
-grep -qF 'packet too big, mtu 1400' $tmp/error.txt || fail "MTU not reported"
-grep -qF 'payload length: 1240' $tmp/error.txt || fail "error larger than the minimum MTU"
+$pktcheck read $tmp/error.pcapng --equal ICMPv6PacketTooBig.mtu=1400 ||
+	fail "MTU not reported"
+$pktcheck read $tmp/error.pcapng --equal IPv6.plen=1240 ||
+	fail "error larger than the minimum MTU"
 [ "$(counter ip6_error_pkt_too_big)" -eq 1 ] || fail "packet too big error not counted"
 ip -n n0 route get fd00:ba4:1::2 | grep -qw 'mtu 1400' || fail "path MTU not learned"
 ip netns exec n0 ping -i0.01 -c3 -s 1400 -n fd00:ba4:1::2
@@ -94,7 +97,7 @@ until [ "$(counter error_rate_limited)" -gt "$limited" ]; do
 done
 ip netns exec n0 ip -6 route flush cache
 capture_error 2 ip netns exec n0 ping -c1 -W1 -s 1400 -n fd00:ba4:1::2
-grep -qF 'packet too big, mtu 1400' $tmp/error.txt ||
+$pktcheck read $tmp/error.pcapng --equal ICMPv6PacketTooBig.mtu=1400 ||
 	fail "packet too big starved by the other errors"
 kill_wait $flood 2 || true
 grcli graph config set icmp-error-rate 0
@@ -108,5 +111,6 @@ ip netns exec n0 ping -c1 -W1 -s 1400 -M do -n fd00:ba4:1::2 && fail "unexpected
 ip -n n0 route get fd00:ba4:1::2 | grep -qw 'mtu 1400' && fail "path MTU learned without error"
 grcli interface set port p0 err-ignore off
 capture_error 2 ip netns exec n0 ping -c1 -W1 -s 1400 -M do -n fd00:ba4:1::2
-grep -qF 'packet too big, mtu 1400' $tmp/error.txt || fail "MTU not reported again"
+$pktcheck read $tmp/error.pcapng --equal ICMPv6PacketTooBig.mtu=1400 ||
+	fail "MTU not reported again"
 [ "$(counter ip6_error_pkt_too_big)" -eq $((sent + 2)) ] || fail "packets not counted by the node"

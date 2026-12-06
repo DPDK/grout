@@ -22,17 +22,10 @@ ip -n n0 addr add fd00:1::2/64 dev x-p0
 grcli address add fd00:1::9/64 iface p0 && fail "colliding prefix should be refused"
 
 # grout must not reply to neighbor solicitations for the refused address.
-ip netns exec n0 timeout 5 tcpdump -tlpnn -i x-p0 \
-	'src fd00:1::9 and icmp6 and ip6[40] == 136' > $tmp/na.txt 2>&1 &
-tcpdump_pid=$!
-sleep 1
+start_sniff na n0 x-p0 --count 0 --filter 'src fd00:1::9 and icmp6' --layer ICMPv6ND_NA
 ip -n n0 -6 neigh flush all
 ip netns exec n0 ping -6 -i0.2 -c3 -W1 -n fd00:1::9 && fail "refused address should not be reachable"
-wait $tcpdump_pid || true
-cat $tmp/na.txt
-if grep -q 'neighbor advertisement' $tmp/na.txt; then
-	fail "grout answered NS for fd00:1::9 although the add was refused"
-fi
+wait_sniff na || fail "grout answered NS for fd00:1::9 although the add was refused"
 
 # The refused address must still be configurable with a valid prefix length.
 grcli address add fd00:1::9/128 iface p0 || fail "address add after a refused add failed"

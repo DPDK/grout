@@ -213,29 +213,14 @@ while ! vtysh -N bgp-peer -c "show ipv6 route" | grep -q "B>\* 2001:db8:1:1:100:
 	attempts=$((attempts + 1))
 done
 
-# A single SID leaves nothing to put in an SRH, so the outer header must point
-# straight at the encapsulated IPv4 packet. The second capture is only there to
-# report what was really sent when the first one fails.
-ip netns exec bgp-peer timeout 10 tcpdump -c1 -pnnli x-p0 \
-	'ip6 dst 2001:db8:1:1:100:: and ip6[6] = 4' >$tmp/vpn4_nosrh 2>&1 &
-tcpdump_pid=$!
-ip netns exec bgp-peer timeout 10 tcpdump -c1 -pnnvli x-p0 ip6 dst 2001:db8:1:1:100:: \
-	>$tmp/vpn4_any 2>&1 &
-tcpdump_any_pid=$!
-for _ in $(seq 50); do
-	if grep -q "listening on" $tmp/vpn4_nosrh && grep -q "listening on" $tmp/vpn4_any; then
-		break
-	fi
-	sleep 0.1
-done
+# A single SID leaves nothing to put in an SRH, so the outer next header must
+# point straight at the encapsulated IPv4 packet (protocol 4). Everything sent
+# to the SID is reported when no packet matches.
+start_sniff vpn4 bgp-peer x-p0 --timeout 10 \
+	--filter 'ip6 dst 2001:db8:1:1:100::' --equal IPv6.nh=4
 
 # Verify host-a can ping host-b
 ip netns exec ns-a ping -i0.01 -c3 -n 16.1.0.2
 ip netns exec ns-b ping -i0.01 -c3 -n 16.0.0.2
 
-if ! wait $tcpdump_pid; then
-	wait $tcpdump_any_pid || true
-	cat $tmp/vpn4_any
-	fail "H_Encaps_Red on a single SID still pushed an SRH"
-fi
-wait $tcpdump_any_pid || true
+wait_sniff vpn4 || fail "H_Encaps_Red on a single SID still pushed an SRH"

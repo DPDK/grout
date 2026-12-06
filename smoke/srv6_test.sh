@@ -166,33 +166,20 @@ ip netns exec n0 ping -i0.01 -c3 -n 192.168.60.1
 grcli nexthop add srv6 seglist $seglist encap h.encaps.red id 45
 grcli route add 192.168.0.0/16 via id 45
 
-# Start the captures before the traffic. ping -i0.2 -c5 is done emitting after
-# 0.8s, which tcpdump may not beat to opening its capture. The second capture
-# is only there to report what was really sent when the first one fails.
-ip netns exec n1 timeout 5 tcpdump -c1 -pnnli x-p1 \
-	'ip6 dst fd00:202:a00:: and ip6[41] = 4 and ip6[43] = 2 and ip6[44] = 1' \
-	>$tmp/srh_reduced 2>&1 &
-tcpdump_pid=$!
-ip netns exec n1 timeout 5 tcpdump -c1 -pnnvli x-p1 ip6 dst fd00:202:a00:: \
-	>$tmp/srh_any 2>&1 &
-tcpdump_any_pid=$!
-for _ in $(seq 50); do
-	if grep -q "listening on" $tmp/srh_reduced && grep -q "listening on" $tmp/srh_any; then
-		break
-	fi
-	sleep 0.1
-done
+# The SRH carries two entries: hdr_ext_len=4, last_entry=1 and segments_left=2.
+# Everything sent to the first segment is reported when no packet matches.
+start_sniff srh n1 x-p1 --filter 'ip6 dst fd00:202:a00::' \
+	--equal IPv6ExtHdrSegmentRouting.len=4 \
+	--equal IPv6ExtHdrSegmentRouting.lastentry=1 \
+	--equal IPv6ExtHdrSegmentRouting.segleft=2
 
 ip netns exec n0 ping -i0.2 -c5 -n 192.168.60.1 >/dev/null 2>&1 &
 ping_pid=$!
 
-if ! wait $tcpdump_pid; then
-	wait $tcpdump_any_pid || true
+if ! wait_sniff srh; then
 	wait $ping_pid || true
-	cat $tmp/srh_any
 	fail "h.encaps.red did not produce a reduced SRH"
 fi
-wait $tcpdump_any_pid || true
 wait $ping_pid || fail "h.encaps.red did not forward"
 
 #
@@ -220,27 +207,16 @@ ip netns exec n0 ping -i0.01 -c3 -n 192.168.60.1
 grcli nexthop add srv6 seglist fd00:202:0d00:0e00:: encap h.encaps.red id 47
 grcli route add 192.168.0.0/16 via id 47
 
-ip netns exec n1 timeout 5 tcpdump -c1 -pnnli x-p1 \
-	'ip6 dst fd00:202:0d00:0e00:: and ip6[6] = 4' >$tmp/usid_nosrh 2>&1 &
-tcpdump_pid=$!
-ip netns exec n1 timeout 5 tcpdump -c1 -pnnvli x-p1 ip6 dst fd00:202:0d00:0e00:: \
-	>$tmp/usid_any 2>&1 &
-tcpdump_any_pid=$!
-for _ in $(seq 50); do
-	if grep -q "listening on" $tmp/usid_nosrh && grep -q "listening on" $tmp/usid_any; then
-		break
-	fi
-	sleep 0.1
-done
+# No SRH at all: the outer next header points straight at the inner IPv4
+# packet (protocol 4).
+start_sniff usid n1 x-p1 --filter 'ip6 dst fd00:202:0d00:0e00::' \
+	--equal IPv6.nh=4
 
 ip netns exec n0 ping -i0.2 -c5 -n 192.168.60.1 >/dev/null 2>&1 &
 ping_pid=$!
 
-if ! wait $tcpdump_pid; then
-	wait $tcpdump_any_pid || true
+if ! wait_sniff usid; then
 	wait $ping_pid || true
-	cat $tmp/usid_any
 	fail "h.encaps.red on a single container still pushed an SRH"
 fi
-wait $tcpdump_any_pid || true
 wait $ping_pid || fail "uSID container encapsulation did not forward"

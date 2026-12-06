@@ -30,7 +30,7 @@ wait $cap_pid
 
 [ -s "$cap" ] || fail "capture file is empty"
 tcpdump -r "$cap" -n -c1 || fail "tcpdump cannot read pcapng"
-tcpdump -r "$cap" -n | grep ICMP || fail "no ICMP packets in capture"
+$pktcheck read "$cap" --layer ICMP || fail "no ICMP packets in capture"
 
 # all-interfaces capture sees traffic on both ports
 mark_events
@@ -44,7 +44,7 @@ ip netns exec n1 ping -i0.01 -c5 -n 172.16.0.2
 wait $cap_pid
 
 [ -s "$cap_all" ] || fail "all-interfaces capture file is empty"
-tcpdump -r "$cap_all" -n | grep ICMP || fail "no ICMP in all-iface capture"
+$pktcheck read "$cap_all" --layer ICMP || fail "no ICMP in all-iface capture"
 
 # killing the capture process frees the session for reuse
 mark_events
@@ -78,8 +78,8 @@ wait $cap_pid_second
 
 [ -s "$cap_first" ] || fail "first concurrent capture file is empty"
 [ -s "$cap_second" ] || fail "second concurrent capture file is empty"
-tcpdump -r "$cap_first" -n | grep ICMP || fail "no ICMP in first concurrent capture"
-tcpdump -r "$cap_second" -n | grep ICMP || fail "no ICMP in second concurrent capture"
+$pktcheck read "$cap_first" --layer ICMP || fail "no ICMP in first concurrent capture"
+$pktcheck read "$cap_second" --layer ICMP || fail "no ICMP in second concurrent capture"
 
 # second capture on the same interface must fail
 mark_events
@@ -121,10 +121,8 @@ ip netns exec n0 bash -c 'for i in $(seq 1 10); do echo x > /dev/udp/172.16.1.2/
 wait $cap_pid
 
 [ -s "$cap_filter" ] || fail "filtered capture file is empty"
-tcpdump -r "$cap_filter" -n | grep ICMP || fail "no ICMP in filtered capture"
-if tcpdump -r "$cap_filter" -n | grep UDP; then
-	fail "UDP leaked through BPF filter"
-fi
+$pktcheck read "$cap_filter" --layer ICMP || fail "no ICMP in filtered capture"
+$pktcheck read "$cap_filter" --layer UDP --count 0 || fail "UDP leaked through BPF filter"
 
 # native tcpdump captures ICMP on a single interface
 mark_events
@@ -137,7 +135,7 @@ ip netns exec n0 ping -i0.01 -c10 -n 172.16.1.2
 wait $td_pid 2>/dev/null || true
 
 [ -s "$cap_native" ] || fail "native tcpdump capture is empty"
-tcpdump -r "$cap_native" -n | grep ICMP || fail "no ICMP in native tcpdump capture"
+$pktcheck read "$cap_native" --layer ICMP || fail "no ICMP in native tcpdump capture"
 
 # native tcpdump -D lists grout interfaces
 grtcpdump -D | grep "p0" || fail "p0 not listed by grtcpdump -D"
@@ -153,7 +151,7 @@ ip netns exec n0 ping -i0.01 -c10 -n 172.16.1.2
 wait $td_pid 2>/dev/null || true
 
 [ -s "$cap_native_all" ] || fail "native tcpdump all-capture is empty"
-tcpdump -r "$cap_native_all" -n | grep ICMP || fail "no ICMP in native all-capture"
+$pktcheck read "$cap_native_all" --layer ICMP || fail "no ICMP in native all-capture"
 
 # native tcpdump with BPF filter
 mark_events
@@ -169,7 +167,5 @@ ping_pid=$!
 wait $ping_pid $udp_pid $td_pid
 
 [ -s "$cap_bpf" ] || fail "BPF filtered capture is empty"
-tcpdump -r "$cap_bpf" -n | grep ICMP || fail "no ICMP in BPF filtered capture"
-if tcpdump -r "$cap_bpf" -n | grep UDP; then
-	fail "UDP leaked through BPF filter"
-fi
+$pktcheck read "$cap_bpf" --layer ICMP || fail "no ICMP in BPF filtered capture"
+$pktcheck read "$cap_bpf" --layer UDP --count 0 || fail "UDP leaked through BPF filter"
