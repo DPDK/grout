@@ -222,7 +222,7 @@ uint16_t rx_virtio_process(struct rte_graph *graph, struct rte_node *node, void 
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
@@ -263,7 +263,7 @@ uint16_t rx_offload_process(struct rte_graph *graph, struct rte_node *node, void
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
@@ -300,7 +300,7 @@ uint16_t rx_process(struct rte_graph *graph, struct rte_node *node, void **, uin
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
@@ -339,7 +339,7 @@ uint16_t rx_soft_rss_process(struct rte_graph *graph, struct rte_node *node, voi
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
@@ -383,7 +383,7 @@ uint16_t rx_bond_virtio_process(struct rte_graph *graph, struct rte_node *node, 
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	iface = get_bond(ctx->iface);
@@ -440,7 +440,7 @@ rx_bond_offload_process(struct rte_graph *graph, struct rte_node *node, void **,
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	iface = get_bond(ctx->iface);
@@ -487,7 +487,7 @@ uint16_t rx_bond_process(struct rte_graph *graph, struct rte_node *node, void **
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	iface = get_bond(ctx->iface);
@@ -537,7 +537,7 @@ rx_bond_soft_rss_process(struct rte_graph *graph, struct rte_node *node, void **
 	struct rte_mbuf *m;
 	uint16_t rx;
 
-	if (!iface_info_port(ctx->iface)->started)
+	if (!port_is_started(iface_info_port(ctx->iface)))
 		return 0;
 
 	iface = get_bond(ctx->iface);

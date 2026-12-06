@@ -12,13 +12,14 @@
 #include <rte_mempool.h>
 #include <rte_spinlock.h>
 
+#include <stdatomic.h>
 #include <stdint.h>
 
 GR_IFACE_INFO(GR_IFACE_TYPE_PORT, iface_info_port, {
 	BASE(__gr_iface_info_port_base);
 
 	uint16_t port_id;
-	bool started;
+	atomic_bool started; // dataplane: ro, ctlplane: rw
 	bool needs_reset;
 	bool dynamic_queue_state;
 	struct rte_mempool *pool;
@@ -35,3 +36,9 @@ GR_IFACE_INFO(GR_IFACE_TYPE_PORT, iface_info_port, {
 
 const struct iface *port_get_iface(uint16_t port_id);
 int port_allmulticast_enable(struct iface *iface);
+
+// Pairs with port_set_started() to publish/observe everything rte_eth_dev_start()
+// set up (e.g. rte_eth_fp_ops) before the dataplane is allowed to use the port.
+static inline bool port_is_started(const struct iface_info_port *p) {
+       return atomic_load_explicit(&p->started, memory_order_acquire);
+}

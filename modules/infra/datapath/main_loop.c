@@ -226,7 +226,7 @@ adaptive_irq_wait(struct worker *w, vec struct queue_map *rxqs, vec struct queue
 	vec_foreach_ref (qm, rxqs) {
 		const struct iface *iface = port_get_iface(qm->port_id);
 		// skip a port not yet registered or not started
-		if (iface == NULL || !iface_info_port(iface)->started)
+		if (iface == NULL || !port_is_started(iface_info_port(iface)))
 			continue;
 		ret = rte_eth_dev_rx_intr_enable(qm->port_id, qm->queue_id);
 		// -EAGAIN: transient (traffic pending), poll and retry next window

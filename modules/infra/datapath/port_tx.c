@@ -40,7 +40,7 @@ static inline bool tx_begin(
 	iface = mbuf_data(objs[0])->iface;
 	port = iface_info_port(iface);
 
-	if (!port->started) {
+	if (!port_is_started(port)) {
 		for (unsigned i = 0; i < nb_objs; i++) {
 			if (gr_mbuf_is_traced(objs[i])) {
 				tx_add_trace(node, objs[i], flags);

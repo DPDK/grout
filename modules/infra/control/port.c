@@ -195,6 +195,43 @@ int port_configure(struct iface_info_port *p, uint16_t n_txq_min) {
 	return 0;
 }
 
+static void port_set_started(struct iface_info_port *p, bool started) {
+       atomic_store_explicit(&p->started, started, memory_order_release);
+}
+
+int port_start(struct iface_info_port *p) {
+	int ret;
+
+	if ((ret = rte_eth_dev_start(p->port_id)) < 0)
+		return errno_log(-ret, "rte_eth_dev_start");
+	port_set_started(p, true);
+	worker_rearm_all(); // let workers (re)arm now that the port is started
+
+	return 0;
+}
+
+int port_stop(struct iface_info_port *p) {
+	int ret;
+
+	port_set_started(p, false);
+	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
+	if ((ret = rte_eth_dev_stop(p->port_id)) < 0)
+		return errno_log(-ret, "rte_eth_dev_stop");
+
+	return 0;
+}
+
+static int port_reset(struct iface_info_port *p) {
+	int ret;
+
+	port_set_started(p, false);
+	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
+	if ((ret = rte_eth_dev_reset(p->port_id)) < 0)
+		return errno_log(-ret, "rte_eth_dev_reset");
+
+	return 0;
+}
+
 static int port_up_down(struct iface *iface, bool up) {
 	struct iface_info_port *p = iface_info_port(iface);
 	int ret;
@@ -275,10 +312,8 @@ static int port_mtu_set(struct iface *iface, uint16_t mtu) {
 	struct iface_info_port *p = iface_info_port(iface);
 	int ret;
 
-	p->started = false;
-	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
-	if ((ret = rte_eth_dev_stop(p->port_id)) < 0)
-		return errno_log(-ret, "rte_eth_dev_stop");
+	if ((ret = port_stop(p)) < 0)
+		return ret;
 	ret = rte_eth_dev_set_mtu(p->port_id, mtu);
 	switch (ret) {
 	case 0:
@@ -288,10 +323,9 @@ static int port_mtu_set(struct iface *iface, uint16_t mtu) {
 	default:
 		return errno_log(-ret, "rte_eth_dev_set_mtu");
 	}
-	if ((ret = rte_eth_dev_start(p->port_id)) < 0)
-		return errno_log(-ret, "rte_eth_dev_start");
-	p->started = true;
-	worker_rearm_all(); // let workers (re)arm now that the port is started
+	if ((ret = port_start(p)) < 0)
+		return ret;
+
 	iface->mtu = mtu;
 
 	vec_foreach (struct iface *s, iface->subinterfaces)
@@ -356,16 +390,14 @@ static int iface_port_reconfig(
 		needs_configure = true;
 	}
 
-	if (p->started && (needs_configure || p->needs_reset)) {
-		p->started = false;
-		rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
+	if (port_is_started(p) && (needs_configure || p->needs_reset)) {
 		if (p->needs_reset) {
 			p->needs_reset = false;
 			needs_configure = true;
-			if ((ret = rte_eth_dev_reset(p->port_id)) < 0)
-				return errno_log(-ret, "rte_eth_dev_reset");
-		} else if ((ret = rte_eth_dev_stop(p->port_id)) < 0) {
-			return errno_log(-ret, "rte_eth_dev_stop");
+			if ((ret = port_reset(p)) < 0)
+				return ret;
+		} else if ((ret = port_stop(p)) < 0) {
+			return ret;
 		}
 	}
 
@@ -406,11 +438,8 @@ static int iface_port_reconfig(
 	if (set_attrs & GR_PORT_SET_MAC && (ret = iface_set_eth_addr(iface, &api->mac)) < 0)
 		return ret;
 
-	if (!p->started && (ret = rte_eth_dev_start(p->port_id)) < 0)
-		return errno_log(-ret, "rte_eth_dev_start");
-
-	p->started = true;
-	worker_rearm_all(); // let workers (re)arm now that the port is started
+	if (!port_is_started(p) && (ret = port_start(p)) < 0)
+		return ret;
 
 	return 0;
 }
