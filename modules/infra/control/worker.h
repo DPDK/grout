@@ -124,6 +124,8 @@ vec struct gr_stat *worker_dump_stats(uint16_t cpu_id);
 int port_unplug(struct iface_info_port *);
 int port_plug(struct iface_info_port *);
 int port_configure(struct iface_info_port *, uint16_t n_txq_min);
+int port_start(struct iface_info_port *);
+int port_stop(struct iface_info_port *);
 
 unsigned worker_count(void);
 int worker_create(unsigned cpu_id);

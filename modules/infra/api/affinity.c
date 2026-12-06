@@ -92,7 +92,7 @@ static struct api_out txq_list(const void * /*request*/, struct api_ctx *ctx) {
 			struct gr_port_txq_map q = {
 				.iface_id = iface->id,
 				.txq_id = txq_id,
-				.enabled = port->started
+				.enabled = port_is_started(port)
 					&& (!port->dynamic_queue_state
 					    || port->txq_enabled[txq_id]),
 			};

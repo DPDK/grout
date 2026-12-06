@@ -323,7 +323,7 @@ static void worker_txq_distribute(vec struct iface_info_port **ports) {
 			struct queue_map txq = {
 				.port_id = port->port_id,
 				.queue_id = queue_id,
-				.enabled = port->started,
+				.enabled = port_is_started(port),
 			};
 			vec_add(worker->txqs, txq);
 		}
@@ -347,7 +347,8 @@ int worker_queue_refresh(void) {
 			vec_foreach (port, ports) {
 				if (port->port_id != qmap->port_id || !port->dynamic_queue_state)
 					continue;
-				qmap->enabled = port->started && port->rxq_enabled[qmap->queue_id];
+				qmap->enabled = port_is_started(port)
+					&& port->rxq_enabled[qmap->queue_id];
 			}
 		}
 	}
@@ -486,21 +487,17 @@ int worker_queue_distribute(const cpu_set_t *affinity, vec struct iface_info_por
 		if (CPU_COUNT(affinity) != CPU_COUNT(&gr_config.datapath_cpus)) {
 			// Affinity was changed and contains a different number of CPUs.
 			// The number of TXQs must be adjusted accordingly.
-			bool was_started = port->started;
-			if (port->started && (ret = rte_eth_dev_stop(port->port_id)) < 0) {
-				errno_log(-ret, "rte_eth_dev_stop");
+			bool was_started = port_is_started(port);
+			if (was_started && (ret = port_stop(port)) < 0) {
 				goto end;
 			}
-			port->started = false;
 			if ((ret = port_configure(port, CPU_COUNT(affinity))) < 0) {
 				errno_log(-ret, "port_configure");
 				goto end;
 			}
-			if (was_started && (ret = rte_eth_dev_start(port->port_id)) < 0) {
-				errno_log(-ret, "rte_eth_dev_start");
+			if (was_started && (ret = port_start(port)) < 0) {
 				goto end;
 			}
-			port->started = was_started;
 		}
 
 		for (uint16_t rxq = 0; rxq < port->n_rxq; rxq++) {
@@ -526,7 +523,7 @@ int worker_queue_distribute(const cpu_set_t *affinity, vec struct iface_info_por
 			struct queue_map q = {
 				.port_id = port->port_id,
 				.queue_id = rxq,
-				.enabled = port->started && port_rxq_active(port, rxq),
+				.enabled = port_is_started(port) && port_rxq_active(port, rxq),
 			};
 			vec_add(worker->rxqs, q);
 
