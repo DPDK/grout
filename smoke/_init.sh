@@ -370,6 +370,46 @@ wait_listeners() {
 	done
 }
 
+# Matching packets by their dissected fields instead of tcpdump's text output.
+pktcheck="$(cd "$here" && pwd)/pktcheck.py"
+
+declare -A __sniff_pids
+
+# Start a background pktcheck.py sniffer in a network namespace and return
+# only once the capture is active, so that no packet can be missed by a test
+# that starts emitting traffic right after.
+# Usage: start_sniff NAME NETNS IFACE [PKTCHECK OPTIONS...]
+start_sniff() {
+	local name="$1" netns="$2" iface="$3"
+	shift 3
+
+	rm -f "$tmp/$name.ready"
+	ip netns exec "$netns" "$pktcheck" sniff "$iface" \
+		--ready "$tmp/$name.ready" "$@" > "$tmp/$name.log" 2>&1 &
+	__sniff_pids[$name]=$!
+
+	SECONDS=0
+	while ! [ -e "$tmp/$name.ready" ]; do
+		if [ "$SECONDS" -gt 10 ]; then
+			cat "$tmp/$name.log"
+			fail "sniffer '$name' did not start after 10 seconds"
+		fi
+		sleep 0.1
+	done
+}
+
+# Wait for a sniffer started by start_sniff, print what it captured and return
+# its exit status: zero when the expected packets were seen.
+wait_sniff() {
+	local name="$1" ret=0
+
+	wait "${__sniff_pids[$name]}" || ret=$?
+	unset "__sniff_pids[$name]"
+	cat "$tmp/$name.log"
+
+	return $ret
+}
+
 if [ "$run_grout" = true ]; then
 	smoke_setenv GROUT_SOCK_PATH "$tmp/grout.sock"
 	smoke_setenv GROUT_OVERRIDE_DEFAULT_ROUTE true
@@ -380,7 +420,8 @@ if [ -n "${builddir}" ]; then
 fi
 smoke_setenv PATH "$here/../cli:$PATH"
 
-require_tools grout grcli jq socat taskset ss md5sum tcpdump arping ndisc6
+require_tools grout grcli jq socat taskset ss md5sum tcpdump arping ndisc6 python3
+python3 -c "import scapy" || fail "missing required python module: scapy"
 
 grout_extra_options=""
 if [ "$test_frr" = true ] && [ "$run_frr" = true ]; then

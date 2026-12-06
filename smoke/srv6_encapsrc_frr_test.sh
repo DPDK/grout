@@ -58,13 +58,9 @@ encap_src=fd00:102::42
 set_srv6_route --encap-src $encap_src 192.168.0.0/16 p1 fd00:202:200::
 
 # capture and verify the outer source address
-ip netns exec n1 timeout 5 tcpdump -c1 -nn -l \
-	"ip6 src $encap_src" -i x-p1 > $tmp/tcpdump.out 2>&1 &
-tcpdump_pid=$!
-sleep 1
+start_sniff encapsrc n1 x-p1 --equal IPv6.src=$encap_src
 
 ip netns exec n0 ping -i0.01 -c3 -n 192.168.60.1
-wait $tcpdump_pid || true
 
-grep -q "$encap_src" $tmp/tcpdump.out \
+wait_sniff encapsrc \
 	|| fail "encapsulated packet did not use per-nexthop encap_src $encap_src"

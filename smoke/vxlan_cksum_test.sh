@@ -47,12 +47,10 @@ ip netns exec n2 bash -c \
 	'for i in $(seq 32); do echo flow > /dev/udp/192.168.100.2/2152; done'
 wait $capture_pid || true
 
-tcpdump -nn -r $tmp/vxlan-encap.pcap 2>/dev/null | awk \
-	'$4 == ">" && $5 == "10.0.0.2.4789:" {n = split($3, a, "."); print a[n]}' \
-	> $tmp/vxlan-src-ports.txt
-encap_count=$(wc -l < $tmp/vxlan-src-ports.txt)
-[ "$encap_count" -ge 16 ] ||
-	fail "expected encapsulated UDP flows on the underlay, captured $encap_count"
+$pktcheck read $tmp/vxlan-encap.pcap --count 16 \
+	--equal IP.dst=10.0.0.2 --equal UDP.dport=4789 --field UDP.sport \
+	> $tmp/vxlan-src-ports.txt ||
+	fail "too few encapsulated UDP flows on the underlay"
 # Leftover hashes from recycled mbufs give a handful of distinct ports, a
 # real per-flow hash gives one per flow (minus the odd collision).
 uniq_ports=$(sort -u $tmp/vxlan-src-ports.txt | wc -l)

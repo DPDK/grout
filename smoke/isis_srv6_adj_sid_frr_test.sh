@@ -151,27 +151,14 @@ esac
 # if the L3 nexthop is really used.
 ip -n isis-peer -6 route add 5f00:100::/48 via 2001:db8:1::1 dev x-p0
 
-# Start the capture before the traffic. ping6 -i0.2 -c5 is done emitting after
-# 0.8s, which tcpdump may not beat to opening its capture.
-capture=$(mktemp)
-ip netns exec isis-peer timeout 5 tcpdump -c1 -pnnli x-p0 ip6 dst "$shifted_dst" >"$capture" 2>&1 &
-tcpdump_pid=$!
-for _ in $(seq 50); do
-	if grep -q "listening on" "$capture"; then
-		break
-	fi
-	sleep 0.1
-done
+start_sniff adjsid isis-peer x-p0 --filter "ip6 dst $shifted_dst"
 
 ip netns exec isis-peer ping6 -i0.2 -c5 -n 5f00:100:0:1:: >/dev/null 2>&1 &
 ping_pid=$!
 
-if ! wait $tcpdump_pid; then
-	cat "$capture"
-	rm -f "$capture"
+if ! wait_sniff adjsid; then
 	wait $ping_pid
 	grcli trace show count 20
 	fail "END.X did not forward the packet to the adjacency"
 fi
-rm -f "$capture"
 wait $ping_pid || true
