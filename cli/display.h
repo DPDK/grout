@@ -30,6 +30,9 @@ struct gr_table;
 // to determine optimal column widths, then printed immediately.
 struct gr_table *gr_table_new(void);
 
+// Enable/disable human readable numbers.
+void gr_table_set_human_readable(struct gr_table *, bool human);
+
 // Append a column definition. Must be called before any row is printed.
 void gr_table_column(struct gr_table *, const char *name, gr_display_flags_t flags);
 
@@ -54,6 +57,9 @@ struct gr_object *gr_object_new(char **bufp);
 
 // Allocate a new structured key-value output context writing to the given stream.
 struct gr_object *gr_object_new_fp(FILE *fp);
+
+// Enable/disable human readable numbers.
+void gr_object_set_human_readable(struct gr_object *, bool human);
 
 // Set text mode separators (default: ": " between key/value, "\n" between fields).
 // Only affects text output, JSON is unchanged.

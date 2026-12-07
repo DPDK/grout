@@ -42,3 +42,6 @@ const char *gr_log_level_name(uint32_t level);
 // Parse a log level string name to its numeric value.
 // Returns -1 on error with errno set.
 int gr_log_level_parse(const char *name);
+
+// Format a number into a human-readable form (e.g. 12734234 -> "12.7M").
+int human_readable(char *buf, size_t len, int64_t value);

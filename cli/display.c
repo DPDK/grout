@@ -5,6 +5,9 @@
 #include "display.h"
 
 #include <gr_macro.h>
+#include <gr_string.h>
+
+#include <ecoli.h>
 
 #include <assert.h>
 #include <ctype.h>
@@ -60,6 +63,8 @@ struct gr_table {
 	bool buffering;
 	// JSON: true before the first row is printed (controls '[' vs ',').
 	bool first_row;
+	// Try to format numbers in a human readable form (e.g. 1.23M).
+	bool human_nums;
 };
 
 static unsigned term_rows(void) {
@@ -76,6 +81,7 @@ struct gr_table *gr_table_new(void) {
 		return NULL;
 
 	t->first_row = true;
+	t->human_nums = false;
 
 	if (json_output)
 		return t;
@@ -88,6 +94,11 @@ struct gr_table *gr_table_new(void) {
 		return NULL;
 	}
 	return t;
+}
+
+void gr_table_set_human_readable(struct gr_table *t, bool human) {
+	assert(t != NULL);
+	t->human_nums = human;
 }
 
 void gr_table_column(struct gr_table *t, const char *name, gr_display_flags_t flags) {
@@ -271,6 +282,11 @@ void gr_table_cell(struct gr_table *t, unsigned col, const char *fmt, ...) {
 	va_start(ap, fmt);
 	vsnprintf(t->cur_row.cells[col], CELL_SIZE, fmt, ap);
 	va_end(ap);
+
+	if (t->human_nums && !json_output && t->cols[col].flags & GR_DISP_INT) {
+		int64_t num = strtoll(t->cur_row.cells[col], NULL, 10);
+		human_readable(t->cur_row.cells[col], sizeof(t->cur_row.cells[col]), num);
+	}
 }
 
 int gr_table_print_row(struct gr_table *t) {
@@ -332,6 +348,8 @@ struct gr_object {
 	// True when a separator must be printed before the next value.
 	// In JSON mode: a comma. In text mode: the field_sep string.
 	bool needs_sep;
+	// Try to format numbers in a human readable form (e.g. 1.23M).
+	bool human_nums;
 	// Current nesting depth (incremented by open, decremented by close).
 	unsigned depth;
 	// Saved needs_sep state for each nesting level, restored on
@@ -366,6 +384,7 @@ struct gr_object *gr_object_new(char **bufp) {
 	}
 	o->kv_sep = ": ";
 	o->field_sep = "\n";
+	o->human_nums = false;
 	if (o->json)
 		fputc('{', o->fp);
 	return o;
@@ -380,9 +399,15 @@ struct gr_object *gr_object_new_fp(FILE *fp) {
 	o->json = json_output;
 	o->kv_sep = ": ";
 	o->field_sep = "\n";
+	o->human_nums = false;
 	if (o->json)
 		fputc('{', o->fp);
 	return o;
+}
+
+void gr_object_set_human_readable(struct gr_object *o, bool human) {
+	assert(o != NULL);
+	o->human_nums = human;
 }
 
 void gr_object_set_separators(struct gr_object *o, const char *kv_sep, const char *field_sep) {
@@ -441,6 +466,10 @@ void gr_object_field(
 			fputs(o->field_sep, o->fp);
 		o->needs_sep = true;
 		print_text_indent(o);
+		if (o->human_nums && !json_output && flags & GR_DISP_INT) {
+			int64_t num = strtoll(buf, NULL, 10);
+			human_readable(buf, sizeof(buf), num);
+		}
 		fprintf(o->fp, "%s%s%s", key, o->kv_sep, buf);
 	}
 }
