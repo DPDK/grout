@@ -418,6 +418,49 @@ static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *
 		return CMD_ERROR;
 
 	resp = resp_ptr;
+	struct gr_iface_stats_get_resp *snapshot = malloc(
+		sizeof(*resp) + resp->n_stats * sizeof(*resp->stats)
+	);
+	if (snapshot == NULL) {
+		free(resp_ptr);
+		return CMD_ERROR;
+	}
+	memcpy(snapshot, resp, sizeof(*resp) + resp->n_stats * sizeof(*resp->stats));
+
+	static struct gr_iface_stats_get_resp *last;
+
+	for (uint16_t i = 0; i < resp->n_stats; i++) {
+		struct gr_iface_stats s = resp->stats[i];
+		const struct gr_iface_stats *prev = NULL;
+
+		if (arg_str(p, "absolute") == NULL && last != NULL) {
+			for (uint16_t j = 0; j < last->n_stats; j++) {
+				if (last->stats[j].iface_id == s.iface_id) {
+					prev = &last->stats[j];
+					break;
+				}
+			}
+		}
+		if (prev == NULL)
+			continue;
+
+#define delta(field) s.field -= s.field >= prev->field ? prev->field : 0
+		delta(rx_packets);
+		delta(rx_bytes);
+		delta(rx_drops);
+		delta(tx_packets);
+		delta(tx_bytes);
+		delta(tx_errors);
+		delta(cp_rx_packets);
+		delta(cp_rx_bytes);
+		delta(cp_tx_packets);
+		delta(cp_tx_bytes);
+#undef delta
+		resp->stats[i] = s;
+	}
+
+	free(last);
+	last = snapshot;
 
 	struct gr_table *table = gr_table_new();
 	if (arg_str(p, "exact") == NULL)
@@ -721,10 +764,11 @@ static int ctx_init(struct ec_node *root) {
 
 	ret = CLI_COMMAND(
 		INTERFACE_CTX(root),
-		"stats [exact,COUNTER_TYPE]",
+		"stats [exact,absolute,COUNTER_TYPE]",
 		iface_stats,
 		"Show interface counters.",
 		with_help("Print exact values.", ec_node_str("exact", "exact")),
+		with_help("Print absolute values.", ec_node_str("absolute", "absolute")),
 		COUNTER_TYPES
 	);
 	if (ret < 0)

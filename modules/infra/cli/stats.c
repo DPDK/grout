@@ -10,6 +10,7 @@
 
 #include <ecoli.h>
 
+#include <fnmatch.h>
 #include <inttypes.h>
 #include <string.h>
 
@@ -53,21 +54,23 @@ static int stats_order_topo(const void *sa, const void *sb) {
 
 static cmd_status_t stats_get(struct gr_api_client *c, const struct ec_pnode *p) {
 	struct gr_stats_get_req req = {.flags = 0, .cpu_id = UINT16_MAX};
+	struct gr_stats_get_resp *resp, *snapshot;
 	bool brief = arg_str(p, "brief") != NULL;
-	struct gr_stats_get_resp *resp;
 	void *resp_ptr = NULL;
 	const char *pattern;
+	size_t type;
 
 	if (arg_str(p, "hardware") != NULL)
 		req.flags |= GR_STATS_F_HW;
 	else
 		req.flags |= GR_STATS_F_SW;
-	if (arg_str(p, "zero") != NULL)
-		req.flags |= GR_STATS_F_ZERO;
+	type = (req.flags & GR_STATS_F_HW) != 0;
+	// Fetch all stats so filtered-out values still update the delta baseline.
+	req.flags |= GR_STATS_F_ZERO;
 	pattern = arg_str(p, "PATTERN");
 	if (pattern == NULL)
 		pattern = "*";
-	snprintf(req.pattern, sizeof(req.pattern), "%s", pattern);
+	snprintf(req.pattern, sizeof(req.pattern), "*");
 	if (arg_u16(p, "CPU", &req.cpu_id) < 0 && errno != ENOENT)
 		goto fail;
 
@@ -75,6 +78,54 @@ static cmd_status_t stats_get(struct gr_api_client *c, const struct ec_pnode *p)
 		goto fail;
 
 	resp = resp_ptr;
+	snapshot = malloc(sizeof(*resp) + resp->n_stats * sizeof(*resp->stats));
+	if (snapshot == NULL)
+		goto fail;
+	memcpy(snapshot, resp, sizeof(*resp) + resp->n_stats * sizeof(*resp->stats));
+	qsort(snapshot->stats, snapshot->n_stats, sizeof(*snapshot->stats), stats_order_name);
+
+	static struct {
+		struct gr_stats_get_resp *resp;
+		uint16_t cpu_id;
+	} last_stats[2];
+
+	if (arg_str(p, "absolute") == NULL && last_stats[type].resp != NULL
+	    && last_stats[type].cpu_id == req.cpu_id) {
+		struct gr_stats_get_resp *last = last_stats[type].resp;
+		for (size_t i = 0; i < resp->n_stats; i++) {
+			struct gr_stat *s = &resp->stats[i];
+			const struct gr_stat *prev = bsearch(
+				s,
+				last->stats,
+				last->n_stats,
+				sizeof(*last->stats),
+				stats_order_name
+			);
+			if (prev == NULL)
+				continue;
+			s->packets -= s->packets >= prev->packets ? prev->packets : 0;
+			s->batches -= s->batches >= prev->batches ? prev->batches : 0;
+			s->cycles -= s->cycles >= prev->cycles ? prev->cycles : 0;
+		}
+	}
+	free(last_stats[type].resp);
+	last_stats[type].resp = snapshot;
+	last_stats[type].cpu_id = req.cpu_id;
+
+	size_t n_stats = 0;
+	// Repeat the API's pattern and zero filtering, but on the computed deltas.
+	for (size_t i = 0; i < resp->n_stats; i++) {
+		struct gr_stat *s = &resp->stats[i];
+		if (fnmatch(pattern, s->name, 0) != 0)
+			continue;
+		// idle and overhead count batches even when they process no packets.
+		if (arg_str(p, "zero") == NULL && s->packets == 0
+		    && (s->batches == 0
+			|| (strcmp(s->name, "idle") != 0 && strcmp(s->name, "overhead") != 0)))
+			continue;
+		resp->stats[n_stats++] = *s;
+	}
+	resp->n_stats = n_stats;
 
 	const char *order = arg_str(p, "ORDER") ?: "";
 	int (*sort_func)(const void *, const void *);
@@ -99,8 +150,7 @@ static cmd_status_t stats_get(struct gr_api_client *c, const struct ec_pnode *p)
 			gr_object_set_human_readable(o, true);
 		for (size_t i = 0; i < resp->n_stats; i++) {
 			const struct gr_stat *s = &resp->stats[i];
-			if (req.flags & GR_STATS_F_HW || brief)
-				gr_object_field(o, s->name, GR_DISP_INT, "%lu", s->packets);
+			gr_object_field(o, s->name, GR_DISP_INT, "%lu", s->packets);
 		}
 		gr_object_free(o);
 	} else {
@@ -171,7 +221,7 @@ static int ctx_init(struct ec_node *root) {
 		return ret;
 	ret = CLI_COMMAND(
 		STATS_CTX(root),
-		"[show] [(software|hardware),brief,zero,exact,"
+		"[show] [(software|hardware),brief,zero,exact,absolute,"
 		"(pattern PATTERN),(cpu CPU),(order ORDER)]",
 		stats_get,
 		"Print statistics.",
@@ -179,6 +229,7 @@ static int ctx_init(struct ec_node *root) {
 		with_help("Print hardware stats.", ec_node_str("hardware", "hardware")),
 		with_help("Only print packet counts.", ec_node_str("brief", "brief")),
 		with_help("Print exact values.", ec_node_str("exact", "exact")),
+		with_help("Print absolute values.", ec_node_str("absolute", "absolute")),
 		with_help(
 			"Only return stats from one CPU.",
 			ec_node_uint("CPU", 0, UINT16_MAX - 1, 10)

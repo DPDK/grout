@@ -187,6 +187,29 @@ accounted=$(grcli -j stats show software zero |
 	jq '.[] | select(.node == "ctlplane.rx_bad_ether_type") | .packets')
 [ "$accounted" = 10 ] || fail "all 10 errors should be accounted, got $accounted"
 
+grcli -ej <<'EOF' | jq -se '
+  length == 4 and
+  (.[0][0].packets == 10) and
+  (.[1][0].packets == 0) and
+  (.[2][0].packets == 10) and
+  (.[3][0].packets == 0)
+' || fail "stats should show deltas and allow absolute snapshots"
+stats show software exact pattern ctlplane.rx_bad_ether_type
+stats show software exact zero pattern ctlplane.rx_bad_ether_type
+stats show software exact absolute pattern ctlplane.rx_bad_ether_type
+stats show software exact zero pattern ctlplane.rx_bad_ether_type
+EOF
+
+grcli -ej <<'EOF' | jq -se '
+  length == 3 and
+  (.[1] | all(.[]; .cp_tx_packets == 0)) and
+  (.[0] | map(.cp_tx_packets)) == (.[2] | map(.cp_tx_packets))
+' || fail "interface stats should show deltas and allow absolute snapshots"
+interface stats exact cp
+interface stats exact cp
+interface stats exact cp absolute
+EOF
+
 # "stats reset" clears the control-plane counters.
 grcli stats reset
 accounted=$(grcli -j stats show software zero |
