@@ -95,6 +95,8 @@ static cmd_status_t stats_get(struct gr_api_client *c, const struct ec_pnode *p)
 	if (req.flags & GR_STATS_F_HW || brief) {
 		qsort(resp->stats, resp->n_stats, sizeof(*resp->stats), sort_func);
 		struct gr_object *o = gr_object_new(NULL);
+		if (arg_str(p, "exact") == NULL)
+			gr_object_set_human_readable(o, true);
 		for (size_t i = 0; i < resp->n_stats; i++) {
 			const struct gr_stat *s = &resp->stats[i];
 			if (req.flags & GR_STATS_F_HW || brief)
@@ -103,6 +105,8 @@ static cmd_status_t stats_get(struct gr_api_client *c, const struct ec_pnode *p)
 		gr_object_free(o);
 	} else {
 		struct gr_table *table = gr_table_new();
+		if (arg_str(p, "exact") == NULL)
+			gr_table_set_human_readable(table, true);
 		gr_table_column(table, "NODE", GR_DISP_LEFT); // 0
 		gr_table_column(table, "BATCHES", GR_DISP_RIGHT | GR_DISP_INT); // 1
 		gr_table_column(table, "PACKETS", GR_DISP_RIGHT | GR_DISP_INT); // 2
@@ -161,12 +165,14 @@ static int ctx_init(struct ec_node *root) {
 		return ret;
 	ret = CLI_COMMAND(
 		STATS_CTX(root),
-		"[show] [(software|hardware),brief,zero,(pattern PATTERN),(cpu CPU),(order ORDER)]",
+		"[show] [(software|hardware),brief,zero,exact,"
+		"(pattern PATTERN),(cpu CPU),(order ORDER)]",
 		stats_get,
 		"Print statistics.",
 		with_help("Print software stats (default).", ec_node_str("software", "software")),
 		with_help("Print hardware stats.", ec_node_str("hardware", "hardware")),
 		with_help("Only print packet counts.", ec_node_str("brief", "brief")),
+		with_help("Print exact values.", ec_node_str("exact", "exact")),
 		with_help(
 			"Only return stats from one CPU.",
 			ec_node_uint("CPU", 0, UINT16_MAX - 1, 10)

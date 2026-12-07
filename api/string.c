@@ -199,3 +199,34 @@ int parse_uint(unsigned *u, const char *s, unsigned base, unsigned min, unsigned
 
 	return 0;
 }
+
+static const char *units[] = {"K", "M", "G", "T", "P", "E"};
+#define ORDER 1000.0
+
+int human_readable(char *buf, size_t len, int64_t value) {
+	const char *unit = "", *sign = "";
+	double human_value = value;
+	unsigned i = 0;
+
+	if (human_value < 0) {
+		human_value = -human_value;
+		sign = "-";
+	}
+
+	while (human_value >= ORDER && i < ARRAY_DIM(units)) {
+		human_value /= ORDER;
+		unit = units[i++];
+	}
+	// Promote when the value would round to 1000 of the current unit.
+	if (i < ARRAY_DIM(units) && human_value >= ORDER - 0.5) {
+		human_value /= ORDER;
+		unit = units[i++];
+	}
+
+	if (unit[0] == '\0')
+		return snprintf(buf, len, "%ld", value);
+	else if (human_value < (ORDER / 10))
+		return snprintf(buf, len, "%s%.1f%s", sign, human_value, unit);
+
+	return snprintf(buf, len, "%s%.0f%s", sign, human_value, unit);
+}

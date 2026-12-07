@@ -95,6 +95,31 @@ static void _assert_cpuset_equal(const char *s, const cpu_set_t *set, ...) {
 
 #define assert_cpuset_equal(s, set, ...) _assert_cpuset_equal(s, set, __VA_ARGS__, -1)
 
+static void format_human(void **) {
+	char buf[64];
+
+	human_readable(buf, sizeof(buf), 0);
+	assert_string_equal(buf, "0");
+	human_readable(buf, sizeof(buf), 999);
+	assert_string_equal(buf, "999");
+	human_readable(buf, sizeof(buf), 1000);
+	assert_string_equal(buf, "1.0K");
+	human_readable(buf, sizeof(buf), 1500);
+	assert_string_equal(buf, "1.5K");
+	human_readable(buf, sizeof(buf), 2500000);
+	assert_string_equal(buf, "2.5M");
+	human_readable(buf, sizeof(buf), 999999);
+	assert_string_equal(buf, "1.0M");
+	human_readable(buf, sizeof(buf), 999499);
+	assert_string_equal(buf, "999K");
+	human_readable(buf, sizeof(buf), 999999999999LL);
+	assert_string_equal(buf, "1.0T");
+	human_readable(buf, sizeof(buf), 12000000000LL);
+	assert_string_equal(buf, "12.0G");
+	human_readable(buf, sizeof(buf), -1500);
+	assert_string_equal(buf, "-1.5K");
+}
+
 static void parse(void **) {
 	cpu_set_t set;
 
@@ -121,6 +146,7 @@ static void parse(void **) {
 int main(void) {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(format),
+		cmocka_unit_test(format_human),
 		cmocka_unit_test(parse),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);
