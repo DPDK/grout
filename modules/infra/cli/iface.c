@@ -407,7 +407,7 @@ static cmd_status_t iface_list(struct gr_api_client *c, const struct ec_pnode *p
 	return ret < 0 ? CMD_ERROR : CMD_SUCCESS;
 }
 
-static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode * /*p*/) {
+static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *p) {
 	struct gr_iface_stats_get_resp *resp = NULL;
 	void *resp_ptr = NULL;
 
@@ -417,6 +417,8 @@ static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *
 	resp = resp_ptr;
 
 	struct gr_table *table = gr_table_new();
+	if (arg_str(p, "exact") == NULL)
+		gr_table_set_human_readable(table, true);
 	gr_table_column(table, "INTERFACE", GR_DISP_LEFT); // 0
 	gr_table_column(table, "RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT); // 1
 	gr_table_column(table, "RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT); // 2
@@ -452,7 +454,7 @@ static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *
 	return CMD_SUCCESS;
 }
 
-static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode * /*p*/) {
+static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode *p) {
 	const struct gr_iface_stats_get_resp *resp1, *resp2;
 	void *resp1_ptr = NULL, *resp2_ptr = NULL;
 	cmd_status_t status = CMD_ERROR;
@@ -468,6 +470,8 @@ static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode *
 	resp2 = resp2_ptr;
 
 	struct gr_table *table = gr_table_new();
+	if (arg_str(p, "exact") == NULL)
+		gr_table_set_human_readable(table, true);
 	gr_table_column(table, "INTERFACE", GR_DISP_LEFT); // 0
 	gr_table_column(table, "RX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT); // 1
 	gr_table_column(table, "RX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT); // 2
@@ -666,12 +670,22 @@ static int ctx_init(struct ec_node *root) {
 	if (ret < 0)
 		return ret;
 
-	ret = CLI_COMMAND(INTERFACE_CTX(root), "stats", iface_stats, "Show interface counters.");
+	ret = CLI_COMMAND(
+		INTERFACE_CTX(root),
+		"stats [exact]",
+		iface_stats,
+		"Show interface counters.",
+		with_help("Print exact values.", ec_node_str("exact", "exact"))
+	);
 	if (ret < 0)
 		return ret;
 
 	ret = CLI_COMMAND(
-		INTERFACE_CTX(root), "rates", iface_rates, "Show interface counter rates."
+		INTERFACE_CTX(root),
+		"rates [exact]",
+		iface_rates,
+		"Show interface counter rates.",
+		with_help("Print exact values.", ec_node_str("exact", "exact"))
 	);
 	if (ret < 0)
 		return ret;
