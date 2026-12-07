@@ -107,12 +107,18 @@ static cmd_status_t stats_get(struct gr_api_client *c, const struct ec_pnode *p)
 		struct gr_table *table = gr_table_new();
 		if (arg_str(p, "exact") == NULL)
 			gr_table_set_human_readable(table, true);
-		gr_table_column(table, "NODE", GR_DISP_LEFT); // 0
-		gr_table_column(table, "BATCHES", GR_DISP_RIGHT | GR_DISP_INT); // 1
-		gr_table_column(table, "PACKETS", GR_DISP_RIGHT | GR_DISP_INT); // 2
-		gr_table_column(table, "PKTS/BATCH", GR_DISP_RIGHT | GR_DISP_FLOAT); // 3
-		gr_table_column(table, "CYCLES/BATCH", GR_DISP_RIGHT | GR_DISP_FLOAT); // 4
-		gr_table_column(table, "CYCLES/PKT", GR_DISP_RIGHT | GR_DISP_FLOAT); // 5
+
+		unsigned node, batches, packets, pkts_batch, cycles_batch, cycles_pkt_col;
+		node = gr_table_column(table, "NODE", GR_DISP_LEFT);
+		batches = gr_table_column(table, "BATCHES", GR_DISP_RIGHT | GR_DISP_INT);
+		packets = gr_table_column(table, "PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+		pkts_batch = gr_table_column(table, "PKTS/BATCH", GR_DISP_RIGHT | GR_DISP_FLOAT);
+		cycles_batch = gr_table_column(
+			table, "CYCLES/BATCH", GR_DISP_RIGHT | GR_DISP_FLOAT
+		);
+		cycles_pkt_col = gr_table_column(
+			table, "CYCLES/PKT", GR_DISP_RIGHT | GR_DISP_FLOAT
+		);
 
 		qsort(resp->stats, resp->n_stats, sizeof(*resp->stats), sort_func);
 
@@ -127,12 +133,12 @@ static cmd_status_t stats_get(struct gr_api_client *c, const struct ec_pnode *p)
 			if (s->packets != 0)
 				cycles_pkt = ((double)s->cycles) / ((double)s->packets);
 
-			gr_table_cell(table, 0, "%s", s->name);
-			gr_table_cell(table, 1, "%lu", s->batches);
-			gr_table_cell(table, 2, "%lu", s->packets);
-			gr_table_cell(table, 3, "%.01f", pkt_call);
-			gr_table_cell(table, 4, "%.01f", cycles_call);
-			gr_table_cell(table, 5, "%.01f", cycles_pkt);
+			gr_table_cell(table, node, "%s", s->name);
+			gr_table_cell(table, batches, "%lu", s->batches);
+			gr_table_cell(table, packets, "%lu", s->packets);
+			gr_table_cell(table, pkts_batch, "%.01f", pkt_call);
+			gr_table_cell(table, cycles_batch, "%.01f", cycles_call);
+			gr_table_cell(table, cycles_pkt_col, "%.01f", cycles_pkt);
 
 			if (gr_table_print_row(table) < 0)
 				break;

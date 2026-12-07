@@ -106,14 +106,52 @@ static inline int cli_parse_route_origin(const struct ec_pnode *p, gr_nh_origin_
 	return -1;
 }
 
+// Column indexes for tables whose columns are defined by the infra CLI and
+// filled by address/route family implementations.
+enum cli_addr_col {
+	ADDR_COL_IFACE,
+	ADDR_COL_FAMILY,
+	ADDR_COL_ADDR,
+	ADDR_COL_EXPOSED,
+	ADDR_COL_COUNT,
+};
+
+enum cli_route_col {
+	ROUTE_COL_VRF,
+	ROUTE_COL_FAMILY,
+	ROUTE_COL_DEST,
+	ROUTE_COL_ORIGIN,
+	ROUTE_COL_NH,
+	ROUTE_COL_COUNT,
+};
+
+enum cli_route_config_col {
+	RTCONF_COL_VRF,
+	RTCONF_COL_FAMILY,
+	RTCONF_COL_ROUTES,
+	RTCONF_COL_TBL8,
+	RTCONF_COL_COUNT,
+};
+
 struct cli_route_ops {
 	addr_family_t af;
 	cmd_cb_t add;
 	cmd_cb_t del;
 	cmd_cb_t get;
-	int (*list)(struct gr_api_client *, uint16_t vrf_id, struct gr_table *, uint16_t max);
+	int (*list)(
+		struct gr_api_client *,
+		uint16_t vrf_id,
+		struct gr_table *,
+		const unsigned *cols,
+		uint16_t max
+	);
 	cmd_cb_t config_set;
-	int (*config_show)(struct gr_api_client *, uint16_t vrf_id, struct gr_table *);
+	int (*config_show)(
+		struct gr_api_client *,
+		uint16_t vrf_id,
+		struct gr_table *,
+		const unsigned *cols
+	);
 	STAILQ_ENTRY(cli_route_ops) next;
 };
 
@@ -123,7 +161,12 @@ struct cli_addr_ops {
 	cmd_cb_t del;
 	cmd_cb_t expose;
 	cmd_cb_t unexpose;
-	int (*list)(struct gr_api_client *, uint16_t iface_id, struct gr_table *);
+	int (*list)(
+		struct gr_api_client *,
+		uint16_t iface_id,
+		struct gr_table *,
+		const unsigned *cols
+	);
 	int (*flush)(struct gr_api_client *, uint16_t iface_id);
 	STAILQ_ENTRY(cli_addr_ops) next;
 };
