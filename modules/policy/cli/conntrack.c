@@ -20,51 +20,53 @@ static cmd_status_t conn_list(struct gr_api_client *c, const struct ec_pnode *) 
 	int ret;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "IFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "ID", GR_DISP_RIGHT); // 1
-	gr_table_column(table, "STATE", GR_DISP_LEFT); // 2
-	gr_table_column(table, "FLOW", GR_DISP_LEFT); // 3
-	gr_table_column(table, "SRC", GR_DISP_LEFT); // 4
-	gr_table_column(table, "DST", GR_DISP_LEFT); // 5
-	gr_table_column(table, "PROTO", GR_DISP_LEFT); // 6
-	gr_table_column(table, "SPORT", GR_DISP_RIGHT | GR_DISP_INT); // 7
-	gr_table_column(table, "DPORT", GR_DISP_RIGHT | GR_DISP_INT); // 8
-	gr_table_column(table, "LAST_UPDATE", GR_DISP_RIGHT); // 9
+
+	unsigned iface, id, state, flow, src, dst, proto, sport, dport, last_update;
+	iface = gr_table_column(table, "IFACE", GR_DISP_LEFT);
+	id = gr_table_column(table, "ID", GR_DISP_RIGHT);
+	state = gr_table_column(table, "STATE", GR_DISP_LEFT);
+	flow = gr_table_column(table, "FLOW", GR_DISP_LEFT);
+	src = gr_table_column(table, "SRC", GR_DISP_LEFT);
+	dst = gr_table_column(table, "DST", GR_DISP_LEFT);
+	proto = gr_table_column(table, "PROTO", GR_DISP_LEFT);
+	sport = gr_table_column(table, "SPORT", GR_DISP_RIGHT | GR_DISP_INT);
+	dport = gr_table_column(table, "DPORT", GR_DISP_RIGHT | GR_DISP_INT);
+	last_update = gr_table_column(table, "LAST_UPDATE", GR_DISP_RIGHT);
 
 	now = gr_clock_ns();
 
 	gr_api_client_stream_foreach (conn, ret, c, GR_CONNTRACK_LIST, 0, NULL) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, conn->iface_id));
-		gr_table_cell(table, 1, "0x%08x", conn->id);
-		gr_table_cell(table, 2, "%s", gr_conn_state_name(conn->state));
-		gr_table_cell(table, 3, "fwd");
-		gr_table_cell(table, 4, IP4_F, &conn->fwd_flow.src);
-		gr_table_cell(table, 5, IP4_F, &conn->fwd_flow.dst);
+		gr_table_cell(table, iface, "%s", iface_name_from_id(c, conn->iface_id));
+		gr_table_cell(table, id, "0x%08x", conn->id);
+		gr_table_cell(table, state, "%s", gr_conn_state_name(conn->state));
+		gr_table_cell(table, flow, "fwd");
+		gr_table_cell(table, src, IP4_F, &conn->fwd_flow.src);
+		gr_table_cell(table, dst, IP4_F, &conn->fwd_flow.dst);
 
 		switch (conn->proto) {
 		case IPPROTO_ICMP:
-			gr_table_cell(table, 6, "ICMP");
+			gr_table_cell(table, proto, "ICMP");
 			break;
 		case IPPROTO_TCP:
-			gr_table_cell(table, 6, "TCP");
+			gr_table_cell(table, proto, "TCP");
 			break;
 		case IPPROTO_UDP:
-			gr_table_cell(table, 6, "UDP");
+			gr_table_cell(table, proto, "UDP");
 			break;
 		}
 
-		gr_table_cell(table, 7, "%u", ntohs(conn->fwd_flow.src_id));
-		gr_table_cell(table, 8, "%u", ntohs(conn->fwd_flow.dst_id));
-		gr_table_cell(table, 9, "%ld", (now - conn->last_update) / GR_NS_PER_S);
+		gr_table_cell(table, sport, "%u", ntohs(conn->fwd_flow.src_id));
+		gr_table_cell(table, dport, "%u", ntohs(conn->fwd_flow.dst_id));
+		gr_table_cell(table, last_update, "%ld", (now - conn->last_update) / GR_NS_PER_S);
 
 		if (gr_table_print_row(table) < 0)
 			break;
 
-		gr_table_cell(table, 3, "rev");
-		gr_table_cell(table, 4, IP4_F, &conn->rev_flow.src);
-		gr_table_cell(table, 5, IP4_F, &conn->rev_flow.dst);
-		gr_table_cell(table, 7, "%u", ntohs(conn->rev_flow.src_id));
-		gr_table_cell(table, 8, "%u", ntohs(conn->rev_flow.dst_id));
+		gr_table_cell(table, flow, "rev");
+		gr_table_cell(table, src, IP4_F, &conn->rev_flow.src);
+		gr_table_cell(table, dst, IP4_F, &conn->rev_flow.dst);
+		gr_table_cell(table, sport, "%u", ntohs(conn->rev_flow.src_id));
+		gr_table_cell(table, dport, "%u", ntohs(conn->rev_flow.dst_id));
 
 		if (gr_table_print_row(table) < 0)
 			break;

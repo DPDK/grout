@@ -62,15 +62,17 @@ static cmd_status_t vtep_show(struct gr_api_client *c, const struct ec_pnode *p)
 		return CMD_ERROR;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "VNI", GR_DISP_RIGHT | GR_DISP_INT); // 0
-	gr_table_column(table, "VRF", GR_DISP_LEFT); // 1
-	gr_table_column(table, "ADDR", GR_DISP_LEFT); // 2
+	unsigned vni, vrf, addr;
+
+	vni = gr_table_column(table, "VNI", GR_DISP_RIGHT | GR_DISP_INT);
+	vrf = gr_table_column(table, "VRF", GR_DISP_LEFT);
+	addr = gr_table_column(table, "ADDR", GR_DISP_LEFT);
 
 	gr_api_client_stream_foreach (entry, ret, c, GR_FLOOD_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%u", entry->vtep.vni);
-		gr_table_cell(table, 1, "%s", iface_name_from_id(c, entry->vrf_id));
+		gr_table_cell(table, vni, "%u", entry->vtep.vni);
+		gr_table_cell(table, vrf, "%s", iface_name_from_id(c, entry->vrf_id));
 		gr_table_cell(
-			table, 2, ADDR_F, ADDR_W(entry->vtep.addr.af), &entry->vtep.addr.addr
+			table, addr, ADDR_F, ADDR_W(entry->vtep.addr.af), &entry->vtep.addr.addr
 		);
 
 		if (gr_table_print_row(table) < 0)

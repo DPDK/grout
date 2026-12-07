@@ -6,6 +6,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+// Maximum number of columns in a table.
+#define GR_TABLE_MAX_COLS 16
+
 // Display flags control text alignment and JSON value types.
 // Alignment flags are mutually exclusive. JSON type flags can be OR'd
 // with alignment.
@@ -33,8 +36,8 @@ struct gr_table *gr_table_new(void);
 // Enable/disable human readable numbers.
 void gr_table_set_human_readable(struct gr_table *, bool human);
 
-// Append a column definition. Must be called before any row is printed.
-void gr_table_column(struct gr_table *, const char *name, gr_display_flags_t flags);
+// Append a column definition. Must be called before any row is printed. Returns column index.
+unsigned gr_table_column(struct gr_table *, const char *name, gr_display_flags_t flags);
 
 // Set a cell value in the current row by column index (0-based).
 void gr_table_cell(struct gr_table *, unsigned col, const char *fmt, ...)

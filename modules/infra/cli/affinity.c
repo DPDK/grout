@@ -82,21 +82,23 @@ static cmd_status_t qmap_list(struct gr_api_client *c, const struct ec_pnode *p)
 		rx = tx = true;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "DIR", GR_DISP_LEFT); // 0
-	gr_table_column(table, "CPU_IDS", GR_DISP_LEFT); // 1
-	gr_table_column(table, "IFACE", GR_DISP_LEFT); // 2
-	gr_table_column(table, "QUEUE_ID", GR_DISP_RIGHT | GR_DISP_INT); // 3
-	gr_table_column(table, "ENABLED", GR_DISP_BOOL); // 4
+
+	unsigned dir, cpu_ids, iface, queue_id, enabled;
+	dir = gr_table_column(table, "DIR", GR_DISP_LEFT);
+	cpu_ids = gr_table_column(table, "CPU_IDS", GR_DISP_LEFT);
+	iface = gr_table_column(table, "IFACE", GR_DISP_LEFT);
+	queue_id = gr_table_column(table, "QUEUE_ID", GR_DISP_RIGHT | GR_DISP_INT);
+	enabled = gr_table_column(table, "ENABLED", GR_DISP_BOOL);
 
 	if (rx) {
 		const struct gr_port_rxq_map *q;
 
 		gr_api_client_stream_foreach (q, ret, c, GR_AFFINITY_RXQ_LIST, 0, NULL) {
-			gr_table_cell(table, 0, "%s", "rx");
-			gr_table_cell(table, 1, "%u", q->cpu_id);
-			gr_table_cell(table, 2, "%s", iface_name_from_id(c, q->iface_id));
-			gr_table_cell(table, 3, "%u", q->rxq_id);
-			gr_table_cell(table, 4, "%s", q->enabled ? "true" : "false");
+			gr_table_cell(table, dir, "%s", "rx");
+			gr_table_cell(table, cpu_ids, "%u", q->cpu_id);
+			gr_table_cell(table, iface, "%s", iface_name_from_id(c, q->iface_id));
+			gr_table_cell(table, queue_id, "%u", q->rxq_id);
+			gr_table_cell(table, enabled, "%s", q->enabled ? "true" : "false");
 
 			if (gr_table_print_row(table) < 0)
 				break;
@@ -109,11 +111,11 @@ static cmd_status_t qmap_list(struct gr_api_client *c, const struct ec_pnode *p)
 		gr_api_client_stream_foreach (q, ret, c, GR_AFFINITY_TXQ_LIST, 0, NULL) {
 			if (cpuset_format(buf, sizeof(buf), &q->cpus) < 0)
 				buf[0] = '\0';
-			gr_table_cell(table, 0, "%s", "tx");
-			gr_table_cell(table, 1, "%s", buf);
-			gr_table_cell(table, 2, "%s", iface_name_from_id(c, q->iface_id));
-			gr_table_cell(table, 3, "%u", q->txq_id);
-			gr_table_cell(table, 4, "%s", q->enabled ? "true" : "false");
+			gr_table_cell(table, dir, "%s", "tx");
+			gr_table_cell(table, cpu_ids, "%s", buf);
+			gr_table_cell(table, iface, "%s", iface_name_from_id(c, q->iface_id));
+			gr_table_cell(table, queue_id, "%u", q->txq_id);
+			gr_table_cell(table, enabled, "%s", q->enabled ? "true" : "false");
 
 			if (gr_table_print_row(table) < 0)
 				break;

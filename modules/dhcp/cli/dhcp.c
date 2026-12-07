@@ -39,24 +39,26 @@ static cmd_status_t dhcp_show_cmd(struct gr_api_client *c, const struct ec_pnode
 	int ret;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "INTERFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "STATE", GR_DISP_LEFT); // 1
-	gr_table_column(table, "ADDRESS", GR_DISP_LEFT); // 2
-	gr_table_column(table, "SERVER", GR_DISP_LEFT); // 3
-	gr_table_column(table, "LEASE", GR_DISP_RIGHT); // 4
+
+	unsigned iface, state, addr, server, lease;
+	iface = gr_table_column(table, "INTERFACE", GR_DISP_LEFT);
+	state = gr_table_column(table, "STATE", GR_DISP_LEFT);
+	addr = gr_table_column(table, "ADDRESS", GR_DISP_LEFT);
+	server = gr_table_column(table, "SERVER", GR_DISP_LEFT);
+	lease = gr_table_column(table, "LEASE", GR_DISP_RIGHT);
 
 	gr_api_client_stream_foreach (status, ret, c, GR_DHCP_LIST, 0, NULL) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, status->iface_id));
-		gr_table_cell(table, 1, "%s", gr_dhcp_state_name(status->state));
+		gr_table_cell(table, iface, "%s", iface_name_from_id(c, status->iface_id));
+		gr_table_cell(table, state, "%s", gr_dhcp_state_name(status->state));
 
 		if (status->assigned_ip != 0)
-			gr_table_cell(table, 2, IP4_F, &status->assigned_ip);
+			gr_table_cell(table, addr, IP4_F, &status->assigned_ip);
 
 		if (status->server_ip != 0)
-			gr_table_cell(table, 3, IP4_F, &status->server_ip);
+			gr_table_cell(table, server, IP4_F, &status->server_ip);
 
 		if (status->lease_time != 0)
-			gr_table_cell(table, 4, "%u", status->lease_time);
+			gr_table_cell(table, lease, "%u", status->lease_time);
 
 		if (gr_table_print_row(table) < 0)
 			break;
