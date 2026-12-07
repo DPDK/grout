@@ -410,6 +410,7 @@ static cmd_status_t iface_list(struct gr_api_client *c, const struct ec_pnode *p
 }
 
 static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *p) {
+	const char *counter_type = arg_str(p, "COUNTER_TYPE") ?: "dp";
 	struct gr_iface_stats_get_resp *resp = NULL;
 	void *resp_ptr = NULL;
 
@@ -425,29 +426,41 @@ static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *
 	unsigned name, rxp, rxb, rxd, txp, txb, txe, cprxp, cprxb, cptxp, cptxb;
 
 	name = gr_table_column(table, "INTERFACE", GR_DISP_LEFT);
-	rxp = gr_table_column(table, "RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
-	rxb = gr_table_column(table, "RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
-	rxd = gr_table_column(table, "RX_DROPS", GR_DISP_RIGHT | GR_DISP_INT);
-	txp = gr_table_column(table, "TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
-	txb = gr_table_column(table, "TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
-	txe = gr_table_column(table, "TX_ERRORS", GR_DISP_RIGHT | GR_DISP_INT);
-	cprxp = gr_table_column(table, "CP_RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
-	cprxb = gr_table_column(table, "CP_RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
-	cptxp = gr_table_column(table, "CP_TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
-	cptxb = gr_table_column(table, "CP_TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+	if (strcmp(counter_type, "dp") == 0 || strcmp(counter_type, "all") == 0) {
+		rxp = gr_table_column(table, "RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+		rxb = gr_table_column(table, "RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+		rxd = gr_table_column(table, "RX_DROPS", GR_DISP_RIGHT | GR_DISP_INT);
+		txp = gr_table_column(table, "TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+		txb = gr_table_column(table, "TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+		txe = gr_table_column(table, "TX_ERRORS", GR_DISP_RIGHT | GR_DISP_INT);
+	} else {
+		rxp = rxb = rxd = txp = txb = txe = GR_TABLE_MAX_COLS;
+	}
+	if (strcmp(counter_type, "cp") == 0 || strcmp(counter_type, "all") == 0) {
+		cprxp = gr_table_column(table, "CP_RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+		cprxb = gr_table_column(table, "CP_RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+		cptxp = gr_table_column(table, "CP_TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+		cptxb = gr_table_column(table, "CP_TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+	} else {
+		cprxp = cprxb = cptxp = cptxb = GR_TABLE_MAX_COLS;
+	}
 
 	for (uint16_t i = 0; i < resp->n_stats; i++) {
 		gr_table_cell(table, name, "%s", iface_name_from_id(c, resp->stats[i].iface_id));
-		gr_table_cell(table, rxp, "%lu", resp->stats[i].rx_packets);
-		gr_table_cell(table, rxb, "%lu", resp->stats[i].rx_bytes);
-		gr_table_cell(table, rxd, "%lu", resp->stats[i].rx_drops);
-		gr_table_cell(table, txp, "%lu", resp->stats[i].tx_packets);
-		gr_table_cell(table, txb, "%lu", resp->stats[i].tx_bytes);
-		gr_table_cell(table, txe, "%lu", resp->stats[i].tx_errors);
-		gr_table_cell(table, cprxp, "%lu", resp->stats[i].cp_rx_packets);
-		gr_table_cell(table, cprxb, "%lu", resp->stats[i].cp_rx_bytes);
-		gr_table_cell(table, cptxp, "%lu", resp->stats[i].cp_tx_packets);
-		gr_table_cell(table, cptxb, "%lu", resp->stats[i].cp_tx_bytes);
+		if (rxp != GR_TABLE_MAX_COLS) {
+			gr_table_cell(table, rxp, "%lu", resp->stats[i].rx_packets);
+			gr_table_cell(table, rxb, "%lu", resp->stats[i].rx_bytes);
+			gr_table_cell(table, rxd, "%lu", resp->stats[i].rx_drops);
+			gr_table_cell(table, txp, "%lu", resp->stats[i].tx_packets);
+			gr_table_cell(table, txb, "%lu", resp->stats[i].tx_bytes);
+			gr_table_cell(table, txe, "%lu", resp->stats[i].tx_errors);
+		}
+		if (cprxp != GR_TABLE_MAX_COLS) {
+			gr_table_cell(table, cprxp, "%lu", resp->stats[i].cp_rx_packets);
+			gr_table_cell(table, cprxb, "%lu", resp->stats[i].cp_rx_bytes);
+			gr_table_cell(table, cptxp, "%lu", resp->stats[i].cp_tx_packets);
+			gr_table_cell(table, cptxb, "%lu", resp->stats[i].cp_tx_bytes);
+		}
 
 		if (gr_table_print_row(table) < 0)
 			break;
@@ -460,6 +473,7 @@ static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *
 }
 
 static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode *p) {
+	const char *counter_type = arg_str(p, "COUNTER_TYPE") ?: "dp";
 	const struct gr_iface_stats_get_resp *resp1, *resp2;
 	void *resp1_ptr = NULL, *resp2_ptr = NULL;
 	cmd_status_t status = CMD_ERROR;
@@ -478,14 +492,26 @@ static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode *
 	if (arg_str(p, "exact") == NULL)
 		gr_table_set_human_readable(table, true);
 
-	unsigned name, rxp, rxb, rxd, txp, txb, txe;
+	unsigned name, rxp, rxb, rxd, txp, txb, txe, cprxp, cprxb, cptxp, cptxb;
 	name = gr_table_column(table, "INTERFACE", GR_DISP_LEFT);
-	rxp = gr_table_column(table, "RX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
-	rxb = gr_table_column(table, "RX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
-	rxd = gr_table_column(table, "RX_DROPS/S", GR_DISP_RIGHT | GR_DISP_INT);
-	txp = gr_table_column(table, "TX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
-	txb = gr_table_column(table, "TX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
-	txe = gr_table_column(table, "TX_ERRORS/S", GR_DISP_RIGHT | GR_DISP_INT);
+	if (strcmp(counter_type, "dp") == 0 || strcmp(counter_type, "all") == 0) {
+		rxp = gr_table_column(table, "RX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
+		rxb = gr_table_column(table, "RX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
+		rxd = gr_table_column(table, "RX_DROPS/S", GR_DISP_RIGHT | GR_DISP_INT);
+		txp = gr_table_column(table, "TX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
+		txb = gr_table_column(table, "TX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
+		txe = gr_table_column(table, "TX_ERRORS/S", GR_DISP_RIGHT | GR_DISP_INT);
+	} else {
+		rxp = rxb = rxd = txp = txb = txe = GR_TABLE_MAX_COLS;
+	}
+	if (strcmp(counter_type, "cp") == 0 || strcmp(counter_type, "all") == 0) {
+		cprxp = gr_table_column(table, "CP_RX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
+		cprxb = gr_table_column(table, "CP_RX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
+		cptxp = gr_table_column(table, "CP_TX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
+		cptxb = gr_table_column(table, "CP_TX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
+	} else {
+		cprxp = cprxb = cptxp = cptxb = GR_TABLE_MAX_COLS;
+	}
 
 	for (uint16_t i = 0; i < resp2->n_stats; i++) {
 		const struct gr_iface_stats *s2 = &resp2->stats[i];
@@ -502,12 +528,20 @@ static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode *
 			continue;
 
 		gr_table_cell(table, name, "%s", iface_name_from_id(c, s2->iface_id));
-		gr_table_cell(table, rxp, "%lu", s2->rx_packets - s1->rx_packets);
-		gr_table_cell(table, rxb, "%lu", s2->rx_bytes - s1->rx_bytes);
-		gr_table_cell(table, rxd, "%lu", s2->rx_drops - s1->rx_drops);
-		gr_table_cell(table, txp, "%lu", s2->tx_packets - s1->tx_packets);
-		gr_table_cell(table, txb, "%lu", s2->tx_bytes - s1->tx_bytes);
-		gr_table_cell(table, txe, "%lu", s2->tx_errors - s1->tx_errors);
+		if (rxp != GR_TABLE_MAX_COLS) {
+			gr_table_cell(table, rxp, "%lu", s2->rx_packets - s1->rx_packets);
+			gr_table_cell(table, rxb, "%lu", s2->rx_bytes - s1->rx_bytes);
+			gr_table_cell(table, rxd, "%lu", s2->rx_drops - s1->rx_drops);
+			gr_table_cell(table, txp, "%lu", s2->tx_packets - s1->tx_packets);
+			gr_table_cell(table, txb, "%lu", s2->tx_bytes - s1->tx_bytes);
+			gr_table_cell(table, txe, "%lu", s2->tx_errors - s1->tx_errors);
+		}
+		if (cprxp != GR_TABLE_MAX_COLS) {
+			gr_table_cell(table, cprxp, "%lu", s2->cp_rx_packets - s1->cp_rx_packets);
+			gr_table_cell(table, cprxb, "%lu", s2->cp_rx_bytes - s1->cp_rx_bytes);
+			gr_table_cell(table, cptxp, "%lu", s2->cp_tx_packets - s1->cp_tx_packets);
+			gr_table_cell(table, cptxb, "%lu", s2->cp_tx_bytes - s1->cp_tx_bytes);
+		}
 
 		if (gr_table_print_row(table) < 0)
 			break;
@@ -627,6 +661,14 @@ static cmd_status_t iface_config_set(struct gr_api_client *c, const struct ec_pn
 	return CMD_SUCCESS;
 }
 
+#define COUNTER_TYPES                                                                              \
+	EC_NODE_OR(                                                                                \
+		"COUNTER_TYPE",                                                                    \
+		with_help("Show data plane counters (default).", ec_node_str("dp", "dp")),         \
+		with_help("Show control plane counters.", ec_node_str("cp", "cp")),                \
+		with_help("Show control and data plane counters.", ec_node_str("all", "all"))      \
+	)
+
 static int ctx_init(struct ec_node *root) {
 	int ret;
 
@@ -679,20 +721,22 @@ static int ctx_init(struct ec_node *root) {
 
 	ret = CLI_COMMAND(
 		INTERFACE_CTX(root),
-		"stats [exact]",
+		"stats [exact,COUNTER_TYPE]",
 		iface_stats,
 		"Show interface counters.",
-		with_help("Print exact values.", ec_node_str("exact", "exact"))
+		with_help("Print exact values.", ec_node_str("exact", "exact")),
+		COUNTER_TYPES
 	);
 	if (ret < 0)
 		return ret;
 
 	ret = CLI_COMMAND(
 		INTERFACE_CTX(root),
-		"rates [exact]",
+		"rates [exact,COUNTER_TYPE]",
 		iface_rates,
 		"Show interface counter rates.",
-		with_help("Print exact values.", ec_node_str("exact", "exact"))
+		with_help("Print exact values.", ec_node_str("exact", "exact")),
+		COUNTER_TYPES
 	);
 	if (ret < 0)
 		return ret;
