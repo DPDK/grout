@@ -48,14 +48,16 @@ static cmd_status_t snat44_list(struct gr_api_client *c, const struct ec_pnode *
 	int ret;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "INTERFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "SUBNET", GR_DISP_LEFT); // 1
-	gr_table_column(table, "REPLACE", GR_DISP_LEFT); // 2
+	unsigned iface, subnet, replace;
+
+	iface = gr_table_column(table, "INTERFACE", GR_DISP_LEFT);
+	subnet = gr_table_column(table, "SUBNET", GR_DISP_LEFT);
+	replace = gr_table_column(table, "REPLACE", GR_DISP_LEFT);
 
 	gr_api_client_stream_foreach (policy, ret, c, GR_SNAT44_LIST, 0, NULL) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, policy->iface_id));
-		gr_table_cell(table, 1, IP4_NET_F, &policy->net);
-		gr_table_cell(table, 2, IP4_F, &policy->replace);
+		gr_table_cell(table, iface, "%s", iface_name_from_id(c, policy->iface_id));
+		gr_table_cell(table, subnet, IP4_NET_F, &policy->net);
+		gr_table_cell(table, replace, IP4_F, &policy->replace);
 
 		if (gr_table_print_row(table) < 0)
 			break;

@@ -51,14 +51,16 @@ static cmd_status_t dnat44_list(struct gr_api_client *c, const struct ec_pnode *
 		return CMD_ERROR;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "INTERFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "DESTINATION", GR_DISP_LEFT); // 1
-	gr_table_column(table, "REPLACE", GR_DISP_LEFT); // 2
+	unsigned iface, dest, replace;
+
+	iface = gr_table_column(table, "INTERFACE", GR_DISP_LEFT);
+	dest = gr_table_column(table, "DESTINATION", GR_DISP_LEFT);
+	replace = gr_table_column(table, "REPLACE", GR_DISP_LEFT);
 
 	gr_api_client_stream_foreach (pol, ret, c, GR_DNAT44_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, pol->iface_id));
-		gr_table_cell(table, 1, IP4_F, &pol->match);
-		gr_table_cell(table, 2, IP4_F, &pol->replace);
+		gr_table_cell(table, iface, "%s", iface_name_from_id(c, pol->iface_id));
+		gr_table_cell(table, dest, IP4_F, &pol->match);
+		gr_table_cell(table, replace, IP4_F, &pol->replace);
 
 		if (gr_table_print_row(table) < 0)
 			break;
@@ -69,15 +71,20 @@ static cmd_status_t dnat44_list(struct gr_api_client *c, const struct ec_pnode *
 	return ret < 0 ? CMD_ERROR : CMD_SUCCESS;
 }
 
-static void add_columns_dnat(struct gr_table *table) {
-	gr_table_column(table, "MATCH", GR_DISP_LEFT);
-	gr_table_column(table, "REPLACE", GR_DISP_LEFT);
+enum {
+	COL_MATCH,
+	COL_REPLACE,
+};
+
+static void add_columns_dnat(struct gr_table *table, unsigned *cols) {
+	cols[COL_MATCH] = gr_table_column(table, "MATCH", GR_DISP_LEFT);
+	cols[COL_REPLACE] = gr_table_column(table, "REPLACE", GR_DISP_LEFT);
 }
 
-static void fill_table_dnat(struct gr_table *table, unsigned start_col, const void *info) {
+static void fill_table_dnat(struct gr_table *table, const unsigned *cols, const void *info) {
 	const struct gr_nexthop_info_dnat *dnat = info;
-	gr_table_cell(table, start_col, IP4_F, &dnat->match);
-	gr_table_cell(table, start_col + 1, IP4_F, &dnat->replace);
+	gr_table_cell(table, cols[COL_MATCH], IP4_F, &dnat->match);
+	gr_table_cell(table, cols[COL_REPLACE], IP4_F, &dnat->replace);
 }
 
 static void fill_object_dnat(struct gr_object *o, const void *info) {

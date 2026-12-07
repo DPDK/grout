@@ -77,16 +77,30 @@ static int addr_flush(struct gr_api_client *c, uint16_t iface_id) {
 	return gr_api_client_send_recv(c, GR_IP6_ADDR_FLUSH, sizeof(req), &req, NULL);
 }
 
-static int addr_list(struct gr_api_client *c, uint16_t iface_id, struct gr_table *table) {
+static int addr_list(
+	struct gr_api_client *c,
+	uint16_t iface_id,
+	struct gr_table *table,
+	const unsigned *cols
+) {
 	struct gr_ip6_addr_list_req req = {.vrf_id = GR_VRF_ID_UNDEF, .iface_id = iface_id};
 	const struct gr_ip6_ifaddr *addr;
 	int ret;
 
 	gr_api_client_stream_foreach (addr, ret, c, GR_IP6_ADDR_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, addr->iface_id));
-		gr_table_cell(table, 1, "%s", gr_af_name(GR_AF_IP6));
-		gr_table_cell(table, 2, IP6_NET_F, &addr->addr);
-		cli_expose_cell(c, table, 3, GR_IP6_ADDR_EXPOSE_LIST, sizeof(*addr), addr);
+		gr_table_cell(
+			table, cols[ADDR_COL_IFACE], "%s", iface_name_from_id(c, addr->iface_id)
+		);
+		gr_table_cell(table, cols[ADDR_COL_FAMILY], "%s", gr_af_name(GR_AF_IP6));
+		gr_table_cell(table, cols[ADDR_COL_ADDR], IP6_NET_F, &addr->addr);
+		cli_expose_cell(
+			c,
+			table,
+			cols[ADDR_COL_EXPOSED],
+			GR_IP6_ADDR_EXPOSE_LIST,
+			sizeof(*addr),
+			addr
+		);
 
 		if (gr_table_print_row(table) < 0)
 			break;

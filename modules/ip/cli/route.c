@@ -52,8 +52,13 @@ static cmd_status_t route4_del(struct gr_api_client *c, const struct ec_pnode *p
 	return CMD_SUCCESS;
 }
 
-static int
-route4_list(struct gr_api_client *c, uint16_t vrf_id, struct gr_table *table, uint16_t max) {
+static int route4_list(
+	struct gr_api_client *c,
+	uint16_t vrf_id,
+	struct gr_table *table,
+	const unsigned *cols,
+	uint16_t max
+) {
 	struct gr_ip4_route_list_req req = {.vrf_id = vrf_id, .max_count = max};
 	const struct gr_ip4_route *route;
 	char buf[128];
@@ -61,12 +66,16 @@ route4_list(struct gr_api_client *c, uint16_t vrf_id, struct gr_table *table, ui
 
 	num = 0;
 	gr_api_client_stream_foreach (route, ret, c, GR_IP4_ROUTE_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, route->vrf_id));
-		gr_table_cell(table, 1, "%s", gr_af_name(GR_AF_IP4));
-		gr_table_cell(table, 2, IP4_NET_F, &route->dest);
-		gr_table_cell(table, 3, "%s", gr_nh_origin_name(route->origin));
+		gr_table_cell(
+			table, cols[ROUTE_COL_VRF], "%s", iface_name_from_id(c, route->vrf_id)
+		);
+		gr_table_cell(table, cols[ROUTE_COL_FAMILY], "%s", gr_af_name(GR_AF_IP4));
+		gr_table_cell(table, cols[ROUTE_COL_DEST], IP4_NET_F, &route->dest);
+		gr_table_cell(
+			table, cols[ROUTE_COL_ORIGIN], "%s", gr_nh_origin_name(route->origin)
+		);
 		if (cli_nexthop_format(buf, sizeof(buf), c, &route->nh, true) > 0)
-			gr_table_cell(table, 4, "%s", buf);
+			gr_table_cell(table, cols[ROUTE_COL_NH], "%s", buf);
 
 		if (gr_table_print_row(table) < 0)
 			break;
@@ -113,21 +122,31 @@ static cmd_status_t route4_config_set(struct gr_api_client *c, const struct ec_p
 	return CMD_SUCCESS;
 }
 
-static int route4_config_show(struct gr_api_client *c, uint16_t vrf_id, struct gr_table *table) {
+static int route4_config_show(
+	struct gr_api_client *c,
+	uint16_t vrf_id,
+	struct gr_table *table,
+	const unsigned *cols
+) {
 	struct gr_ip4_fib_info_list_req req = {.vrf_id = vrf_id};
 	const struct gr_fib4_info *info;
 	int ret;
 
 	gr_api_client_stream_foreach (info, ret, c, GR_IP4_FIB_INFO_LIST, sizeof(req), &req) {
 		if (info->vrf_id == GR_VRF_ID_UNDEF) {
-			gr_table_cell(table, 0, "default");
+			gr_table_cell(table, cols[RTCONF_COL_VRF], "default");
 		} else {
-			gr_table_cell(table, 0, "%s", iface_name_from_id(c, info->vrf_id));
+			gr_table_cell(
+				table,
+				cols[RTCONF_COL_VRF],
+				"%s",
+				iface_name_from_id(c, info->vrf_id)
+			);
 		}
-		gr_table_cell(table, 1, "%s", gr_af_name(GR_AF_IP4));
+		gr_table_cell(table, cols[RTCONF_COL_FAMILY], "%s", gr_af_name(GR_AF_IP4));
 		gr_table_cell(
 			table,
-			2,
+			cols[RTCONF_COL_ROUTES],
 			"%u/%u (%.1f%%)",
 			info->used_routes,
 			info->max_routes,
@@ -136,7 +155,7 @@ static int route4_config_show(struct gr_api_client *c, uint16_t vrf_id, struct g
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		gr_table_cell(
 			table,
-			3,
+			cols[RTCONF_COL_TBL8],
 			"%u/%u (%.1f%%)",
 			info->used_tbl8,
 			info->num_tbl8,

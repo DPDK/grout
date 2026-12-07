@@ -62,15 +62,16 @@ static cmd_status_t log_level_show(struct gr_api_client *c, const struct ec_pnod
 	struct gr_log_level_list_req req = {.show_all = arg_str(p, "all") != NULL};
 	const struct gr_log_entry *entry;
 	struct gr_table *table;
+	unsigned name, level;
 	int ret;
 
 	table = gr_table_new();
-	gr_table_column(table, "NAME", GR_DISP_LEFT);
-	gr_table_column(table, "LEVEL", GR_DISP_LEFT);
+	name = gr_table_column(table, "NAME", GR_DISP_LEFT);
+	level = gr_table_column(table, "LEVEL", GR_DISP_LEFT);
 
 	gr_api_client_stream_foreach (entry, ret, c, GR_LOG_LEVEL_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", entry->name);
-		gr_table_cell(table, 1, "%s", gr_log_level_name(entry->level));
+		gr_table_cell(table, name, "%s", entry->name);
+		gr_table_cell(table, level, "%s", gr_log_level_name(entry->level));
 		if (gr_table_print_row(table) < 0)
 			continue;
 	}

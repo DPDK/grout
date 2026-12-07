@@ -117,30 +117,32 @@ static cmd_status_t fdb_show(struct gr_api_client *c, const struct ec_pnode *p) 
 		req.flags |= GR_FDB_F_EXTERN;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "BRIDGE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "MAC", GR_DISP_LEFT); // 1
-	gr_table_column(table, "VLAN", GR_DISP_RIGHT | GR_DISP_INT); // 2
-	gr_table_column(table, "IFACE", GR_DISP_LEFT); // 3
-	gr_table_column(table, "VTEP", GR_DISP_LEFT); // 4
-	gr_table_column(table, "FLAGS", GR_DISP_STR_ARRAY); // 5
-	gr_table_column(table, "AGE", GR_DISP_RIGHT | GR_DISP_INT); // 6
+
+	unsigned bridge, mac, vlan, iface, vtep, flags_col, age;
+	bridge = gr_table_column(table, "BRIDGE", GR_DISP_LEFT);
+	mac = gr_table_column(table, "MAC", GR_DISP_LEFT);
+	vlan = gr_table_column(table, "VLAN", GR_DISP_RIGHT | GR_DISP_INT);
+	iface = gr_table_column(table, "IFACE", GR_DISP_LEFT);
+	vtep = gr_table_column(table, "VTEP", GR_DISP_LEFT);
+	flags_col = gr_table_column(table, "FLAGS", GR_DISP_STR_ARRAY);
+	age = gr_table_column(table, "AGE", GR_DISP_RIGHT | GR_DISP_INT);
 
 	gr_api_client_stream_foreach (fdb, ret, c, GR_FDB_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, fdb->bridge_id));
-		gr_table_cell(table, 1, ETH_F, &fdb->mac);
+		gr_table_cell(table, bridge, "%s", iface_name_from_id(c, fdb->bridge_id));
+		gr_table_cell(table, mac, ETH_F, &fdb->mac);
 
 		if (fdb->vlan_id != 0)
-			gr_table_cell(table, 2, "%u", fdb->vlan_id);
+			gr_table_cell(table, vlan, "%u", fdb->vlan_id);
 
-		gr_table_cell(table, 3, "%s", iface_name_from_id(c, fdb->iface_id));
+		gr_table_cell(table, iface, "%s", iface_name_from_id(c, fdb->iface_id));
 
 		if (fdb->vtep.af != GR_AF_UNSPEC)
-			gr_table_cell(table, 4, ADDR_F, ADDR_W(fdb->vtep.af), &fdb->vtep.addr);
+			gr_table_cell(table, vtep, ADDR_F, ADDR_W(fdb->vtep.af), &fdb->vtep.addr);
 
 		if (fdb_format_flags(flags, sizeof(flags), fdb->flags))
-			gr_table_cell(table, 5, "%s", flags);
+			gr_table_cell(table, flags_col, "%s", flags);
 
-		gr_table_cell(table, 6, "%ld", (gr_clock_ns() - fdb->last_seen) / GR_NS_PER_S);
+		gr_table_cell(table, age, "%ld", (gr_clock_ns() - fdb->last_seen) / GR_NS_PER_S);
 
 		if (gr_table_print_row(table) < 0)
 			break;

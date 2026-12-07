@@ -109,25 +109,31 @@ static cmd_status_t srv6_tunsrc_show(struct gr_api_client *c, const struct ec_pn
 	return CMD_SUCCESS;
 }
 
-static void add_columns_srv6(struct gr_table *table) {
-	gr_table_column(table, "ENCAP", GR_DISP_LEFT);
-	gr_table_column(table, "ENCAP_SRC", GR_DISP_LEFT);
-	gr_table_column(table, "SEGLIST", GR_DISP_STR_ARRAY);
+enum {
+	COL_ENCAP,
+	COL_ENCAP_SRC,
+	COL_SEGLIST,
+};
+
+static void add_columns_srv6(struct gr_table *table, unsigned *cols) {
+	cols[COL_ENCAP] = gr_table_column(table, "ENCAP", GR_DISP_LEFT);
+	cols[COL_ENCAP_SRC] = gr_table_column(table, "ENCAP_SRC", GR_DISP_LEFT);
+	cols[COL_SEGLIST] = gr_table_column(table, "SEGLIST", GR_DISP_STR_ARRAY);
 }
 
-static void fill_table_srv6(struct gr_table *table, unsigned start_col, const void *info) {
+static void fill_table_srv6(struct gr_table *table, const unsigned *cols, const void *info) {
 	const struct gr_nexthop_info_srv6 *sr6 = info;
 	char buf[512] = "";
 	ssize_t n = 0;
 
 	gr_table_cell(
 		table,
-		start_col,
+		cols[COL_ENCAP],
 		"%s",
 		sr6->encap_behavior == SR_H_ENCAPS_RED ? "h.encaps.red" : "h.encaps"
 	);
 	if (!rte_ipv6_addr_is_unspec(&sr6->encap_src))
-		gr_table_cell(table, start_col + 1, IP6_F, &sr6->encap_src);
+		gr_table_cell(table, cols[COL_ENCAP_SRC], IP6_F, &sr6->encap_src);
 	for (unsigned i = 0; i < sr6->n_seglist; i++) {
 		SAFE_BUF(snprintf, sizeof(buf), "%s" IP6_F, i > 0 ? " " : "", &sr6->seglist[i]);
 		if (sizeof(buf) - n < 50) {
@@ -137,7 +143,7 @@ static void fill_table_srv6(struct gr_table *table, unsigned start_col, const vo
 	}
 err:
 	if (n > 0)
-		gr_table_cell(table, start_col + 2, "%s", buf);
+		gr_table_cell(table, cols[COL_SEGLIST], "%s", buf);
 }
 
 static void fill_object_srv6(struct gr_object *o, const void *info) {

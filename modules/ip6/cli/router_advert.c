@@ -20,16 +20,18 @@ static cmd_status_t ra_show(struct gr_api_client *c, const struct ec_pnode *p) {
 		return CMD_ERROR;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "IFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "RA", GR_DISP_BOOL); // 1
-	gr_table_column(table, "INTERVAL", GR_DISP_RIGHT | GR_DISP_INT); // 2
-	gr_table_column(table, "LIFETIME", GR_DISP_RIGHT | GR_DISP_INT); // 3
+
+	unsigned iface, enabled, interval, lifetime;
+	iface = gr_table_column(table, "IFACE", GR_DISP_LEFT);
+	enabled = gr_table_column(table, "RA", GR_DISP_BOOL);
+	interval = gr_table_column(table, "INTERVAL", GR_DISP_RIGHT | GR_DISP_INT);
+	lifetime = gr_table_column(table, "LIFETIME", GR_DISP_RIGHT | GR_DISP_INT);
 
 	gr_api_client_stream_foreach (ra, ret, c, GR_IP6_IFACE_RA_SHOW, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, ra->iface_id));
-		gr_table_cell(table, 1, "%u", ra->enabled);
-		gr_table_cell(table, 2, "%u", ra->interval);
-		gr_table_cell(table, 3, "%u", ra->lifetime);
+		gr_table_cell(table, iface, "%s", iface_name_from_id(c, ra->iface_id));
+		gr_table_cell(table, enabled, "%u", ra->enabled);
+		gr_table_cell(table, interval, "%u", ra->interval);
+		gr_table_cell(table, lifetime, "%u", ra->lifetime);
 
 		if (gr_table_print_row(table) < 0)
 			break;

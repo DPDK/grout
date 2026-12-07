@@ -109,12 +109,20 @@ err:
 	return n;
 }
 
-static void add_columns_l3(struct gr_table *table) {
-	gr_table_column(table, "FAMILY", GR_DISP_LEFT);
-	gr_table_column(table, "ADDR", GR_DISP_LEFT);
-	gr_table_column(table, "STATE", GR_DISP_LEFT);
-	gr_table_column(table, "MAC", GR_DISP_LEFT);
-	gr_table_column(table, "FLAGS", GR_DISP_STR_ARRAY);
+enum {
+	L3_COL_FAMILY,
+	L3_COL_ADDR,
+	L3_COL_STATE,
+	L3_COL_MAC,
+	L3_COL_FLAGS,
+};
+
+static void add_columns_l3(struct gr_table *table, unsigned *cols) {
+	cols[L3_COL_FAMILY] = gr_table_column(table, "FAMILY", GR_DISP_LEFT);
+	cols[L3_COL_ADDR] = gr_table_column(table, "ADDR", GR_DISP_LEFT);
+	cols[L3_COL_STATE] = gr_table_column(table, "STATE", GR_DISP_LEFT);
+	cols[L3_COL_MAC] = gr_table_column(table, "MAC", GR_DISP_LEFT);
+	cols[L3_COL_FLAGS] = gr_table_column(table, "FLAGS", GR_DISP_STR_ARRAY);
 }
 
 static void format_nh_flags(char *buf, size_t len, gr_nh_flags_t flags) {
@@ -129,30 +137,30 @@ err:
 	return;
 }
 
-static void fill_table_l3(struct gr_table *table, unsigned start_col, const void *info) {
+static void fill_table_l3(struct gr_table *table, const unsigned *cols, const void *info) {
 	const struct gr_nexthop_info_l3 *l3 = info;
 	char flags[128];
 
-	gr_table_cell(table, start_col, "%s", gr_af_name(l3->af));
+	gr_table_cell(table, cols[L3_COL_FAMILY], "%s", gr_af_name(l3->af));
 	if (l3->af != GR_AF_UNSPEC) {
 		if (l3->prefixlen != 0)
 			gr_table_cell(
 				table,
-				start_col + 1,
+				cols[L3_COL_ADDR],
 				ADDR_F "/%hhu",
 				ADDR_W(l3->af),
 				&l3->addr,
 				l3->prefixlen
 			);
 		else
-			gr_table_cell(table, start_col + 1, ADDR_F, ADDR_W(l3->af), &l3->addr);
-		gr_table_cell(table, start_col + 2, "%s", gr_nh_state_name(l3->state));
+			gr_table_cell(table, cols[L3_COL_ADDR], ADDR_F, ADDR_W(l3->af), &l3->addr);
+		gr_table_cell(table, cols[L3_COL_STATE], "%s", gr_nh_state_name(l3->state));
 		if (l3->state == GR_NH_S_REACHABLE)
-			gr_table_cell(table, start_col + 3, ETH_F, &l3->mac);
+			gr_table_cell(table, cols[L3_COL_MAC], ETH_F, &l3->mac);
 	}
 	format_nh_flags(flags, sizeof(flags), l3->flags);
 	if (flags[0] != 0)
-		gr_table_cell(table, start_col + 4, "%s", flags);
+		gr_table_cell(table, cols[L3_COL_FLAGS], "%s", flags);
 }
 
 static void fill_object_l3(struct gr_object *o, const void *info) {
@@ -213,11 +221,15 @@ err:
 	return -errno;
 }
 
-static void add_columns_group(struct gr_table *table) {
-	gr_table_column(table, "MEMBERS", GR_DISP_LEFT);
+enum {
+	GROUP_COL_MEMBERS,
+};
+
+static void add_columns_group(struct gr_table *table, unsigned *cols) {
+	cols[GROUP_COL_MEMBERS] = gr_table_column(table, "MEMBERS", GR_DISP_LEFT);
 }
 
-static void fill_table_group(struct gr_table *table, unsigned start_col, const void *info) {
+static void fill_table_group(struct gr_table *table, const unsigned *cols, const void *info) {
 	const struct gr_nexthop_info_group *grp = info;
 	char buf[128] = "";
 	ssize_t n = 0;
@@ -233,7 +245,7 @@ static void fill_table_group(struct gr_table *table, unsigned start_col, const v
 		);
 err:
 	if (n > 0)
-		gr_table_cell(table, start_col, "%s", buf);
+		gr_table_cell(table, cols[GROUP_COL_MEMBERS], "%s", buf);
 }
 
 static void fill_object_group(struct gr_object *o, const void *info) {
@@ -510,6 +522,11 @@ static cmd_status_t nh_show_id(struct gr_api_client *c, const struct ec_pnode *p
 	return CMD_SUCCESS;
 }
 
+enum {
+	NH_COL_TYPE,
+	NH_COL_INFO,
+};
+
 static cmd_status_t nh_list(struct gr_api_client *c, const struct ec_pnode *p) {
 	const struct cli_nexthop_formatter *f = NULL;
 	struct gr_nh_list_req req = {
@@ -541,33 +558,34 @@ static cmd_status_t nh_list(struct gr_api_client *c, const struct ec_pnode *p) {
 		f = find_formatter(req.type);
 
 	struct gr_table *table = gr_table_new();
-	unsigned col = 0;
-	gr_table_column(table, "VRF", GR_DISP_LEFT);
-	gr_table_column(table, "ID", GR_DISP_LEFT | GR_DISP_INT);
-	gr_table_column(table, "ORIGIN", GR_DISP_LEFT);
-	gr_table_column(table, "IFACE", GR_DISP_LEFT);
-	col = 4;
+	unsigned cols[GR_TABLE_MAX_COLS];
+	unsigned vrf, id, origin, iface;
+
+	vrf = gr_table_column(table, "VRF", GR_DISP_LEFT);
+	id = gr_table_column(table, "ID", GR_DISP_LEFT | GR_DISP_INT);
+	origin = gr_table_column(table, "ORIGIN", GR_DISP_LEFT);
+	iface = gr_table_column(table, "IFACE", GR_DISP_LEFT);
 
 	if (f != NULL && f->add_columns != NULL) {
-		f->add_columns(table);
+		f->add_columns(table, cols);
 	} else {
-		gr_table_column(table, "TYPE", GR_DISP_LEFT);
-		gr_table_column(table, "INFO", GR_DISP_LEFT);
+		cols[NH_COL_TYPE] = gr_table_column(table, "TYPE", GR_DISP_LEFT);
+		cols[NH_COL_INFO] = gr_table_column(table, "INFO", GR_DISP_LEFT);
 	}
 
 	gr_api_client_stream_foreach (nh, ret, c, GR_NH_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, nh->vrf_id));
+		gr_table_cell(table, vrf, "%s", iface_name_from_id(c, nh->vrf_id));
 		if (nh->nh_id != GR_NH_ID_UNSET)
-			gr_table_cell(table, 1, "%u", nh->nh_id);
-		gr_table_cell(table, 2, "%s", gr_nh_origin_name(nh->origin));
-		gr_table_cell(table, 3, "%s", iface_name_from_id(c, nh->iface_id));
+			gr_table_cell(table, id, "%u", nh->nh_id);
+		gr_table_cell(table, origin, "%s", gr_nh_origin_name(nh->origin));
+		gr_table_cell(table, iface, "%s", iface_name_from_id(c, nh->iface_id));
 
 		if (f != NULL && f->fill_table != NULL) {
-			f->fill_table(table, col, nh->info);
+			f->fill_table(table, cols, nh->info);
 		} else {
-			gr_table_cell(table, col, "%s", gr_nh_type_name(nh->type));
+			gr_table_cell(table, cols[NH_COL_TYPE], "%s", gr_nh_type_name(nh->type));
 			if (cli_nexthop_format(buf, sizeof(buf), c, nh, false) > 0)
-				gr_table_cell(table, col + 1, "%s", buf);
+				gr_table_cell(table, cols[NH_COL_INFO], "%s", buf);
 		}
 
 		if (gr_table_print_row(table) < 0)

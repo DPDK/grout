@@ -69,16 +69,18 @@ static cmd_status_t route_list(struct gr_api_client *c, const struct ec_pnode *p
 		return CMD_ERROR;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "VRF", GR_DISP_LEFT); // 0
-	gr_table_column(table, "FAMILY", GR_DISP_LEFT); // 1
-	gr_table_column(table, "DESTINATION", GR_DISP_LEFT); // 2
-	gr_table_column(table, "ORIGIN", GR_DISP_LEFT); // 3
-	gr_table_column(table, "NEXT_HOP", GR_DISP_LEFT); // 4
+	unsigned cols[ROUTE_COL_COUNT];
+
+	cols[ROUTE_COL_VRF] = gr_table_column(table, "VRF", GR_DISP_LEFT);
+	cols[ROUTE_COL_FAMILY] = gr_table_column(table, "FAMILY", GR_DISP_LEFT);
+	cols[ROUTE_COL_DEST] = gr_table_column(table, "DESTINATION", GR_DISP_LEFT);
+	cols[ROUTE_COL_ORIGIN] = gr_table_column(table, "ORIGIN", GR_DISP_LEFT);
+	cols[ROUTE_COL_NH] = gr_table_column(table, "NEXT_HOP", GR_DISP_LEFT);
 
 	STAILQ_FOREACH (ops, &route_ops, next) {
 		if (af != GR_AF_UNSPEC && ops->af != af)
 			continue;
-		if ((ret = ops->list(c, vrf_id, table, max_routes)) < 0)
+		if ((ret = ops->list(c, vrf_id, table, cols, max_routes)) < 0)
 			break;
 		if (max_routes != 0) {
 			if (ret == max_routes)
@@ -122,11 +124,13 @@ static cmd_status_t route_config_show(struct gr_api_client *c, const struct ec_p
 		return CMD_ERROR;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "VRF", GR_DISP_LEFT); // 0
-	gr_table_column(table, "FAMILY", GR_DISP_LEFT); // 1
-	gr_table_column(table, "ROUTES", GR_DISP_RIGHT); // 2
+	unsigned cols[RTCONF_COL_COUNT];
+
+	cols[RTCONF_COL_VRF] = gr_table_column(table, "VRF", GR_DISP_LEFT);
+	cols[RTCONF_COL_FAMILY] = gr_table_column(table, "FAMILY", GR_DISP_LEFT);
+	cols[RTCONF_COL_ROUTES] = gr_table_column(table, "ROUTES", GR_DISP_RIGHT);
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
-	gr_table_column(table, "TBL8", GR_DISP_RIGHT); // 3
+	cols[RTCONF_COL_TBL8] = gr_table_column(table, "TBL8", GR_DISP_RIGHT);
 #endif
 
 	STAILQ_FOREACH (ops, &route_ops, next) {
@@ -134,7 +138,7 @@ static cmd_status_t route_config_show(struct gr_api_client *c, const struct ec_p
 			continue;
 		if (af != GR_AF_UNSPEC && ops->af != af)
 			continue;
-		if ((ret = ops->config_show(c, vrf_id, table)) < 0)
+		if ((ret = ops->config_show(c, vrf_id, table, cols)) < 0)
 			break;
 	}
 

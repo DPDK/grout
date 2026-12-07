@@ -28,7 +28,6 @@ bool gr_display_json_enabled(void) {
 	return json_output;
 }
 
-#define MAX_COLS 16
 #define COL_SEP "  "
 #define CELL_SIZE 256
 #define BUF_ROWS_DEFAULT 128
@@ -47,11 +46,11 @@ struct table_col {
 };
 
 struct table_row {
-	char cells[MAX_COLS][CELL_SIZE];
+	char cells[GR_TABLE_MAX_COLS][CELL_SIZE];
 };
 
 struct gr_table {
-	struct table_col cols[MAX_COLS];
+	struct table_col cols[GR_TABLE_MAX_COLS];
 	unsigned n_cols;
 	// First screenful of rows, buffered to compute column widths.
 	struct table_row *buffered_rows;
@@ -101,11 +100,13 @@ void gr_table_set_human_readable(struct gr_table *t, bool human) {
 	t->human_nums = human;
 }
 
-void gr_table_column(struct gr_table *t, const char *name, gr_display_flags_t flags) {
+unsigned gr_table_column(struct gr_table *t, const char *name, gr_display_flags_t flags) {
 	assert(t != NULL);
-	assert(t->n_cols < MAX_COLS);
+	assert(t->n_cols < GR_TABLE_MAX_COLS);
 	assert(name != NULL);
 	assert(name[0] != '\0');
+
+	unsigned index = t->n_cols;
 
 	// previous column is no longer last
 	if (t->n_cols > 0)
@@ -123,6 +124,8 @@ void gr_table_column(struct gr_table *t, const char *name, gr_display_flags_t fl
 			c = '_';
 		col->json_key[i] = c;
 	}
+
+	return index;
 }
 
 static void update_widths(struct gr_table *t, const struct table_row *row) {
@@ -134,7 +137,7 @@ static void update_widths(struct gr_table *t, const struct table_row *row) {
 }
 
 static int print_row(struct gr_table *t, const struct table_row *row) {
-	char buf[MAX_COLS * CELL_SIZE];
+	char buf[GR_TABLE_MAX_COLS * CELL_SIZE];
 	size_t n = 0;
 
 	for (unsigned i = 0; i < t->n_cols; i++) {

@@ -17,10 +17,11 @@ struct cli_nexthop_formatter {
 	// with arrays/sub-objects in fill_object (group, srv6). When NULL,
 	// cli_nexthop_format uses fill_object with compact separators.
 	ssize_t (*format)(char *buf, size_t len, const void *nexthop_info);
-	// Define type-specific columns in a table (called once).
-	void (*add_columns)(struct gr_table *);
-	// Fill type-specific cells in a table row.
-	void (*fill_table)(struct gr_table *, unsigned start_col, const void *nexthop_info);
+	// Define type-specific columns in a table (called once). The index of
+	// each added column is returned in cols.
+	void (*add_columns)(struct gr_table *, unsigned *cols);
+	// Fill type-specific cells in a table row using the indexes in cols.
+	void (*fill_table)(struct gr_table *, const unsigned *cols, const void *nexthop_info);
 	// Fill type-specific fields in a gr_object.
 	void (*fill_object)(struct gr_object *, const void *nexthop_info);
 	STAILQ_ENTRY(cli_nexthop_formatter) next;

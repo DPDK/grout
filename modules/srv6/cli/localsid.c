@@ -135,33 +135,42 @@ err:
 	return;
 }
 
-static void add_columns_srv6_local(struct gr_table *table) {
-	gr_table_column(table, "BEHAVIOR", GR_DISP_LEFT);
-	gr_table_column(table, "ENDX_ADDR", GR_DISP_LEFT);
-	gr_table_column(table, "FLAVOR", GR_DISP_STR_ARRAY);
-	gr_table_column(table, "BLOCK_BITS", GR_DISP_LEFT | GR_DISP_INT);
-	gr_table_column(table, "CSID_BITS", GR_DISP_LEFT | GR_DISP_INT);
-	gr_table_column(table, "OUT_VRF", GR_DISP_LEFT);
+enum {
+	COL_BEHAVIOR,
+	COL_ENDX_ADDR,
+	COL_FLAVOR,
+	COL_BLOCK_BITS,
+	COL_CSID_BITS,
+	COL_OUT_VRF,
+};
+
+static void add_columns_srv6_local(struct gr_table *table, unsigned *cols) {
+	cols[COL_BEHAVIOR] = gr_table_column(table, "BEHAVIOR", GR_DISP_LEFT);
+	cols[COL_ENDX_ADDR] = gr_table_column(table, "ENDX_ADDR", GR_DISP_LEFT);
+	cols[COL_FLAVOR] = gr_table_column(table, "FLAVOR", GR_DISP_STR_ARRAY);
+	cols[COL_BLOCK_BITS] = gr_table_column(table, "BLOCK_BITS", GR_DISP_LEFT | GR_DISP_INT);
+	cols[COL_CSID_BITS] = gr_table_column(table, "CSID_BITS", GR_DISP_LEFT | GR_DISP_INT);
+	cols[COL_OUT_VRF] = gr_table_column(table, "OUT_VRF", GR_DISP_LEFT);
 }
 
-static void fill_table_srv6_local(struct gr_table *table, unsigned start_col, const void *info) {
+static void fill_table_srv6_local(struct gr_table *table, const unsigned *cols, const void *info) {
 	const struct gr_nexthop_info_srv6_local *sr6 = info;
 	char flavors[64];
 
-	gr_table_cell(table, start_col, "%s", gr_srv6_behavior_name(sr6->behavior));
+	gr_table_cell(table, cols[COL_BEHAVIOR], "%s", gr_srv6_behavior_name(sr6->behavior));
 	if (sr6->behavior == SR_BEHAVIOR_END_X)
-		gr_table_cell(table, start_col + 1, IP6_F, &sr6->endx_addr);
+		gr_table_cell(table, cols[COL_ENDX_ADDR], IP6_F, &sr6->endx_addr);
 	srv6_local_format_flavors(flavors, sizeof(flavors), sr6->flags);
 	if (flavors[0])
-		gr_table_cell(table, start_col + 2, "%s", flavors);
+		gr_table_cell(table, cols[COL_FLAVOR], "%s", flavors);
 	else if (sr6->behavior == SR_BEHAVIOR_END || sr6->behavior == SR_BEHAVIOR_END_T)
-		gr_table_cell(table, start_col + 2, "none");
+		gr_table_cell(table, cols[COL_FLAVOR], "none");
 	if (sr6->flags & GR_SR_FL_FLAVOR_NEXT_CSID) {
-		gr_table_cell(table, start_col + 3, "%u", sr6->block_bits);
-		gr_table_cell(table, start_col + 4, "%u", sr6->csid_bits);
+		gr_table_cell(table, cols[COL_BLOCK_BITS], "%u", sr6->block_bits);
+		gr_table_cell(table, cols[COL_CSID_BITS], "%u", sr6->csid_bits);
 	}
 	if (sr6->out_vrf_id != GR_VRF_ID_UNDEF)
-		gr_table_cell(table, start_col + 5, "%d", sr6->out_vrf_id);
+		gr_table_cell(table, cols[COL_OUT_VRF], "%d", sr6->out_vrf_id);
 }
 
 static void fill_object_srv6_local(struct gr_object *o, const void *info) {

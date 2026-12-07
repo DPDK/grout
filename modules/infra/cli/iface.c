@@ -363,38 +363,40 @@ static cmd_status_t iface_list(struct gr_api_client *c, const struct ec_pnode *p
 		req.type = type->type_id;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "NAME", GR_DISP_LEFT); // 0
-	gr_table_column(table, "ID", GR_DISP_RIGHT | GR_DISP_INT); // 1
-	gr_table_column(table, "FLAGS", GR_DISP_STR_ARRAY); // 2
-	gr_table_column(table, "MODE", GR_DISP_LEFT); // 3
-	gr_table_column(table, "DOMAIN", GR_DISP_LEFT); // 4
-	gr_table_column(table, "TYPE", GR_DISP_LEFT); // 5
-	gr_table_column(table, "INFO", GR_DISP_LEFT); // 6
+
+	unsigned name, id, flags, mode, domain, type_col, info;
+	name = gr_table_column(table, "NAME", GR_DISP_LEFT);
+	id = gr_table_column(table, "ID", GR_DISP_RIGHT | GR_DISP_INT);
+	flags = gr_table_column(table, "FLAGS", GR_DISP_STR_ARRAY);
+	mode = gr_table_column(table, "MODE", GR_DISP_LEFT);
+	domain = gr_table_column(table, "DOMAIN", GR_DISP_LEFT);
+	type_col = gr_table_column(table, "TYPE", GR_DISP_LEFT);
+	info = gr_table_column(table, "INFO", GR_DISP_LEFT);
 
 	gr_api_client_stream_foreach (iface, ret, c, GR_IFACE_LIST, sizeof(req), &req) {
 		const struct cli_iface_type *type = type_from_id(iface->type);
 
 		// name
-		gr_table_cell(table, 0, "%s", iface->name);
+		gr_table_cell(table, name, "%s", iface->name);
 
 		// id
-		gr_table_cell(table, 1, "%u", iface->id);
+		gr_table_cell(table, id, "%u", iface->id);
 
 		// flags
 		if (iface_flags_format(buf, sizeof(buf), iface) > 0)
-			gr_table_cell(table, 2, "%s", buf);
+			gr_table_cell(table, flags, "%s", buf);
 
 		// mode
-		gr_table_cell(table, 3, "%s", gr_iface_mode_name(iface->mode));
+		gr_table_cell(table, mode, "%s", gr_iface_mode_name(iface->mode));
 
 		// domain
 		if (iface->mode == GR_IFACE_MODE_VRF)
-			gr_table_cell(table, 4, "%s", iface_name_from_id(c, iface->vrf_id));
+			gr_table_cell(table, domain, "%s", iface_name_from_id(c, iface->vrf_id));
 		else
-			gr_table_cell(table, 4, "%s", iface_name_from_id(c, iface->domain_id));
+			gr_table_cell(table, domain, "%s", iface_name_from_id(c, iface->domain_id));
 
 		// type
-		gr_table_cell(table, 5, "%s", gr_iface_type_name(iface->type));
+		gr_table_cell(table, type_col, "%s", gr_iface_type_name(iface->type));
 
 		// info
 		assert(type != NULL);
@@ -413,7 +415,7 @@ static cmd_status_t iface_list(struct gr_api_client *c, const struct ec_pnode *p
 			n = sizeof(buf) - strlen("...") - 1;
 			snprintf(buf + n, sizeof(buf) - n, "...");
 		}
-		gr_table_cell(table, 6, "%s", buf);
+		gr_table_cell(table, info, "%s", buf);
 
 		if (gr_table_print_row(table) < 0)
 			break;
@@ -436,30 +438,33 @@ static cmd_status_t iface_stats(struct gr_api_client *c, const struct ec_pnode *
 	struct gr_table *table = gr_table_new();
 	if (arg_str(p, "exact") == NULL)
 		gr_table_set_human_readable(table, true);
-	gr_table_column(table, "INTERFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT); // 1
-	gr_table_column(table, "RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT); // 2
-	gr_table_column(table, "RX_DROPS", GR_DISP_RIGHT | GR_DISP_INT); // 3
-	gr_table_column(table, "TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT); // 4
-	gr_table_column(table, "TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT); // 5
-	gr_table_column(table, "TX_ERRORS", GR_DISP_RIGHT | GR_DISP_INT); // 6
-	gr_table_column(table, "CP_RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT); // 7
-	gr_table_column(table, "CP_RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT); // 8
-	gr_table_column(table, "CP_TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT); // 9
-	gr_table_column(table, "CP_TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT); // 10
+
+	unsigned name, rxp, rxb, rxd, txp, txb, txe, cprxp, cprxb, cptxp, cptxb;
+
+	name = gr_table_column(table, "INTERFACE", GR_DISP_LEFT);
+	rxp = gr_table_column(table, "RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+	rxb = gr_table_column(table, "RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+	rxd = gr_table_column(table, "RX_DROPS", GR_DISP_RIGHT | GR_DISP_INT);
+	txp = gr_table_column(table, "TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+	txb = gr_table_column(table, "TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+	txe = gr_table_column(table, "TX_ERRORS", GR_DISP_RIGHT | GR_DISP_INT);
+	cprxp = gr_table_column(table, "CP_RX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+	cprxb = gr_table_column(table, "CP_RX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
+	cptxp = gr_table_column(table, "CP_TX_PACKETS", GR_DISP_RIGHT | GR_DISP_INT);
+	cptxb = gr_table_column(table, "CP_TX_BYTES", GR_DISP_RIGHT | GR_DISP_INT);
 
 	for (uint16_t i = 0; i < resp->n_stats; i++) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, resp->stats[i].iface_id));
-		gr_table_cell(table, 1, "%lu", resp->stats[i].rx_packets);
-		gr_table_cell(table, 2, "%lu", resp->stats[i].rx_bytes);
-		gr_table_cell(table, 3, "%lu", resp->stats[i].rx_drops);
-		gr_table_cell(table, 4, "%lu", resp->stats[i].tx_packets);
-		gr_table_cell(table, 5, "%lu", resp->stats[i].tx_bytes);
-		gr_table_cell(table, 6, "%lu", resp->stats[i].tx_errors);
-		gr_table_cell(table, 7, "%lu", resp->stats[i].cp_rx_packets);
-		gr_table_cell(table, 8, "%lu", resp->stats[i].cp_rx_bytes);
-		gr_table_cell(table, 9, "%lu", resp->stats[i].cp_tx_packets);
-		gr_table_cell(table, 10, "%lu", resp->stats[i].cp_tx_bytes);
+		gr_table_cell(table, name, "%s", iface_name_from_id(c, resp->stats[i].iface_id));
+		gr_table_cell(table, rxp, "%lu", resp->stats[i].rx_packets);
+		gr_table_cell(table, rxb, "%lu", resp->stats[i].rx_bytes);
+		gr_table_cell(table, rxd, "%lu", resp->stats[i].rx_drops);
+		gr_table_cell(table, txp, "%lu", resp->stats[i].tx_packets);
+		gr_table_cell(table, txb, "%lu", resp->stats[i].tx_bytes);
+		gr_table_cell(table, txe, "%lu", resp->stats[i].tx_errors);
+		gr_table_cell(table, cprxp, "%lu", resp->stats[i].cp_rx_packets);
+		gr_table_cell(table, cprxb, "%lu", resp->stats[i].cp_rx_bytes);
+		gr_table_cell(table, cptxp, "%lu", resp->stats[i].cp_tx_packets);
+		gr_table_cell(table, cptxb, "%lu", resp->stats[i].cp_tx_bytes);
 
 		if (gr_table_print_row(table) < 0)
 			break;
@@ -489,13 +494,15 @@ static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode *
 	struct gr_table *table = gr_table_new();
 	if (arg_str(p, "exact") == NULL)
 		gr_table_set_human_readable(table, true);
-	gr_table_column(table, "INTERFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "RX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT); // 1
-	gr_table_column(table, "RX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT); // 2
-	gr_table_column(table, "RX_DROPS/S", GR_DISP_RIGHT | GR_DISP_INT); // 3
-	gr_table_column(table, "TX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT); // 4
-	gr_table_column(table, "TX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT); // 5
-	gr_table_column(table, "TX_ERRORS/S", GR_DISP_RIGHT | GR_DISP_INT); // 6
+
+	unsigned name, rxp, rxb, rxd, txp, txb, txe;
+	name = gr_table_column(table, "INTERFACE", GR_DISP_LEFT);
+	rxp = gr_table_column(table, "RX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
+	rxb = gr_table_column(table, "RX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
+	rxd = gr_table_column(table, "RX_DROPS/S", GR_DISP_RIGHT | GR_DISP_INT);
+	txp = gr_table_column(table, "TX_PACKETS/S", GR_DISP_RIGHT | GR_DISP_INT);
+	txb = gr_table_column(table, "TX_BYTES/S", GR_DISP_RIGHT | GR_DISP_INT);
+	txe = gr_table_column(table, "TX_ERRORS/S", GR_DISP_RIGHT | GR_DISP_INT);
 
 	for (uint16_t i = 0; i < resp2->n_stats; i++) {
 		const struct gr_iface_stats *s2 = &resp2->stats[i];
@@ -511,13 +518,13 @@ static cmd_status_t iface_rates(struct gr_api_client *c, const struct ec_pnode *
 		if (s1 == NULL)
 			continue;
 
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, s2->iface_id));
-		gr_table_cell(table, 1, "%lu", s2->rx_packets - s1->rx_packets);
-		gr_table_cell(table, 2, "%lu", s2->rx_bytes - s1->rx_bytes);
-		gr_table_cell(table, 3, "%lu", s2->rx_drops - s1->rx_drops);
-		gr_table_cell(table, 4, "%lu", s2->tx_packets - s1->tx_packets);
-		gr_table_cell(table, 5, "%lu", s2->tx_bytes - s1->tx_bytes);
-		gr_table_cell(table, 6, "%lu", s2->tx_errors - s1->tx_errors);
+		gr_table_cell(table, name, "%s", iface_name_from_id(c, s2->iface_id));
+		gr_table_cell(table, rxp, "%lu", s2->rx_packets - s1->rx_packets);
+		gr_table_cell(table, rxb, "%lu", s2->rx_bytes - s1->rx_bytes);
+		gr_table_cell(table, rxd, "%lu", s2->rx_drops - s1->rx_drops);
+		gr_table_cell(table, txp, "%lu", s2->tx_packets - s1->tx_packets);
+		gr_table_cell(table, txb, "%lu", s2->tx_bytes - s1->tx_bytes);
+		gr_table_cell(table, txe, "%lu", s2->tx_errors - s1->tx_errors);
 
 		if (gr_table_print_row(table) < 0)
 			break;
