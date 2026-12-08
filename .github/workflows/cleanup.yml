@@ -8,7 +8,7 @@ on:
     types: [closed]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   delete-skip-ci-ref:
@@ -17,7 +17,6 @@ jobs:
       - name: Delete the skip-ci marker ref
         uses: actions/github-script@v9
         with:
-          github-token: ${{ secrets.TRAILER_BOT_TOKEN }}
           script: |
             const ref = `skip-ci/${context.payload.pull_request.number}`;
 
