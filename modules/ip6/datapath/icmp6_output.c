@@ -27,6 +27,7 @@ static uint16_t icmp6_output_process(
 	uint16_t nb_objs
 ) {
 	struct ip6_local_mbuf_data *d;
+	struct fib6_memo memo = {0};
 	const struct nexthop *nh;
 	struct rte_ipv6_hdr *ip;
 	struct l3_mbuf_data *o;
@@ -64,7 +65,11 @@ static uint16_t icmp6_output_process(
 			if (nh == NULL || nh->iface_id != d->iface->id
 			    || !nexthop_info_l3(nh)->snoop_only)
 				nh = fib6_lookup(
-					d->iface->vrf_id, d->iface->id, &d->dst, mbuf->hash.rss
+					&memo,
+					d->iface->vrf_id,
+					d->iface->id,
+					&d->dst,
+					mbuf->hash.rss
 				);
 		}
 
