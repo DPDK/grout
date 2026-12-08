@@ -3,6 +3,7 @@
 
 #include "clock.h"
 #include "config.h"
+#include "control_queue.h"
 #include "event.h"
 #include "iface.h"
 #include "l2.h"
@@ -13,6 +14,7 @@
 #include <rte_common.h>
 #include <rte_hash.h>
 #include <rte_hash_crc.h>
+#include <rte_lcore.h>
 
 LOG_TYPE("fdb");
 
@@ -49,9 +51,39 @@ fdb_key(const uint16_t bridge_id, const uint16_t vlan_id, const struct rte_ether
 	return key;
 }
 
+static void fdb_free_deferred(void *obj, uintptr_t pool, const struct control_queue_drain *) {
+	struct fdb_entry *fdb = obj;
+	const struct fdb_entry *cur;
+
+	// The entry may have been replaced by a concurrent learn of the same
+	// address. Only notify if the address is really gone.
+	const struct fdb_key key = fdb_key(fdb->bridge_id, fdb->vlan_id, &fdb->mac);
+	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&cur) < 0)
+		event_push(GR_EVENT_FDB_DEL, fdb);
+
+	rte_mempool_put((struct rte_mempool *)pool, fdb);
+}
+
 static void fdb_free_entry(void *pool, void *fdb) {
-	event_push(GR_EVENT_FDB_DEL, fdb);
-	rte_mempool_put(pool, fdb);
+	if (!rte_lcore_has_role(rte_lcore_id(), ROLE_NON_EAL)) {
+		fdb_free_deferred(fdb, (uintptr_t)pool, NULL);
+		return;
+	}
+	// Reclaimed by a datapath worker. The entry must remain valid until
+	// subscribers have been notified in the control plane thread.
+	if (control_queue_push(fdb_free_deferred, fdb, (uintptr_t)pool) < 0)
+		rte_mempool_put(pool, fdb);
+	else
+		control_queue_done();
+}
+
+static void fdb_reclaim(void) {
+	unsigned freed, pending;
+
+	do {
+		if (rte_hash_rcu_qsbr_dq_reclaim(fdb_hash, &freed, &pending, NULL) != 0)
+			break;
+	} while (freed > 0 && pending > 0);
 }
 
 static int fdb_reconfig(unsigned max_entries) {
@@ -92,7 +124,7 @@ static int fdb_reconfig(unsigned max_entries) {
 
 	struct rte_hash_rcu_config conf = {
 		.v = gr_datapath_rcu(),
-		.mode = RTE_HASH_QSBR_MODE_SYNC,
+		.mode = RTE_HASH_QSBR_MODE_DQ,
 		.free_key_data_func = fdb_free_entry,
 		.key_data_ptr = p,
 	};
@@ -109,8 +141,12 @@ static int fdb_reconfig(unsigned max_entries) {
 
 	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), rte_lcore_id());
 
-	rte_hash_free(tmp_h);
-	rte_mempool_free(tmp_p);
+	if (tmp_h != NULL) {
+		rte_hash_free(tmp_h);
+		// Deferred frees pushed by datapath workers reference the old pool.
+		control_queue_drain(0, NULL);
+		rte_mempool_free(tmp_p);
+	}
 
 	fdb_max_entries = max_entries;
 
@@ -395,6 +431,8 @@ static struct api_out fdb_config_set(const void *request, struct api_ctx *) {
 		return api_out(EINVAL, 0, NULL);
 
 	if (req->max_entries != fdb_max_entries) {
+		rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
+		fdb_reclaim();
 		if (rte_hash_count(fdb_hash) > 0)
 			return api_out(EBUSY, 0, NULL);
 
@@ -543,6 +581,8 @@ static void fdb_ageing_cb(evutil_socket_t, short /*what*/, void * /*priv*/) {
 			rte_hash_del_key(fdb_hash, key);
 		}
 	}
+
+	fdb_reclaim();
 }
 
 static struct event *ageing_timer;
