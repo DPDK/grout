@@ -40,5 +40,5 @@ int port_allmulticast_enable(struct iface *iface);
 // Pairs with port_set_started() to publish/observe everything rte_eth_dev_start()
 // set up (e.g. rte_eth_fp_ops) before the dataplane is allowed to use the port.
 static inline bool port_is_started(const struct iface_info_port *p) {
-       return atomic_load_explicit(&p->started, memory_order_acquire);
+	return atomic_load_explicit(&p->started, memory_order_acquire);
 }

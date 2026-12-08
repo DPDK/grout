@@ -196,7 +196,7 @@ int port_configure(struct iface_info_port *p, uint16_t n_txq_min) {
 }
 
 static void port_set_started(struct iface_info_port *p, bool started) {
-       atomic_store_explicit(&p->started, started, memory_order_release);
+	atomic_store_explicit(&p->started, started, memory_order_release);
 }
 
 int port_start(struct iface_info_port *p) {
