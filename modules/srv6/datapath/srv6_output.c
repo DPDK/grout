@@ -51,6 +51,7 @@ srv6_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	struct rte_ipv6_routing_ext *srh;
 	struct rte_ipv6_hdr *outer_ip6;
 	uint8_t proto, n_omitted_segs;
+	struct fib6_memo memo = {0};
 	const struct nexthop *nh;
 	uint32_t optlen, plen;
 	struct rte_mbuf *m;
@@ -122,7 +123,7 @@ srv6_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		}
 
 		// Resolve nexthop for the encapsulated packet.
-		nh = fib6_lookup(nh->vrf_id, GR_IFACE_ID_UNDEF, d->seglist, m->hash.rss);
+		nh = fib6_lookup(&memo, nh->vrf_id, GR_IFACE_ID_UNDEF, d->seglist, m->hash.rss);
 		if (nh == NULL) {
 			edge = NO_ROUTE;
 			goto next;
