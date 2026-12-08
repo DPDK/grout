@@ -19,11 +19,24 @@ struct fdb_key {
 	uint16_t bridge_id;
 	uint16_t vlan_id;
 	struct rte_ether_addr mac;
-};
+	uint8_t __padding[6];
+} __rte_aligned(16);
+
+static_assert(sizeof(struct fdb_key) == 2 * sizeof(uint64_t));
 
 static unsigned fdb_max_entries;
 static struct rte_hash *fdb_hash;
 static struct rte_mempool *fdb_pool;
+
+static inline struct fdb_key
+fdb_key(const uint16_t bridge_id, const uint16_t vlan_id, const struct rte_ether_addr *mac) {
+	struct fdb_key key = {
+		.bridge_id = bridge_id,
+		.vlan_id = vlan_id,
+		.mac = *mac,
+	};
+	return key;
+}
 
 static void fdb_free_entry(void *pool, void *fdb) {
 	event_push(GR_EVENT_FDB_DEL, fdb);
@@ -94,7 +107,7 @@ static int fdb_reconfig(unsigned max_entries) {
 
 const struct fdb_entry *
 fdb_lookup(uint16_t bridge_id, const struct rte_ether_addr *mac, uint16_t vlan_id) {
-	const struct fdb_key key = {bridge_id, vlan_id, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, vlan_id, mac);
 	const struct fdb_entry *fdb;
 
 	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&fdb) < 0)
@@ -111,7 +124,7 @@ void fdb_learn(
 	uint16_t vlan_id,
 	const struct l3_addr *vtep
 ) {
-	const struct fdb_key key = {bridge_id, vlan_id, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, vlan_id, mac);
 	gr_clock_ns_t now = clock_ns();
 	struct fdb_entry *fdb;
 
@@ -166,7 +179,7 @@ void fdb_purge_iface(uint16_t iface_id) {
 }
 
 int fdb_add_local(uint16_t bridge_id, const struct rte_ether_addr *mac) {
-	const struct fdb_key key = {bridge_id, 0, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, 0, mac);
 	struct fdb_entry *fdb;
 	int ret;
 
@@ -196,7 +209,7 @@ int fdb_add_local(uint16_t bridge_id, const struct rte_ether_addr *mac) {
 }
 
 int fdb_del_local(uint16_t bridge_id, const struct rte_ether_addr *mac) {
-	const struct fdb_key key = {bridge_id, 0, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, 0, mac);
 	struct fdb_entry *fdb;
 
 	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&fdb) < 0)
@@ -230,7 +243,7 @@ static struct api_out fdb_add(const void *request, struct api_ctx *) {
 	if (iface->type != GR_IFACE_TYPE_BRIDGE)
 		return api_out(EMEDIUMTYPE, 0, NULL);
 
-	const struct fdb_key key = {iface->id, req->fdb.vlan_id, req->fdb.mac};
+	const struct fdb_key key = fdb_key(iface->id, req->fdb.vlan_id, &req->fdb.mac);
 
 	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&e) < 0) {
 		if ((ret = rte_mempool_get(fdb_pool, (void **)&e)) < 0)
@@ -266,7 +279,7 @@ static struct api_out fdb_add(const void *request, struct api_ctx *) {
 
 static struct api_out fdb_del(const void *request, struct api_ctx *) {
 	const struct gr_fdb_del_req *req = request;
-	const struct fdb_key key = {req->bridge_id, req->vlan_id, req->mac};
+	const struct fdb_key key = fdb_key(req->bridge_id, req->vlan_id, &req->mac);
 	const struct fdb_entry *fdb;
 	int ret;
 
