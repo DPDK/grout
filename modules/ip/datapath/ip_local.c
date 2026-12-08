@@ -65,6 +65,7 @@ static uint16_t ip_input_local_process(
 				data->ttl = ip->time_to_live;
 				mbuf->packet_type = RTE_PTYPE_L3_IPV4;
 				rte_pktmbuf_adj(mbuf, hdr_len);
+				rte_prefetch0(rte_pktmbuf_mtod(mbuf, void *));
 			}
 		}
 		rte_node_enqueue_x1(graph, node, edge, mbuf);

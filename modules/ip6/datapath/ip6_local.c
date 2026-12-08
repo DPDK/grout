@@ -107,6 +107,7 @@ static uint16_t ip6_input_local_process(
 		}
 
 next:
+		rte_prefetch0(rte_pktmbuf_mtod(m, void *));
 		rte_node_enqueue_x1(graph, node, edge, m);
 	}
 

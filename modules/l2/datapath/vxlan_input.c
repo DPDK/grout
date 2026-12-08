@@ -94,6 +94,7 @@ vxlan_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		}
 
 		rte_pktmbuf_adj(m, sizeof(struct rte_udp_hdr) + sizeof(*vh));
+		rte_prefetch0(rte_pktmbuf_mtod(m, void *));
 
 		d = iface_mbuf_data(m);
 		d->iface = iface;
