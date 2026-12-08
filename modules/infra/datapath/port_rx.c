@@ -275,6 +275,8 @@ uint16_t rx_offload_process(struct rte_graph *graph, struct rte_node *node, void
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rte_prefetch0(rte_pktmbuf_mtod(m, void *));
+
 		d = iface_mbuf_data(m);
 		d->iface = ctx->iface;
 

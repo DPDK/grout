@@ -294,6 +294,7 @@ static int process_behav_decap(
 
 	// remove tunnel ipv6 + ext headers
 	decap_outer(m, ip6_info);
+	rte_prefetch0(rte_pktmbuf_mtod(m, void *));
 
 	// The hw checksum offload only works on the outer IP.
 	// Clear the offload flag so that ip_input will check it in software.
