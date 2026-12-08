@@ -20,6 +20,52 @@
 const struct nexthop *
 fib6_lookup(uint16_t vrf_id, uint16_t iface_id, const struct rte_ipv6_addr *ip, uint32_t flow_id);
 
+// Resolve an IPv6 destination to the raw FIB nexthop, which may be an ECMP
+// group: picking a member from the flow hash is the caller's job.
+const struct nexthop *
+fib6_lookup_nh(uint16_t vrf_id, uint16_t iface_id, const struct rte_ipv6_addr *ip);
+
+// One entry memo of an IPv6 route resolution, valid for a single burst.
+//
+// The FIB walk is a chain of dependent loads and, within a burst, the
+// destination is almost always the same. The memo keeps the raw FIB nexthop,
+// which may be an ECMP group, and the member is still picked per packet from
+// the flow hash, so multipath keeps following the live reta. It is a plain
+// stack variable: nothing outlives the node invocation, so there is nothing to
+// invalidate and QSBR already protects the pointers it holds.
+struct fib6_memo {
+	const struct nexthop *nh;
+	struct rte_ipv6_addr dst;
+	uint16_t vrf_id;
+	uint16_t iface_id;
+};
+
+static inline const struct nexthop *fib6_lookup_memo(
+	struct fib6_memo *m,
+	uint16_t vrf_id,
+	uint16_t iface_id,
+	const struct rte_ipv6_addr *ip,
+	uint32_t flow_id
+) {
+	const struct nexthop *nh = m->nh;
+
+	if (nh == NULL || m->vrf_id != vrf_id || m->iface_id != iface_id
+	    || !rte_ipv6_addr_eq(&m->dst, ip)) {
+		nh = fib6_lookup_nh(vrf_id, iface_id, ip);
+		if (nh == NULL)
+			return NULL;
+		m->dst = *ip;
+		m->vrf_id = vrf_id;
+		m->iface_id = iface_id;
+		m->nh = nh;
+	}
+
+	if (nh->type == GR_NH_T_GROUP)
+		nh = nexthop_group_get_nh(nexthop_info_group(nh), flow_id);
+
+	return nh;
+}
+
 static inline const struct rte_ipv6_addr *addr6_linklocal_scope(
 	const struct rte_ipv6_addr *ip,
 	struct rte_ipv6_addr *scoped_ip,
