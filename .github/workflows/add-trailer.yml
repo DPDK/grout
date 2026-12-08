@@ -110,14 +110,14 @@ jobs:
 
           if echo "$TRAILER" | grep -qw 'UNKNOWN_EMAIL'; then
             NAME=$(echo "$TRAILER" | sed -En 's/.+-by:[[:blank:]]+([^<]+)[[:blank:]]<.+/\1/p')
-            EMAIL=$(git log --pretty=%aE --author="$NAME" | head -n1)
+            EMAIL=$(git log -i --pretty=%aE --author="$NAME" | head -n1)
 
             if [ -z "$EMAIL" ]; then
               EMAIL=$(git shortlog -se -w0 --group=author --group=committer \
                 --group=trailer:acked-by --group=trailer:reviewed-by \
                 --group=trailer:reported-by --group=trailer:signed-off-by \
                 --group=trailer:tested-by HEAD | \
-                sed -En "s/^[[:space:]]+[0-9]+[[:space:]]+$NAME <([^@]+@[^>]+)>$/\\1/p" | head -n1)
+                sed -En "s/^[[:space:]]+[0-9]+[[:space:]]+$NAME <([^@]+@[^>]+)>$/\\L\\1/Ip" | head -n1)
             fi
 
             if [ -z "$EMAIL" ]; then
