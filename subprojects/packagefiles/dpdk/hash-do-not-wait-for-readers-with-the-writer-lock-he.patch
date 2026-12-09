@@ -1,0 +1,402 @@
+From 39e0389108e2ffac5057af497c82357b4d375a80 Mon Sep 17 00:00:00 2001
+From: Robin Jarry <rjarry@redhat.com>
+Date: Tue, 8 Dec 2026 20:02:58 +0100
+Subject: [PATCH dpdk] hash: do not wait for readers with the writer lock held
+
+When a key is deleted or its data is replaced, the key index is freed
+through RCU while holding the writer lock. In SYNC mode, or when the
+defer queue is full, this calls rte_rcu_qsbr_synchronize(). All other
+writers are blocked until every reader reports a quiescent state. If
+one of these readers is waiting for the writer lock, it never does.
+
+Release the writer lock before freeing the key index. The defer queue
+and the free slot ring are safe for concurrent use and the key index is
+no longer reachable from the buckets at this point.
+
+Fixes: 769b2de7fb52 ("hash: implement RCU resources reclamation")
+Cc: stable@dpdk.org
+
+Signed-off-by: Robin Jarry <rjarry@redhat.com>
+---
+ app/test/test_hash.c       | 128 +++++++++++++++++++++++++++++++++++++
+ lib/hash/rte_cuckoo_hash.c |  64 +++++++++++--------
+ 2 files changed, 167 insertions(+), 25 deletions(-)
+
+diff --git a/app/test/test_hash.c b/app/test/test_hash.c
+index ac4cced33321..bb36c17107c5 100644
+--- a/app/test/test_hash.c
++++ b/app/test/test_hash.c
+@@ -2800,6 +2800,133 @@ test_hash_rcu_qsbr_replace_no_block(void)
+ 	return ret;
+ }
+ 
++static struct rte_hash *sync_hash;
++static RTE_ATOMIC(uint32_t) sync_started;
++static RTE_ATOMIC(uint32_t) sync_done;
++static RTE_ATOMIC(uint32_t) other_done;
++
++/* Delete or replace a key, waiting for readers in SYNC mode. */
++static uint32_t
++test_hash_sync_writer(void *arg)
++{
++	uint32_t key = 1;
++	int ret;
++
++	rte_atomic_store_explicit(&sync_started, 1, rte_memory_order_release);
++	if (arg == NULL)
++		ret = rte_hash_del_key(sync_hash, &key);
++	else
++		ret = rte_hash_add_key_data(sync_hash, &key, arg);
++	rte_atomic_store_explicit(&sync_done, 1, rte_memory_order_release);
++
++	return ret < 0;
++}
++
++/* Add another key while the first writer waits for readers. */
++static uint32_t
++test_hash_other_writer(void *arg __rte_unused)
++{
++	uint32_t key = 2;
++	int ret;
++
++	while (rte_atomic_load_explicit(&sync_started, rte_memory_order_acquire) == 0)
++		rte_pause();
++	rte_delay_ms(10);
++	ret = rte_hash_add_key(sync_hash, &key);
++	rte_atomic_store_explicit(&other_done, 1, rte_memory_order_release);
++
++	return ret < 0;
++}
++
++/*
++ * In SYNC mode, deleting or replacing a key waits for readers. Other writers
++ * must not be blocked meanwhile.
++ */
++static int
++test_hash_rcu_qsbr_sync_no_lock(void)
++{
++	struct rte_hash_rcu_config rcu = {
++		.mode = RTE_HASH_QSBR_MODE_SYNC,
++		.free_key_data_func = test_hash_replace_free_func,
++	};
++	struct rte_hash_parameters params = {
++		.name = "test_sync_no_lock",
++		.entries = 16,
++		.key_len = sizeof(uint32_t),
++		.socket_id = SOCKET_ID_ANY,
++		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF |
++			RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD,
++	};
++	rte_thread_t sync_thread, other_thread;
++	uint32_t sync_ret, other_ret;
++	bool other_first;
++	uint32_t key = 1;
++	int ret = -1;
++
++	sync_hash = rte_hash_create(&params);
++	if (sync_hash == NULL)
++		goto end;
++	rcu.v = rte_zmalloc(NULL, rte_rcu_qsbr_get_memsize(RTE_MAX_LCORE), RTE_CACHE_LINE_SIZE);
++	if (rcu.v == NULL || rte_rcu_qsbr_init(rcu.v, RTE_MAX_LCORE) != 0)
++		goto end;
++	if (rte_hash_rcu_qsbr_add(sync_hash, &rcu) != 0)
++		goto end;
++	if (rte_rcu_qsbr_thread_register(rcu.v, 0) != 0)
++		goto end;
++	rte_rcu_qsbr_thread_online(rcu.v, 0);
++
++	/* First delete the key, then replace its data. */
++	for (uintptr_t op = 0; op < 2; op++) {
++		if (rte_hash_add_key_data(sync_hash, &key, (void *)(op + 1)) != 0)
++			goto end;
++		rte_atomic_store_explicit(&sync_started, 0, rte_memory_order_relaxed);
++		rte_atomic_store_explicit(&sync_done, 0, rte_memory_order_relaxed);
++		rte_atomic_store_explicit(&other_done, 0, rte_memory_order_relaxed);
++
++		if (rte_thread_create(&sync_thread, NULL, test_hash_sync_writer,
++				(void *)(op * 10)) != 0)
++			goto end;
++		if (rte_thread_create(&other_thread, NULL, test_hash_other_writer, NULL) != 0) {
++			rte_rcu_qsbr_quiescent(rcu.v, 0);
++			rte_thread_join(sync_thread, NULL);
++			goto end;
++		}
++
++		/* This thread is a reader which is not quiescent for one second. */
++		for (int ms = 0; ms < 1000; ms++) {
++			if (rte_atomic_load_explicit(&other_done, rte_memory_order_acquire))
++				break;
++			rte_delay_ms(1);
++		}
++		other_first = rte_atomic_load_explicit(&other_done, rte_memory_order_acquire) &&
++			!rte_atomic_load_explicit(&sync_done, rte_memory_order_acquire);
++
++		while (!rte_atomic_load_explicit(&sync_done, rte_memory_order_acquire)) {
++			rte_rcu_qsbr_quiescent(rcu.v, 0);
++			rte_delay_ms(1);
++		}
++		rte_thread_join(sync_thread, &sync_ret);
++		rte_thread_join(other_thread, &other_ret);
++
++		if (!other_first || sync_ret != 0 || other_ret != 0) {
++			printf("op %u: other writer %s, sync %u, other %u\n", (unsigned int)op,
++				other_first ? "not blocked" : "blocked", sync_ret, other_ret);
++			goto end;
++		}
++	}
++
++	ret = 0;
++end:
++	if (rcu.v != NULL) {
++		rte_rcu_qsbr_thread_offline(rcu.v, 0);
++		rte_rcu_qsbr_thread_unregister(rcu.v, 0);
++	}
++	rte_hash_free(sync_hash);
++	rte_free(rcu.v);
++
++	return ret;
++}
++
+ /*
+  * Wrapper functions for tests that take parameters.
+  */
+@@ -2899,6 +3026,7 @@ static struct unit_test_suite hash_test_suite = {
+ 		TEST_CASE(test_hash_multi_writer_non_eal),
+ 		TEST_CASE(test_hash_rcu_qsbr_replace_auto_free),
+ 		TEST_CASE(test_hash_rcu_qsbr_replace_no_block),
++		TEST_CASE(test_hash_rcu_qsbr_sync_no_lock),
+ 		TEST_CASES_END()
+ 	}
+ };
+diff --git a/lib/hash/rte_cuckoo_hash.c b/lib/hash/rte_cuckoo_hash.c
+index aae75b5a7951..7d7455b5d42f 100644
+--- a/lib/hash/rte_cuckoo_hash.c
++++ b/lib/hash/rte_cuckoo_hash.c
+@@ -1019,7 +1019,7 @@ replace_key_index(const struct rte_hash *h)
+ 
+ /*
+  * Free a key index unlinked from its bucket after readers stop using it.
+- * Writer holds the lock before calling this.
++ * This may wait for readers. It must not be called with the writer lock held.
+  */
+ static void
+ rcu_free_key_index(const struct rte_hash *h, uint32_t key_idx, uint32_t ext_bkt_idx)
+@@ -1041,17 +1041,18 @@ rcu_free_key_index(const struct rte_hash *h, uint32_t key_idx, uint32_t ext_bkt_
+ /* Search a key from bucket and update its data.
+  * Writer holds the lock before calling this.
+  * If replace_key_index(), new_idx holds a copy of the key with the new data
+- * and replaces the current key index. If new_idx is EMPTY_SLOT, the key is
+- * reported as not found so that the caller allocates one.
++ * and replaces the current key index, which is returned in old_idx for the
++ * caller to free once the lock is released. If new_idx is EMPTY_SLOT, the key
++ * is reported as not found so that the caller allocates one.
+  * Returns the index where the key is stored or -1 if not found.
+  */
+ static inline int32_t
+ search_and_update(const struct rte_hash *h, void *data, const void *key,
+-	struct rte_hash_bucket *bkt, uint16_t sig, uint32_t new_idx)
++	struct rte_hash_bucket *bkt, uint16_t sig, uint32_t new_idx,
++	uint32_t *old_idx)
+ {
+ 	int i;
+ 	struct rte_hash_key *k, *keys = h->key_store;
+-	uint32_t old_idx;
+ 
+ 	for (i = 0; i < RTE_HASH_BUCKET_ENTRIES; i++) {
+ 		if (bkt->sig_current[i] == sig) {
+@@ -1066,10 +1067,9 @@ search_and_update(const struct rte_hash *h, void *data, const void *key,
+ 					 * should not leak after the store to
+ 					 * key_idx. Release them to the readers.
+ 					 */
+-					old_idx = bkt->key_idx[i];
++					*old_idx = bkt->key_idx[i];
+ 					rte_atomic_store_explicit(&bkt->key_idx[i],
+ 						new_idx, rte_memory_order_release);
+-					rcu_free_key_index(h, old_idx, EMPTY_SLOT);
+ 					return new_idx - 1;
+ 				}
+ 				/* The store to application data at *data
+@@ -1102,7 +1102,7 @@ rte_hash_cuckoo_insert_mw(const struct rte_hash *h,
+ 		struct rte_hash_bucket *prim_bkt,
+ 		struct rte_hash_bucket *sec_bkt,
+ 		const struct rte_hash_key *key, void *data,
+-		uint16_t sig, uint32_t new_idx,
++		uint16_t sig, uint32_t new_idx, uint32_t *old_idx,
+ 		int32_t *ret_val)
+ {
+ 	unsigned int i;
+@@ -1113,7 +1113,7 @@ rte_hash_cuckoo_insert_mw(const struct rte_hash *h,
+ 	/* Check if key was inserted after last check but before this
+ 	 * protected region in case of inserting duplicated keys.
+ 	 */
+-	ret = search_and_update(h, data, key, prim_bkt, sig, new_idx);
++	ret = search_and_update(h, data, key, prim_bkt, sig, new_idx, old_idx);
+ 	if (ret != -1) {
+ 		__hash_rw_writer_unlock(h);
+ 		*ret_val = ret;
+@@ -1121,7 +1121,7 @@ rte_hash_cuckoo_insert_mw(const struct rte_hash *h,
+ 	}
+ 
+ 	FOR_EACH_BUCKET(cur_bkt, sec_bkt) {
+-		ret = search_and_update(h, data, key, cur_bkt, sig, new_idx);
++		ret = search_and_update(h, data, key, cur_bkt, sig, new_idx, old_idx);
+ 		if (ret != -1) {
+ 			__hash_rw_writer_unlock(h);
+ 			*ret_val = ret;
+@@ -1167,7 +1167,7 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 			struct rte_hash_bucket *alt_bkt,
+ 			const struct rte_hash_key *key, void *data,
+ 			struct queue_node *leaf, uint32_t leaf_slot,
+-			uint16_t sig, uint32_t new_idx,
++			uint16_t sig, uint32_t new_idx, uint32_t *old_idx,
+ 			int32_t *ret_val)
+ {
+ 	uint32_t prev_alt_bkt_idx;
+@@ -1188,7 +1188,7 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 	/* Check if key was inserted after last check but before this
+ 	 * protected region.
+ 	 */
+-	ret = search_and_update(h, data, key, bkt, sig, new_idx);
++	ret = search_and_update(h, data, key, bkt, sig, new_idx, old_idx);
+ 	if (ret != -1) {
+ 		__hash_rw_writer_unlock(h);
+ 		*ret_val = ret;
+@@ -1196,7 +1196,7 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 	}
+ 
+ 	FOR_EACH_BUCKET(cur_bkt, alt_bkt) {
+-		ret = search_and_update(h, data, key, cur_bkt, sig, new_idx);
++		ret = search_and_update(h, data, key, cur_bkt, sig, new_idx, old_idx);
+ 		if (ret != -1) {
+ 			__hash_rw_writer_unlock(h);
+ 			*ret_val = ret;
+@@ -1293,7 +1293,7 @@ rte_hash_cuckoo_make_space_mw(const struct rte_hash *h,
+ 			struct rte_hash_bucket *sec_bkt,
+ 			const struct rte_hash_key *key, void *data,
+ 			uint16_t sig, uint32_t bucket_idx,
+-			uint32_t new_idx, int32_t *ret_val)
++			uint32_t new_idx, uint32_t *old_idx, int32_t *ret_val)
+ {
+ 	unsigned int i;
+ 	struct queue_node queue[RTE_HASH_BFS_QUEUE_MAX_LEN];
+@@ -1319,7 +1319,7 @@ rte_hash_cuckoo_make_space_mw(const struct rte_hash *h,
+ 				int32_t ret = rte_hash_cuckoo_move_insert_mw(h,
+ 						bkt, sec_bkt, key, data,
+ 						tail, i, sig,
+-						new_idx, ret_val);
++						new_idx, old_idx, ret_val);
+ 				if (likely(ret != -1))
+ 					return ret;
+ 			}
+@@ -1378,8 +1378,8 @@ alloc_slot(const struct rte_hash *h, struct lcore_cache *cached_free_slots)
+ }
+ 
+ static inline int32_t
+-__rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+-						hash_sig_t sig, void *data)
++__hash_add_key(const struct rte_hash *h, const void *key,
++		hash_sig_t sig, void *data, uint32_t *old_idx)
+ {
+ 	uint16_t short_sig;
+ 	uint32_t prim_bucket_idx, sec_bucket_idx;
+@@ -1403,7 +1403,7 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 
+ 	/* Check if key is already inserted in primary location */
+ 	__hash_rw_writer_lock(h);
+-	ret = search_and_update(h, data, key, prim_bkt, short_sig, EMPTY_SLOT);
++	ret = search_and_update(h, data, key, prim_bkt, short_sig, EMPTY_SLOT, NULL);
+ 	if (ret != -1) {
+ 		__hash_rw_writer_unlock(h);
+ 		return ret;
+@@ -1411,7 +1411,7 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 
+ 	/* Check if key is already inserted in secondary location */
+ 	FOR_EACH_BUCKET(cur_bkt, sec_bkt) {
+-		ret = search_and_update(h, data, key, cur_bkt, short_sig, EMPTY_SLOT);
++		ret = search_and_update(h, data, key, cur_bkt, short_sig, EMPTY_SLOT, NULL);
+ 		if (ret != -1) {
+ 			__hash_rw_writer_unlock(h);
+ 			return ret;
+@@ -1450,7 +1450,7 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 
+ 	/* Find an empty slot and insert */
+ 	ret = rte_hash_cuckoo_insert_mw(h, prim_bkt, sec_bkt, key, data,
+-					short_sig, slot_id, &ret_val);
++					short_sig, slot_id, old_idx, &ret_val);
+ 	if (ret == 0)
+ 		return slot_id - 1;
+ 	else if (ret == 1) {
+@@ -1461,7 +1461,7 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 
+ 	/* Primary bucket full, need to make space for new entry */
+ 	ret = rte_hash_cuckoo_make_space_mw(h, prim_bkt, sec_bkt, key, data,
+-				short_sig, prim_bucket_idx, slot_id, &ret_val);
++				short_sig, prim_bucket_idx, slot_id, old_idx, &ret_val);
+ 	if (ret == 0)
+ 		return slot_id - 1;
+ 	else if (ret == 1) {
+@@ -1472,7 +1472,7 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 
+ 	/* Also search secondary bucket to get better occupancy */
+ 	ret = rte_hash_cuckoo_make_space_mw(h, sec_bkt, prim_bkt, key, data,
+-				short_sig, sec_bucket_idx, slot_id, &ret_val);
++				short_sig, sec_bucket_idx, slot_id, old_idx, &ret_val);
+ 
+ 	if (ret == 0)
+ 		return slot_id - 1;
+@@ -1493,7 +1493,7 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 	 */
+ 	__hash_rw_writer_lock(h);
+ 	/* We check for duplicates again since could be inserted before the lock */
+-	ret = search_and_update(h, data, key, prim_bkt, short_sig, slot_id);
++	ret = search_and_update(h, data, key, prim_bkt, short_sig, slot_id, old_idx);
+ 	if (ret != -1) {
+ 		if (ret != (int32_t)slot_id - 1)
+ 			enqueue_slot_back(h, cached_free_slots, slot_id);
+@@ -1501,7 +1501,7 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 	}
+ 
+ 	FOR_EACH_BUCKET(cur_bkt, sec_bkt) {
+-		ret = search_and_update(h, data, key, cur_bkt, short_sig, slot_id);
++		ret = search_and_update(h, data, key, cur_bkt, short_sig, slot_id, old_idx);
+ 		if (ret != -1) {
+ 			if (ret != (int32_t)slot_id - 1)
+ 				enqueue_slot_back(h, cached_free_slots, slot_id);
+@@ -1571,6 +1571,20 @@ __rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
+ 
+ }
+ 
++static inline int32_t
++__rte_hash_add_key_with_hash(const struct rte_hash *h, const void *key,
++						hash_sig_t sig, void *data)
++{
++	uint32_t old_idx = EMPTY_SLOT;
++	int32_t ret;
++
++	ret = __hash_add_key(h, key, sig, data, &old_idx);
++	if (old_idx != EMPTY_SLOT)
++		rcu_free_key_index(h, old_idx, EMPTY_SLOT);
++
++	return ret;
++}
++
+ RTE_EXPORT_SYMBOL(rte_hash_add_key_with_hash)
+ int32_t
+ rte_hash_add_key_with_hash(const struct rte_hash *h,
+@@ -2165,12 +2179,12 @@ __rte_hash_del_key_with_hash(const struct rte_hash *h, const void *key,
+ 	}
+ 
+ return_key:
++	__hash_rw_writer_unlock(h);
+ 	/* Using internal RCU QSBR */
+ 	if (h->hash_rcu_cfg) {
+ 		/* Key index where key is stored, adding the first dummy index */
+ 		rcu_free_key_index(h, ret + 1, index);
+ 	}
+-	__hash_rw_writer_unlock(h);
+ 	return ret;
+ }
+ 
+-- 
+2.56.1
+
