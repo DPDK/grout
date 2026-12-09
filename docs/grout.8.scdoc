@@ -248,8 +248,9 @@ be adjusted at runtime via the API (e.g. *grcli route config set*,
 
 	The _PCTRIE_ algorithm is a path-compressed trie. Its nodes come from
 	a pool shared by the IPv4 and IPv6 FIBs of all VRFs, which takes
-	memory when routes need it and gives it back once unused. It
-	requires the DPDK 26.11 subproject.
+	memory when routes need it and gives it back once unused. The
+	packets that _ip_input_ receives for several VRFs are looked up with
+	one call. It requires the DPDK 26.11 subproject.
 
 	Default: _DIR24_8_.
 

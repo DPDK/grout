@@ -166,33 +166,53 @@ static inline rte_edge_t ip_input_route(
 
 static uint16_t
 ip_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	// the destinations of a chunk of packets, looked up together
+	const struct nexthop *nhs[RTE_GRAPH_BURST_SIZE];
+	uint32_t flow_ids[RTE_GRAPH_BURST_SIZE];
+	rte_edge_t edges[RTE_GRAPH_BURST_SIZE];
+	uint16_t vrf_ids[RTE_GRAPH_BURST_SIZE];
+	ip4_addr_t dsts[RTE_GRAPH_BURST_SIZE];
 	struct eth_input_mbuf_data *e;
 	const struct nexthop *nh;
 	struct rte_ipv4_hdr *ip;
+	uint16_t base, n, i, k;
 	struct rte_mbuf *mbuf;
-	rte_edge_t edge;
-	uint16_t i;
 
-	for (i = 0; i < nb_objs; i++) {
-		mbuf = objs[i];
-		ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv4_hdr *);
-		e = eth_input_mbuf_data(mbuf);
+	for (base = 0; base < nb_objs; base += n) {
+		n = RTE_MIN(nb_objs - base, RTE_GRAPH_BURST_SIZE);
 
-		edge = ip_input_check(mbuf, ip, e->domain);
-		if (edge == LOOKUP) {
+		k = 0;
+		for (i = 0; i < n; i++) {
+			mbuf = objs[base + i];
+			ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv4_hdr *);
+			e = eth_input_mbuf_data(mbuf);
+			edges[i] = ip_input_check(mbuf, ip, e->domain);
 			// A pre-resolved nexthop means the packet was handed over by a node
 			// that already picked an adjacency, skip the route lookup.
-			if (likely(e->nh == NULL))
-				nh = fib4_lookup(e->iface->vrf_id, ip->dst_addr, mbuf->hash.rss);
-			else
-				nh = e->nh;
-			edge = ip_input_route(mbuf, ip, e->iface, e->domain, nh);
+			if (edges[i] == LOOKUP && likely(e->nh == NULL)) {
+				vrf_ids[k] = e->iface->vrf_id;
+				dsts[k] = ip->dst_addr;
+				flow_ids[k++] = mbuf->hash.rss;
+			}
 		}
-		if (gr_mbuf_is_traced(mbuf)) {
-			struct rte_ipv4_hdr *t = gr_mbuf_trace_add(mbuf, node, sizeof(*t));
-			*t = *ip;
+		if (k > 0)
+			fib4_lookup_bulk(k, vrf_ids, dsts, flow_ids, nhs);
+
+		k = 0;
+		for (i = 0; i < n; i++) {
+			mbuf = objs[base + i];
+			ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv4_hdr *);
+			if (edges[i] == LOOKUP) {
+				e = eth_input_mbuf_data(mbuf);
+				nh = likely(e->nh == NULL) ? nhs[k++] : e->nh;
+				edges[i] = ip_input_route(mbuf, ip, e->iface, e->domain, nh);
+			}
+			if (gr_mbuf_is_traced(mbuf)) {
+				struct rte_ipv4_hdr *t = gr_mbuf_trace_add(mbuf, node, sizeof(*t));
+				*t = *ip;
+			}
+			rte_node_enqueue_x1(graph, node, edges[i], mbuf);
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
 	}
 
 	return nb_objs;
@@ -248,7 +268,16 @@ int gr_rte_log_type;
 struct log_types log_types = STAILQ_HEAD_INITIALIZER(log_types);
 struct node_infos node_infos = STAILQ_HEAD_INITIALIZER(node_infos);
 mock_func(rte_edge_t, gr_node_attach_parent(const char *, const char *));
-mock_func(const struct nexthop *, fib4_lookup(uint16_t, ip4_addr_t, uint32_t));
+void fib4_lookup_bulk(
+	unsigned n,
+	const uint16_t *,
+	const ip4_addr_t *,
+	const uint32_t *,
+	const struct nexthop **nhs
+) {
+	for (unsigned i = 0; i < n; i++)
+		nhs[i] = mock_ptr_type(const struct nexthop *);
+}
 mock_func(void *, gr_mbuf_trace_add(struct rte_mbuf *, struct rte_node *, size_t));
 mock_func(uint16_t, drop_packets(struct rte_graph *, struct rte_node *, void **, uint16_t));
 mock_func(int, drop_format(char *, size_t, const void *, size_t));
@@ -373,7 +402,7 @@ static void ip_input_conntrack_dnat(void **) {
 	struct nexthop_info_l3 *l3 = (struct nexthop_info_l3 *)nh.info;
 	l3->flags = GR_NH_F_LOCAL;
 	l3->ipv4 = fake_mbuf.ipv4_hdr.dst_addr;
-	will_return(fib4_lookup, &nh);
+	will_return(fib4_lookup_bulk, &nh);
 
 	iface.flags |= GR_IFACE_F_SNAT_DYNAMIC;
 	struct conn conn;

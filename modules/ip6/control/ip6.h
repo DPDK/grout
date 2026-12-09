@@ -20,6 +20,20 @@
 const struct nexthop *
 fib6_lookup(uint16_t vrf_id, uint16_t iface_id, const struct rte_ipv6_addr *ip, uint32_t flow_id);
 
+// Look up n destination addresses, each in the FIB of its VRF and scoped to
+// its interface when link-local, and resolve the nexthop groups with the flow
+// IDs. Sets nhs[i] to NULL without a route. The VRFs must exist, and n must
+// not exceed RTE_GRAPH_BURST_SIZE. With the PCTRIE algorithm, the addresses
+// are looked up in one call.
+void fib6_lookup_bulk(
+	unsigned n,
+	const uint16_t *vrf_ids,
+	const uint16_t *iface_ids,
+	const struct rte_ipv6_addr *const *ips,
+	const uint32_t *flow_ids,
+	const struct nexthop **nhs
+);
+
 static inline const struct rte_ipv6_addr *addr6_linklocal_scope(
 	const struct rte_ipv6_addr *ip,
 	struct rte_ipv6_addr *scoped_ip,

@@ -21,6 +21,7 @@
 #ifdef HAVE_RTE_FIB_PCTRIE
 #include <rte_fib_pctrie.h>
 #endif
+#include <rte_malloc.h>
 #include <rte_rib.h>
 
 #include <errno.h>
@@ -63,6 +64,27 @@ static struct rte_fib *get_fib(uint16_t vrf_id) {
 	return fib;
 }
 
+// The PCTRIE FIBs of all the VRFs, for the lookups across them. NULL with the
+// other algorithms.
+static struct rte_fib_group *fib4_group;
+
+// The dataplane structures of the FIBs, by VRF ID.
+static void **fib4_dps;
+
+#ifdef HAVE_RTE_FIB_PCTRIE
+static struct rte_fib_group *get_fib4_group(void) {
+	if (fib4_group == NULL) {
+		struct rte_fib_group_conf conf = {
+			.type = RTE_FIB_PCTRIE,
+			.flags = RTE_FIB_F_LOOKUP_NETWORK_ORDER,
+		};
+
+		fib4_group = rte_fib_group_create(&conf);
+	}
+	return fib4_group;
+}
+#endif
+
 static struct rte_fib *create_fib(const struct iface *vrf) {
 	struct rte_fib_conf conf = {
 		.default_nh = 0,
@@ -77,9 +99,12 @@ static struct rte_fib *create_fib(const struct iface *vrf) {
 	} else if (strcmp(gr_config.fib4_algorithm, "PCTRIE") == 0) {
 #ifdef HAVE_RTE_FIB_PCTRIE
 		pctrie.pool = vrf_fib_pool();
-		if (pctrie.pool == NULL)
+		pctrie.group = get_fib4_group();
+		if (pctrie.pool == NULL || pctrie.group == NULL)
 			return errno_set_null(rte_errno);
 		conf.type = RTE_FIB_PCTRIE;
+		// looked up with the addresses in network order, as grout keeps them
+		conf.flags = RTE_FIB_F_LOOKUP_NETWORK_ORDER;
 		conf.pctrie.conf = &pctrie;
 #else
 		return errno_set_null(ENOTSUP);
@@ -135,6 +160,7 @@ static int fib4_init(struct iface *vrf) {
 		return errno_log(errno, "create_fib");
 
 	iface_info_vrf(vrf)->fib4 = fib;
+	fib4_dps[vrf->id] = rte_fib_get_dp(fib);
 	return 0;
 }
 
@@ -161,15 +187,8 @@ static inline struct nexthop *nh_id_to_ptr(uintptr_t id) {
 	return (struct nexthop *)id;
 }
 
-const struct nexthop *fib4_lookup(uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_id) {
-	uint32_t host_order_ip = rte_be_to_cpu_32(ip);
-	struct rte_fib *fib = get_fib(vrf_id);
-	uintptr_t nh_id;
-
-	if (fib == NULL)
-		return NULL;
-
-	rte_fib_lookup_bulk(fib, &host_order_ip, &nh_id, 1);
+// The nexthop of a FIB entry, resolved with the flow ID for a nexthop group.
+static inline const struct nexthop *fib4_nh(uintptr_t nh_id, uint32_t flow_id) {
 	if (nh_id == 0)
 		return errno_set_null(EHOSTUNREACH);
 
@@ -181,6 +200,53 @@ const struct nexthop *fib4_lookup(uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_
 	}
 
 	return nh;
+}
+
+const struct nexthop *fib4_lookup(uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_id) {
+	// a PCTRIE FIB takes the address in network order
+	uint32_t key = fib4_group != NULL ? ip : rte_be_to_cpu_32(ip);
+	struct rte_fib *fib = get_fib(vrf_id);
+	uintptr_t nh_id;
+
+	if (fib == NULL)
+		return NULL;
+
+	rte_fib_lookup_bulk(fib, &key, &nh_id, 1);
+	return fib4_nh(nh_id, flow_id);
+}
+
+void fib4_lookup_bulk(
+	unsigned n,
+	const uint16_t *vrf_ids,
+	const ip4_addr_t *ips,
+	const uint32_t *flow_ids,
+	const struct nexthop **nhs
+) {
+	if (n == 0)
+		return;
+#ifdef HAVE_RTE_FIB_PCTRIE
+	// all the FIBs are in the group with the PCTRIE algorithm
+	if (fib4_group != NULL) {
+		uint64_t nh_ids[RTE_GRAPH_BURST_SIZE];
+		void *dps[RTE_GRAPH_BURST_SIZE];
+		bool no_fib = false;
+
+		RTE_ASSERT(n <= RTE_GRAPH_BURST_SIZE);
+		for (unsigned i = 0; i < n; i++) {
+			dps[i] = fib4_dps[vrf_ids[i]];
+			no_fib |= dps[i] == NULL;
+		}
+		// an interface leaving its VRF has vrf_id 0 while its packets are in flight
+		if (likely(!no_fib)) {
+			rte_fib_group_lookup_bulk(fib4_group, dps, ips, nh_ids, n);
+			for (unsigned i = 0; i < n; i++)
+				nhs[i] = fib4_nh(nh_ids[i], flow_ids[i]);
+			return;
+		}
+	}
+#endif
+	for (unsigned i = 0; i < n; i++)
+		nhs[i] = fib4_lookup(vrf_ids[i], ips[i], flow_ids[i]);
 }
 
 struct nexthop *rib4_lookup(uint16_t vrf_id, ip4_addr_t ip) {
@@ -862,6 +928,7 @@ static int fib4_reconfig(struct iface *vrf) {
 	rib4_iter_vrf(rte_fib_get_rib(old_fib), vrf->id, &iter);
 
 	iface_info_vrf(vrf)->fib4 = new_fib;
+	fib4_dps[vrf->id] = rte_fib_get_dp(new_fib);
 	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
 	rte_fib_free(old_fib);
 
@@ -911,10 +978,17 @@ static struct api_out fib4_info_list(const void *request, struct api_ctx *ctx) {
 }
 
 static void route4_fini(struct event_base *) {
+#ifdef HAVE_RTE_FIB_PCTRIE
+	// the group is freed with its last FIB
+	rte_fib_group_free(fib4_group);
+	fib4_group = NULL;
+#endif
 	free(route_counts);
 	route_counts = NULL;
 	free(route_prefixlens);
 	route_prefixlens = NULL;
+	rte_free(fib4_dps);
+	fib4_dps = NULL;
 }
 
 static void route4_init(struct event_base *) {
@@ -925,6 +999,11 @@ static void route4_init(struct event_base *) {
 	route_prefixlens = calloc(gr_config.max_ifaces, sizeof(*route_prefixlens));
 	if (route_prefixlens == NULL)
 		ABORT("calloc(route_prefixlens)");
+	fib4_dps = rte_calloc(
+		__func__, gr_config.max_ifaces, sizeof(*fib4_dps), RTE_CACHE_LINE_SIZE
+	);
+	if (fib4_dps == NULL)
+		ABORT("rte_calloc(fib4_dps)");
 }
 
 static struct module route4_module = {
@@ -956,6 +1035,7 @@ static void fib4_fini(struct iface *vrf) {
 		vec_free(ctx.entries);
 
 		iface_info_vrf(vrf)->fib4 = NULL;
+		fib4_dps[vrf->id] = NULL;
 		rte_fib_free(fib);
 	}
 	memset(route_counts[vrf->id], 0, sizeof(route_counts[vrf->id]));
