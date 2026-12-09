@@ -41,14 +41,98 @@ void ip6_input_register_nexthop_type(gr_nh_type_t type, const char *next_node) {
 	nh_type_edges[type] = gr_node_attach_parent("ip6_input", next_node);
 }
 
+// Not an edge: the next hop of the packet is to be looked up.
+#define LOOKUP EDGE_COUNT
+
+// Validate the header and the destination of a packet. Return its edge, or
+// LOOKUP if it needs a next hop. A multicast packet gets the next hop of the
+// group it is a member of.
+static inline rte_edge_t ip6_input_check(
+	const struct rte_mbuf *mbuf,
+	const struct rte_ipv6_hdr *ip,
+	const struct iface *iface,
+	eth_domain_t domain,
+	const struct nexthop **nh
+) {
+	if (rte_pktmbuf_data_len(mbuf) < sizeof(struct rte_ipv6_hdr)) {
+		// XXX: call rte_pktmuf_data_len is used to ensure that the IPv6 header
+		// is located on the first segment. IPv6 headers located on the second,
+		// third or subsequent segments, as well spanning segment boundaries, are
+		// not currently handled.
+		return BAD_LENGTH;
+	}
+
+	if (rte_ipv6_check_version(ip))
+		return BAD_VERSION;
+
+	if (rte_ipv6_addr_is_mcast(&ip->src_addr) || rte_ipv6_addr_is_unspec(&ip->dst_addr))
+		return BAD_ADDR;
+
+	if (unlikely(rte_ipv6_addr_is_mcast(&ip->dst_addr))) {
+		switch (rte_ipv6_mc_scope(&ip->dst_addr)) {
+		case RTE_IPV6_MC_SCOPE_NONE:
+			// RFC4291 2.7:
+			// Nodes must not originate a packet to a multicast address
+			// whose scope field contains the reserved value 0; if such
+			// a packet is received, it must be silently dropped.
+		case RTE_IPV6_MC_SCOPE_IFACELOCAL:
+			// This should only happen if the input interface is a loopback
+			// interface. For now, we do not have support for these.
+			return BAD_ADDR;
+		default:
+			*nh = mcast6_get_member(iface->id, &ip->dst_addr);
+			return *nh == NULL ? NOT_MEMBER : LOCAL;
+		}
+	}
+
+	switch (domain) {
+	case ETH_DOMAIN_LOOPBACK:
+	case ETH_DOMAIN_LOCAL:
+		// Packet sent to our ethernet address.
+		break;
+	case ETH_DOMAIN_BROADCAST:
+	case ETH_DOMAIN_MULTICAST:
+		// Non unicast ethernet destination. No need for a route lookup.
+		return LOCAL;
+	case ETH_DOMAIN_OTHER:
+	case ETH_DOMAIN_UNKNOWN:
+		// Drop all packets not sent to our ethernet address
+		return OTHER_HOST;
+	}
+
+	return LOOKUP;
+}
+
+// Return the edge of a packet whose next hop is nh, NULL without a route.
+static inline rte_edge_t
+ip6_input_route(const struct rte_ipv6_hdr *ip, eth_domain_t domain, const struct nexthop *nh) {
+	const struct nexthop_info_l3 *l3;
+	rte_edge_t edge;
+
+	if (nh == NULL)
+		return DEST_UNREACH;
+
+	edge = nh_type_edges[nh->type];
+	if (edge != FORWARD)
+		return edge;
+
+	if (domain == ETH_DOMAIN_LOOPBACK) {
+		edge = OUTPUT;
+	} else if (nh->type == GR_NH_T_L3) {
+		// If the resolved next hop is local and the destination IP is ourselves,
+		// send to ip6_local.
+		l3 = nexthop_info_l3(nh);
+		if (l3->flags & GR_NH_F_LOCAL && rte_ipv6_addr_eq(&ip->dst_addr, &l3->ipv6))
+			edge = LOCAL;
+	}
+	return edge;
+}
+
 static uint16_t
 ip6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
-	const struct nexthop_info_l3 *l3;
 	struct eth_input_mbuf_data *e;
-	const struct iface *iface;
 	const struct nexthop *nh;
 	struct rte_ipv6_hdr *ip;
-	struct l3_mbuf_data *d;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
 	uint16_t i;
@@ -57,100 +141,29 @@ ip6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 		mbuf = objs[i];
 		ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv6_hdr *);
 		e = eth_input_mbuf_data(mbuf);
-		iface = e->iface;
 		nh = NULL;
 
-		if (rte_pktmbuf_data_len(mbuf) < sizeof(struct rte_ipv6_hdr)) {
-			// XXX: call rte_pktmuf_data_len is used to ensure that the IPv6 header
-			// is located on the first segment. IPv6 headers located on the second,
-			// third or subsequent segments, as well spanning segment boundaries, are
-			// not currently handled.
-			edge = BAD_LENGTH;
-			goto next;
+		edge = ip6_input_check(mbuf, ip, e->iface, e->domain, &nh);
+		if (edge == LOOKUP) {
+			// A pre-resolved nexthop means the packet was handed over by a node
+			// that already picked an adjacency, skip the route lookup.
+			if (likely(e->nh == NULL))
+				nh = fib6_lookup(
+					e->iface->vrf_id,
+					e->iface->id,
+					&ip->dst_addr,
+					mbuf->hash.rss
+				);
+			else
+				nh = e->nh;
+			edge = ip6_input_route(ip, e->domain, nh);
 		}
-
-		if (rte_ipv6_check_version(ip)) {
-			edge = BAD_VERSION;
-			goto next;
-		}
-
-		if (rte_ipv6_addr_is_mcast(&ip->src_addr)
-		    || rte_ipv6_addr_is_unspec(&ip->dst_addr)) {
-			edge = BAD_ADDR;
-			goto next;
-		}
-
-		if (unlikely(rte_ipv6_addr_is_mcast(&ip->dst_addr))) {
-			switch (rte_ipv6_mc_scope(&ip->dst_addr)) {
-			case RTE_IPV6_MC_SCOPE_NONE:
-				// RFC4291 2.7:
-				// Nodes must not originate a packet to a multicast address
-				// whose scope field contains the reserved value 0; if such
-				// a packet is received, it must be silently dropped.
-			case RTE_IPV6_MC_SCOPE_IFACELOCAL:
-				// This should only happen if the input interface is a loopback
-				// interface. For now, we do not have support for these.
-				edge = BAD_ADDR;
-				break;
-			default:
-				nh = mcast6_get_member(iface->id, &ip->dst_addr);
-				if (nh == NULL)
-					edge = NOT_MEMBER;
-				else
-					edge = LOCAL;
-			}
-			goto next;
-		}
-
-		switch (e->domain) {
-		case ETH_DOMAIN_LOOPBACK:
-		case ETH_DOMAIN_LOCAL:
-			// Packet sent to our ethernet address.
-			break;
-		case ETH_DOMAIN_BROADCAST:
-		case ETH_DOMAIN_MULTICAST:
-			// Non unicast ethernet destination. No need for a route lookup.
-			edge = LOCAL;
-			goto next;
-		case ETH_DOMAIN_OTHER:
-		case ETH_DOMAIN_UNKNOWN:
-			// Drop all packets not sent to our ethernet address
-			edge = OTHER_HOST;
-			goto next;
-		}
-
-		// A pre-resolved nexthop means the packet was handed over by a node
-		// that already picked an adjacency, skip the route lookup.
-		if (likely(e->nh == NULL))
-			nh = fib6_lookup(iface->vrf_id, iface->id, &ip->dst_addr, mbuf->hash.rss);
-		else
-			nh = e->nh;
-		if (nh == NULL) {
-			edge = DEST_UNREACH;
-			goto next;
-		}
-
-		edge = nh_type_edges[nh->type];
-		if (edge != FORWARD)
-			goto next;
-
-		if (e->domain == ETH_DOMAIN_LOOPBACK) {
-			edge = OUTPUT;
-		} else if (nh->type == GR_NH_T_L3) {
-			// If the resolved next hop is local and the destination IP is ourselves,
-			// send to ip6_local.
-			l3 = nexthop_info_l3(nh);
-			if (l3->flags & GR_NH_F_LOCAL && rte_ipv6_addr_eq(&ip->dst_addr, &l3->ipv6))
-				edge = LOCAL;
-		}
-next:
 		if (gr_mbuf_is_traced(mbuf)) {
 			struct rte_ipv6_hdr *t = gr_mbuf_trace_add(mbuf, node, sizeof(*t));
 			*t = *ip;
 		}
 		// Store the resolved next hop for ip6_output to avoid a second route lookup.
-		d = l3_mbuf_data(mbuf);
-		d->nh = nh;
+		l3_mbuf_data(mbuf)->nh = nh;
 		rte_node_enqueue_x1(graph, node, edge, mbuf);
 	}
 
