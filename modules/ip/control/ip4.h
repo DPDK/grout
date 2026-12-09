@@ -18,6 +18,36 @@
 
 const struct nexthop *fib4_lookup(uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_id);
 
+// Resolve an IPv4 destination to the raw FIB nexthop, which may be an ECMP
+// group: picking a member from the flow hash is the caller's job.
+const struct nexthop *fib4_lookup_nh(uint16_t vrf_id, ip4_addr_t ip);
+
+// One entry memo of an IPv4 route resolution, valid for a single burst.
+struct fib4_memo {
+	const struct nexthop *nh;
+	ip4_addr_t dst;
+	uint16_t vrf_id;
+};
+
+static inline const struct nexthop *
+fib4_lookup_memo(struct fib4_memo *m, uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_id) {
+	const struct nexthop *nh = m->nh;
+
+	if (nh == NULL || m->vrf_id != vrf_id || m->dst != ip) {
+		nh = fib4_lookup_nh(vrf_id, ip);
+		if (nh == NULL)
+			return NULL;
+		m->dst = ip;
+		m->vrf_id = vrf_id;
+		m->nh = nh;
+	}
+
+	if (nh->type == GR_NH_T_GROUP)
+		nh = nexthop_group_get_nh(nexthop_info_group(nh), flow_id);
+
+	return nh;
+}
+
 static inline struct nexthop *nh4_lookup(uint16_t vrf_id, ip4_addr_t ip) {
 	// XXX: should we scope ip4 nh lookup based on rfc3927 ?
 	return nexthop_lookup_l3(GR_AF_IP4, vrf_id, GR_IFACE_ID_UNDEF, &ip);
