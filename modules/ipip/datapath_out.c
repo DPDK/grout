@@ -30,6 +30,7 @@ ipip_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	struct ip_local_mbuf_data tunnel;
 	const struct rte_ipv4_hdr *inner;
 	struct l3_mbuf_data *ip_data;
+	struct fib4_memo memo = {0};
 	struct rte_ipv4_hdr *outer;
 	const struct iface *iface;
 	struct rte_mbuf *mbuf;
@@ -77,7 +78,7 @@ ipip_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		capture_enqueue(iface, GR_CAPTURE_DIR_OUT, mbuf);
 
 		// Resolve nexthop for the encapsulated packet.
-		ip_data->nh = fib4_lookup(iface->vrf_id, ipip->remote, mbuf->hash.rss);
+		ip_data->nh = fib4_lookup(&memo, iface->vrf_id, ipip->remote, mbuf->hash.rss);
 		edge = IP_OUTPUT;
 
 next:

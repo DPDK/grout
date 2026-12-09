@@ -23,6 +23,7 @@ enum {
 static uint16_t
 icmp_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct ip_local_mbuf_data *local_data;
+	struct fib4_memo memo = {0};
 	struct rte_icmp_hdr *icmp;
 	const struct nexthop *nh;
 	struct rte_ipv4_hdr *ip;
@@ -44,7 +45,7 @@ icmp_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 			goto next;
 		}
 		ip_set_fields(ip, local_data);
-		nh = fib4_lookup(local_data->vrf_id, local_data->dst, mbuf->hash.rss);
+		nh = fib4_lookup(&memo, local_data->vrf_id, local_data->dst, mbuf->hash.rss);
 		if (nh == NULL) {
 			// Do not let packets go to ip_output from icmp_output
 			// with no available route to avoid loops of destination
