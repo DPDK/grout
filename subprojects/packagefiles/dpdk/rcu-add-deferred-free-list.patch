@@ -1,0 +1,948 @@
+From 0b3e3ae7d7ed7e3729eefb3b012b470c3d7f5639 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Wed, 2 Dec 2026 11:20:52 +0100
+Subject: [PATCH dpdk 01/10] rcu: add deferred free list
+
+The path-compressed trie of the FIB library removes nodes while lookups
+may still read them. One update can remove a number of nodes that has
+no small bound, and its deletes must never fail once they have started.
+
+The defer queue does not fit: it is a ring of fixed size, holding a
+copy of each removed resource with its own token. When the readers are
+slow it fills up, and its users can only wait or give up. The DIR24_8
+and TRIE FIBs show it today: when their queue is full, the tbl8 group
+they are freeing is lost.
+
+Add a list of removed objects chained through a link embedded in each
+object, in bytes its readers never read. It has no capacity, so adding
+an object never fails and never waits.
+
+The objects removed by one update are sealed as a batch that starts a
+single grace period: one token per update instead of one per object.
+The list tracks two sealed batches: the oldest keeps its token and is
+freed once its grace period is over, while a further batch joins the
+newest one, which then waits for the new grace period: a later token is
+always safe. As a defer queue, a list has one callback that frees its
+objects.
+
+A list is bound to one QS variable, or to none when the objects have no
+concurrent reader, and is not thread safe. A flush waits for the readers
+and frees everything; a drain frees everything at once, for the objects
+of a data structure no reader can reach any more.
+
+Test the grace period of a batch and of merged batches, the order of
+the frees, a stalled reader with 100000 waiting objects, the flush, the
+drain and a reader thread that must never see a freed object.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/meson.build              |   1 +
+ app/test/test_rcu_qsbr_list.c     | 475 ++++++++++++++++++++++++++++++
+ doc/guides/prog_guide/rcu_lib.rst |  38 +++
+ lib/rcu/rte_rcu_qsbr.c            | 121 ++++++++
+ lib/rcu/rte_rcu_qsbr.h            | 211 +++++++++++++
+ 5 files changed, 846 insertions(+)
+ create mode 100644 app/test/test_rcu_qsbr_list.c
+
+diff --git a/app/test/meson.build b/app/test/meson.build
+index 2f1cd817cd..6ff104ccdd 100644
+--- a/app/test/meson.build
++++ b/app/test/meson.build
+@@ -167,6 +167,7 @@ source_file_deps = {
+     'test_rand_perf.c': [],
+     'test_rawdev.c': ['rawdev', 'bus_vdev', 'raw_skeleton'],
+     'test_rcu_qsbr.c': ['rcu', 'hash'],
++    'test_rcu_qsbr_list.c': ['rcu'],
+     'test_rcu_qsbr_perf.c': ['rcu', 'hash'],
+     'test_reassembly.c': ['net', 'ip_frag'],
+     'test_reassembly_perf.c': ['net', 'ip_frag'],
+diff --git a/app/test/test_rcu_qsbr_list.c b/app/test/test_rcu_qsbr_list.c
+new file mode 100644
+index 0000000000..0bb94ac591
+--- /dev/null
++++ b/app/test/test_rcu_qsbr_list.c
+@@ -0,0 +1,475 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <rte_errno.h>
++#include <rte_launch.h>
++#include <rte_lcore.h>
++#include <rte_malloc.h>
++#include <rte_pause.h>
++#include <rte_rcu_qsbr.h>
++#include <rte_stdatomic.h>
++
++#include "test.h"
++
++#define READER_ID	0
++#define MAX_OBJS	100000
++#define MAGIC_LIVE	UINT64_C(0x11febeef)
++#define MAGIC_FREED	UINT64_C(0xdeadbeef)
++
++struct obj {
++	RTE_ATOMIC(uint64_t) magic;	/* what a reader reads */
++	uint32_t id;
++	struct rte_rcu_qsbr_list_node link;
++};
++
++static struct rte_rcu_qsbr *qs;
++static struct obj *objs;
++static uint32_t freed_id[MAX_OBJS];
++static unsigned int nb_freed;
++
++static void
++free_cb(void *arg, struct rte_rcu_qsbr_list_node *node)
++{
++	struct obj *o = container_of(node, struct obj, link);
++
++	RTE_SET_USED(arg);
++	freed_id[nb_freed++] = o->id;
++	/* a callback is free to reuse the link */
++	memset(node, 0xff, sizeof(*node));
++}
++
++static int
++setup(void)
++{
++	size_t sz = rte_rcu_qsbr_get_memsize(1);
++	unsigned int i;
++
++	qs = rte_zmalloc(NULL, sz, RTE_CACHE_LINE_SIZE);
++	objs = rte_zmalloc(NULL, MAX_OBJS * sizeof(*objs), RTE_CACHE_LINE_SIZE);
++	if (qs == NULL || objs == NULL)
++		return -1;
++	for (i = 0; i < MAX_OBJS; i++)
++		objs[i].id = i;
++	return 0;
++}
++
++static void
++teardown(void)
++{
++	rte_free(qs);
++	rte_free(objs);
++}
++
++/* One reader, registered and online: it holds every grace period back. */
++static int
++reader_start(void)
++{
++	nb_freed = 0;
++	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_init(qs, 1), "QS init failed");
++	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_thread_register(qs, READER_ID),
++		"reader register failed");
++	rte_rcu_qsbr_thread_online(qs, READER_ID);
++	return TEST_SUCCESS;
++}
++
++static void
++reader_stop(void)
++{
++	rte_rcu_qsbr_thread_offline(qs, READER_ID);
++	rte_rcu_qsbr_thread_unregister(qs, READER_ID);
++}
++
++/* Add the objects first..first+n-1. */
++static int
++add_objs(struct rte_rcu_qsbr_list *l, unsigned int first, unsigned int n)
++{
++	unsigned int i;
++
++	for (i = first; i < first + n; i++)
++		TEST_ASSERT_SUCCESS(rte_rcu_qsbr_list_add(l, &objs[i].link),
++			"add of object %u failed", i);
++	return TEST_SUCCESS;
++}
++
++/* The objects first..first+n-1 were freed in that order, from position pos. */
++static int
++check_freed(unsigned int pos, unsigned int first, unsigned int n)
++{
++	unsigned int i;
++
++	TEST_ASSERT(pos + n <= nb_freed, "%u freed, expected at least %u",
++		nb_freed, pos + n);
++	for (i = 0; i < n; i++) {
++		TEST_ASSERT_EQUAL(freed_id[pos + i], first + i,
++			"object %u freed at position %u, expected %u",
++			freed_id[pos + i], pos + i, first + i);
++	}
++	return TEST_SUCCESS;
++}
++
++static int
++test_invalid(void)
++{
++	struct rte_rcu_qsbr_list l;
++
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_init(NULL, qs, free_cb, NULL), 1,
++		"NULL list accepted");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_init(&l, qs, NULL, NULL), 1,
++		"NULL callback accepted");
++	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL),
++		"init failed");
++
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_add(NULL, &objs[0].link), 1,
++		"NULL list accepted");
++	rte_errno = 0;
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_add(&l, NULL), 1,
++		"NULL node accepted");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 0, "refused objects counted");
++	return TEST_SUCCESS;
++}
++
++static int
++test_empty(void)
++{
++	struct rte_rcu_qsbr_list l;
++
++	TEST_ASSERT_SUCCESS(reader_start(), "reader");
++	rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL);
++	rte_rcu_qsbr_list_seal(&l);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 0, "reclaim on empty list");
++	reader_stop();
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_flush(&l), 0, "flush on empty list");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 0, "count on empty list");
++	TEST_ASSERT_EQUAL(nb_freed, 0, "callback called on empty list");
++	return TEST_SUCCESS;
++}
++
++/*
++ * Objects are freed only once sealed, and only once the reader has reported
++ * a quiescent state after the seal.
++ */
++static int
++test_grace_period(void)
++{
++	struct rte_rcu_qsbr_list l;
++
++	TEST_ASSERT_SUCCESS(reader_start(), "reader");
++	rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 0, 3), "add");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 3, "count");
++
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 0, "open batch freed");
++
++	rte_rcu_qsbr_list_seal(&l);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 0,
++		"freed without a quiescent state after the seal");
++
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 3, "not freed");
++	TEST_ASSERT_SUCCESS(check_freed(0, 0, 3), "order");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 0, "count");
++
++	/* the list is usable again once empty */
++	TEST_ASSERT_SUCCESS(add_objs(&l, 3, 1), "add");
++	rte_rcu_qsbr_list_seal(&l);
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 1, "not freed");
++	TEST_ASSERT_SUCCESS(check_freed(3, 3, 1), "order");
++	reader_stop();
++	return TEST_SUCCESS;
++}
++
++/* Without a QS variable, a batch is freed as soon as it is sealed. */
++static int
++test_no_reader(void)
++{
++	struct rte_rcu_qsbr_list l;
++
++	nb_freed = 0;
++	rte_rcu_qsbr_list_init(&l, NULL, free_cb, NULL);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 0, 2), "add");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 0, "open batch freed");
++	rte_rcu_qsbr_list_seal(&l);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 2, 2), "add");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 2, "sealed batch not freed");
++	TEST_ASSERT_SUCCESS(check_freed(0, 0, 2), "order");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_flush(&l), 2, "flush");
++	TEST_ASSERT_SUCCESS(check_freed(2, 2, 2), "order");
++	return TEST_SUCCESS;
++}
++
++/* Each batch waits for its own grace period, oldest first. */
++static int
++test_batches(void)
++{
++	struct rte_rcu_qsbr_list l;
++
++	TEST_ASSERT_SUCCESS(reader_start(), "reader");
++	rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 0, 2), "add");
++	rte_rcu_qsbr_list_seal(&l);
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 2, 3), "add");
++	rte_rcu_qsbr_list_seal(&l);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 5, 1), "add");
++
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 2, "first batch only");
++	TEST_ASSERT_SUCCESS(check_freed(0, 0, 2), "order");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 4, "count");
++
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 3, "second batch only");
++	TEST_ASSERT_SUCCESS(check_freed(2, 2, 3), "order");
++
++	reader_stop();
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_flush(&l), 1, "open batch at flush");
++	TEST_ASSERT_SUCCESS(check_freed(5, 5, 1), "order");
++	return TEST_SUCCESS;
++}
++
++/*
++ * More sealed batches than the list tracks: nothing is lost, nothing is
++ * freed early. A batch merged into the newest one makes it wait for the new
++ * grace period.
++ */
++static int
++test_batch_overflow(void)
++{
++	const unsigned int n = RTE_RCU_QSBR_LIST_BATCHES;
++	struct rte_rcu_qsbr_list l;
++	unsigned int i;
++
++	TEST_ASSERT_SUCCESS(reader_start(), "reader");
++	rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL);
++	for (i = 0; i < n; i++) {
++		TEST_ASSERT_SUCCESS(add_objs(&l, 2 * i, 2), "add");
++		rte_rcu_qsbr_list_seal(&l);
++	}
++	/* covers the n batches sealed so far */
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	/* three more batches, merged into the newest tracked one */
++	for (i = n; i < n + 3; i++) {
++		TEST_ASSERT_SUCCESS(add_objs(&l, 2 * i, 2), "add");
++		rte_rcu_qsbr_list_seal(&l);
++	}
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 2 * (n + 3), "count");
++
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 2 * (n - 1),
++		"the merged batch must wait for the new grace period");
++	TEST_ASSERT_SUCCESS(check_freed(0, 0, 2 * (n - 1)), "order");
++
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 2 * 4, "merged batch");
++	TEST_ASSERT_SUCCESS(check_freed(2 * (n - 1), 2 * (n - 1), 2 * 4), "order");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 0, "count");
++	reader_stop();
++	return TEST_SUCCESS;
++}
++
++/* A stalled reader never makes an add fail or wait: the list has no limit. */
++static int
++test_stalled_reader(void)
++{
++	struct rte_rcu_qsbr_list l;
++	unsigned int i;
++
++	TEST_ASSERT_SUCCESS(reader_start(), "reader");
++	rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL);
++	for (i = 0; i < MAX_OBJS; i += 10) {
++		TEST_ASSERT_SUCCESS(add_objs(&l, i, 10), "add");
++		rte_rcu_qsbr_list_seal(&l);
++		TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 0,
++			"freed under a stalled reader");
++	}
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), MAX_OBJS, "count");
++
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), MAX_OBJS, "objects lost");
++	TEST_ASSERT_SUCCESS(check_freed(0, 0, MAX_OBJS), "order");
++	reader_stop();
++	return TEST_SUCCESS;
++}
++
++/* A flush waits for the readers: here the only one has left. */
++static int
++test_flush(void)
++{
++	struct rte_rcu_qsbr_list l;
++
++	TEST_ASSERT_SUCCESS(reader_start(), "reader");
++	rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 0, 4), "add");
++	rte_rcu_qsbr_list_seal(&l);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 4, 4), "add");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 0, "freed early");
++	reader_stop();
++
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_flush(&l), 8, "flush");
++	TEST_ASSERT_SUCCESS(check_freed(0, 0, 8), "order");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 0, "count");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_flush(&l), 0, "second flush");
++	return TEST_SUCCESS;
++}
++
++/*
++ * A drain frees everything at once, even with a reader that never reports a
++ * quiescent state: the caller knows no reader can hold these objects.
++ */
++static int
++test_drain(void)
++{
++	struct rte_rcu_qsbr_list l;
++
++	TEST_ASSERT_SUCCESS(reader_start(), "reader");
++	rte_rcu_qsbr_list_init(&l, qs, free_cb, NULL);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_drain(&l), 0, "drain of an empty list");
++	TEST_ASSERT_SUCCESS(add_objs(&l, 0, 3), "add");
++	rte_rcu_qsbr_list_seal(&l);
++	TEST_ASSERT_SUCCESS(add_objs(&l, 3, 2), "add");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 0, "freed early");
++
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_drain(&l), 5, "drain");
++	TEST_ASSERT_SUCCESS(check_freed(0, 0, 5), "order");
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 0, "count");
++
++	/* the list is usable again */
++	TEST_ASSERT_SUCCESS(add_objs(&l, 5, 1), "add");
++	rte_rcu_qsbr_list_seal(&l);
++	rte_rcu_qsbr_quiescent(qs, READER_ID);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_reclaim(&l), 1, "not freed");
++	TEST_ASSERT_SUCCESS(check_freed(5, 5, 1), "order");
++	reader_stop();
++	return TEST_SUCCESS;
++}
++
++/*
++ * A real reader: it follows a pointer to the current object and must never
++ * see an object the writer has already freed.
++ */
++#define NB_SLOTS	64
++#define STRESS_UPDATES	200000
++
++static RTE_ATOMIC(struct obj *) current;
++static RTE_ATOMIC(bool) stop;
++static RTE_ATOMIC(uint64_t) bad_reads;
++static struct obj *free_stack[NB_SLOTS];
++static unsigned int nb_free_stack;
++
++static void
++stress_free_cb(void *arg, struct rte_rcu_qsbr_list_node *node)
++{
++	struct obj *o = container_of(node, struct obj, link);
++
++	RTE_SET_USED(arg);
++	rte_atomic_store_explicit(&o->magic, MAGIC_FREED, rte_memory_order_relaxed);
++	free_stack[nb_free_stack++] = o;
++}
++
++static int
++stress_reader(void *arg)
++{
++	struct obj *o;
++
++	RTE_SET_USED(arg);
++	rte_rcu_qsbr_thread_register(qs, READER_ID);
++	rte_rcu_qsbr_thread_online(qs, READER_ID);
++	while (!rte_atomic_load_explicit(&stop, rte_memory_order_relaxed)) {
++		o = rte_atomic_load_explicit(&current, rte_memory_order_acquire);
++		if (rte_atomic_load_explicit(&o->magic, rte_memory_order_relaxed) !=
++				MAGIC_LIVE)
++			rte_atomic_fetch_add_explicit(&bad_reads, 1,
++				rte_memory_order_relaxed);
++		rte_rcu_qsbr_quiescent(qs, READER_ID);
++	}
++	rte_rcu_qsbr_thread_offline(qs, READER_ID);
++	rte_rcu_qsbr_thread_unregister(qs, READER_ID);
++	return 0;
++}
++
++static int
++test_stress(void)
++{
++	unsigned int worker = rte_get_next_lcore(-1, 1, 0);
++	struct rte_rcu_qsbr_list l;
++	struct obj *o, *old;
++	unsigned int i;
++
++	if (worker == RTE_MAX_LCORE) {
++		printf("Not enough lcores for the reader, skipping\n");
++		return TEST_SKIPPED;
++	}
++	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_init(qs, 1), "QS init failed");
++	rte_rcu_qsbr_list_init(&l, qs, stress_free_cb, NULL);
++	nb_free_stack = 0;
++	for (i = 0; i < NB_SLOTS; i++)
++		free_stack[nb_free_stack++] = &objs[i];
++	rte_atomic_store_explicit(&stop, false, rte_memory_order_relaxed);
++	rte_atomic_store_explicit(&bad_reads, 0, rte_memory_order_relaxed);
++
++	o = free_stack[--nb_free_stack];
++	rte_atomic_store_explicit(&o->magic, MAGIC_LIVE, rte_memory_order_relaxed);
++	rte_atomic_store_explicit(&current, o, rte_memory_order_release);
++	TEST_ASSERT_SUCCESS(rte_eal_remote_launch(stress_reader, NULL, worker),
++		"reader launch failed");
++
++	for (i = 0; i < STRESS_UPDATES; i++) {
++		rte_rcu_qsbr_list_reclaim(&l);
++		while (nb_free_stack == 0) {
++			/* every object waits for the reader */
++			rte_pause();
++			rte_rcu_qsbr_list_reclaim(&l);
++		}
++		o = free_stack[--nb_free_stack];
++		rte_atomic_store_explicit(&o->magic, MAGIC_LIVE,
++			rte_memory_order_relaxed);
++		old = rte_atomic_exchange_explicit(&current, o,
++			rte_memory_order_acq_rel);
++		rte_rcu_qsbr_list_add(&l, &old->link);
++		rte_rcu_qsbr_list_seal(&l);
++	}
++
++	rte_atomic_store_explicit(&stop, true, rte_memory_order_relaxed);
++	rte_eal_wait_lcore(worker);
++	rte_rcu_qsbr_list_flush(&l);
++	TEST_ASSERT_EQUAL(rte_rcu_qsbr_list_count(&l), 0, "objects left");
++	TEST_ASSERT_EQUAL(nb_free_stack, NB_SLOTS - 1, "objects lost");
++	TEST_ASSERT_EQUAL(rte_atomic_load_explicit(&bad_reads,
++		rte_memory_order_relaxed), 0, "reader saw a freed object");
++	return TEST_SUCCESS;
++}
++
++static struct unit_test_suite rcu_qsbr_list_tests = {
++	.suite_name = "rcu qsbr deferred free list autotest",
++	.setup = setup,
++	.teardown = teardown,
++	.unit_test_cases = {
++		TEST_CASE(test_invalid),
++		TEST_CASE(test_empty),
++		TEST_CASE(test_grace_period),
++		TEST_CASE(test_no_reader),
++		TEST_CASE(test_batches),
++		TEST_CASE(test_batch_overflow),
++		TEST_CASE(test_stalled_reader),
++		TEST_CASE(test_flush),
++		TEST_CASE(test_drain),
++		TEST_CASE(test_stress),
++		TEST_CASES_END()
++	}
++};
++
++static int
++test_rcu_qsbr_list(void)
++{
++	return unit_test_suite_runner(&rcu_qsbr_list_tests);
++}
++
++REGISTER_FAST_TEST(rcu_qsbr_list_autotest, NOHUGE_OK, ASAN_OK, test_rcu_qsbr_list);
+diff --git a/doc/guides/prog_guide/rcu_lib.rst b/doc/guides/prog_guide/rcu_lib.rst
+index 904a71cfce..9e5f78e9bc 100644
+--- a/doc/guides/prog_guide/rcu_lib.rst
++++ b/doc/guides/prog_guide/rcu_lib.rst
+@@ -277,3 +277,41 @@ This design has several advantages over currently known methods.
+    performance.
+ #. The client library has better control over the resources. For example: the client
+    library can attempt to reclaim when it has run out of resources.
++
++Deferred free list
++~~~~~~~~~~~~~~~~~~
++
++The FIFO of the resource reclamation framework has a fixed size:
++when the readers are slow, it fills up and the writer has to wait or to fail.
++A deferred free list has no capacity.
++It is chained through a link embedded in each removed object,
++``struct rte_rcu_qsbr_list_node``, placed in bytes of the object
++that its readers never read.
++Adding an object never fails and never waits.
++
++The writer uses it as follows:
++
++#. ``rte_rcu_qsbr_list_init()`` binds the list to a QS variable
++   and to the callback that frees one object.
++   A writer that removes objects of several kinds
++   finds the kind from the object, or uses one list per kind.
++
++#. After it has removed objects from the data structure,
++   the writer gives each of them to ``rte_rcu_qsbr_list_add()``.
++
++#. ``rte_rcu_qsbr_list_seal()`` closes the batch of the objects added so far.
++   A batch starts a single grace period for all its objects.
++   The list tracks ``RTE_RCU_QSBR_LIST_BATCHES`` sealed batches;
++   a further batch joins the newest one, which then waits for the new grace period.
++
++#. ``rte_rcu_qsbr_list_reclaim()`` frees, oldest first, the batches
++   whose grace period is over. It never waits.
++
++#. ``rte_rcu_qsbr_list_flush()`` waits for the readers and frees every object.
++
++#. ``rte_rcu_qsbr_list_drain()`` frees every object without waiting,
++   when no reader can hold them any more,
++   for example once the data structure they were removed from is destroyed.
++
++A list is bound to one QS variable and is not thread safe:
++its writers must be serialized.
+diff --git a/lib/rcu/rte_rcu_qsbr.c b/lib/rcu/rte_rcu_qsbr.c
+index ac6d464b7f..8e1ea48724 100644
+--- a/lib/rcu/rte_rcu_qsbr.c
++++ b/lib/rcu/rte_rcu_qsbr.c
+@@ -454,5 +454,126 @@ rte_rcu_qsbr_dq_delete(struct rte_rcu_qsbr_dq *dq)
+ 	return 0;
+ }
+ 
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_init, 27.03)
++int
++rte_rcu_qsbr_list_init(struct rte_rcu_qsbr_list *list, struct rte_rcu_qsbr *v,
++		rte_rcu_qsbr_list_free_t free_fn, void *arg)
++{
++	if (list == NULL || free_fn == NULL) {
++		rte_errno = EINVAL;
++		return 1;
++	}
++	memset(list, 0, sizeof(*list));
++	list->v = v;
++	list->free_fn = free_fn;
++	list->free_arg = arg;
++	return 0;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_add, 27.03)
++int
++rte_rcu_qsbr_list_add(struct rte_rcu_qsbr_list *list,
++		struct rte_rcu_qsbr_list_node *node)
++{
++	if (list == NULL || node == NULL) {
++		rte_errno = EINVAL;
++		return 1;
++	}
++	node->next = NULL;
++	if (list->tail == NULL)
++		list->head = node;
++	else
++		list->tail->next = node;
++	list->tail = node;
++	list->count++;
++	list->open_count++;
++	return 0;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_seal, 27.03)
++void
++rte_rcu_qsbr_list_seal(struct rte_rcu_qsbr_list *list)
++{
++	struct rte_rcu_qsbr_list_batch *b;
++
++	if (list->open_count == 0)
++		return;
++	if (list->nb_batches < RTE_RCU_QSBR_LIST_BATCHES) {
++		b = &list->batch[list->nb_batches++];
++		b->count = 0;
++	} else {
++		/* A later token is always safe: the newest batch waits longer. */
++		b = &list->batch[RTE_RCU_QSBR_LIST_BATCHES - 1];
++	}
++	/* The objects are unreachable: readers quiescent after this are done. */
++	b->token = list->v != NULL ? rte_rcu_qsbr_start(list->v) : 0;
++	b->last = list->tail;
++	b->count += list->open_count;
++	list->open_count = 0;
++}
++
++/* Free the objects of the oldest batch, which is then dropped. */
++static uint64_t
++list_free_oldest(struct rte_rcu_qsbr_list *list)
++{
++	struct rte_rcu_qsbr_list_batch *b = &list->batch[0];
++	uint64_t freed = b->count;
++	struct rte_rcu_qsbr_list_node *node, *next;
++	bool last;
++
++	do {
++		node = list->head;
++		last = node == b->last;
++		/* The callback may reuse the link: read it first. */
++		next = node->next;
++		list->head = next;
++		list->free_fn(list->free_arg, node);
++	} while (!last);
++	if (list->head == NULL)
++		list->tail = NULL;
++	list->count -= freed;
++	list->nb_batches--;
++	memmove(&list->batch[0], &list->batch[1],
++		list->nb_batches * sizeof(list->batch[0]));
++	return freed;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_reclaim, 27.03)
++uint64_t
++rte_rcu_qsbr_list_reclaim(struct rte_rcu_qsbr_list *list)
++{
++	uint64_t freed = 0;
++
++	while (list->nb_batches > 0) {
++		if (list->v != NULL && rte_rcu_qsbr_check(list->v,
++				list->batch[0].token, false) != 1)
++			break;
++		freed += list_free_oldest(list);
++	}
++	return freed;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_drain, 27.03)
++uint64_t
++rte_rcu_qsbr_list_drain(struct rte_rcu_qsbr_list *list)
++{
++	uint64_t freed = 0;
++
++	rte_rcu_qsbr_list_seal(list);
++	while (list->nb_batches > 0)
++		freed += list_free_oldest(list);
++	return freed;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_flush, 27.03)
++uint64_t
++rte_rcu_qsbr_list_flush(struct rte_rcu_qsbr_list *list)
++{
++	rte_rcu_qsbr_list_seal(list);
++	if (list->nb_batches > 0 && list->v != NULL)
++		rte_rcu_qsbr_synchronize(list->v, RTE_QSBR_THRID_INVALID);
++	return rte_rcu_qsbr_list_drain(list);
++}
++
+ RTE_EXPORT_SYMBOL(rte_rcu_log_type)
+ RTE_LOG_REGISTER_DEFAULT(rte_rcu_log_type, ERR);
+diff --git a/lib/rcu/rte_rcu_qsbr.h b/lib/rcu/rte_rcu_qsbr.h
+index d89a43c186..5fd87d2385 100644
+--- a/lib/rcu/rte_rcu_qsbr.h
++++ b/lib/rcu/rte_rcu_qsbr.h
+@@ -28,6 +28,7 @@
+ #include <stdint.h>
+ 
+ #include <rte_common.h>
++#include <rte_compat.h>
+ #include <rte_debug.h>
+ #include <rte_atomic.h>
+ #include <rte_ring.h>
+@@ -820,6 +821,216 @@ rte_rcu_qsbr_dq_reclaim(struct rte_rcu_qsbr_dq *dq, unsigned int n,
+ int
+ rte_rcu_qsbr_dq_delete(struct rte_rcu_qsbr_dq *dq);
+ 
++/*
++ * Deferred free list.
++ *
++ * A list of objects removed from a lock-free data structure, waiting for
++ * their readers before they are freed. Unlike a defer queue, the list has no
++ * capacity: it is chained through a link embedded in each object, so adding
++ * an object never fails and never waits.
++ *
++ * The writer adds the objects it removed, then seals them as one batch with
++ * rte_rcu_qsbr_list_seal(): a batch shares one grace period. The objects of a
++ * batch are freed by rte_rcu_qsbr_list_reclaim() once every reader has
++ * reported a quiescent state after the batch was sealed.
++ *
++ * A list is not thread safe: the writers of a list must be serialized.
++ */
++
++/**
++ * Number of sealed batches a list tracks separately. Two are enough for the
++ * frees to go on: the oldest batch keeps its token, while the newest one takes
++ * the further batches.
++ */
++#define RTE_RCU_QSBR_LIST_BATCHES 2
++
++/**
++ * Link of an object in a deferred free list.
++ *
++ * It is embedded in the object, in a place that the readers of the object
++ * never read: they may still be reading the object while it is in the list.
++ */
++struct rte_rcu_qsbr_list_node {
++	struct rte_rcu_qsbr_list_node *next; /**< @internal Next object. */
++};
++
++/**
++ * Callback freeing an object of a deferred free list.
++ *
++ * A list has one callback for all its objects. A writer that removes objects
++ * of several kinds finds the kind from the object, or uses one list per kind.
++ *
++ * @param arg
++ *   Argument given to rte_rcu_qsbr_list_init().
++ * @param node
++ *   Link of the object. No reader holds a reference to the object any more.
++ */
++typedef void (*rte_rcu_qsbr_list_free_t)(void *arg,
++		struct rte_rcu_qsbr_list_node *node);
++
++/** @internal A sealed batch: the objects up to last wait for token. */
++struct rte_rcu_qsbr_list_batch {
++	uint64_t token;
++	struct rte_rcu_qsbr_list_node *last;
++	uint64_t count;
++};
++
++/**
++ * Deferred free list. Its fields are internal: use the functions below.
++ */
++struct rte_rcu_qsbr_list {
++	struct rte_rcu_qsbr *v;
++	rte_rcu_qsbr_list_free_t free_fn;
++	void *free_arg;
++	struct rte_rcu_qsbr_list_node *head; /**< Oldest object. */
++	struct rte_rcu_qsbr_list_node *tail; /**< Newest object. */
++	uint64_t count; /**< Objects in the list. */
++	uint64_t open_count; /**< Objects added since the last seal. */
++	unsigned int nb_batches;
++	struct rte_rcu_qsbr_list_batch batch[RTE_RCU_QSBR_LIST_BATCHES];
++};
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Initialize a deferred free list.
++ *
++ * @param list
++ *   List to initialize.
++ * @param v
++ *   QS variable of the readers of the objects, or NULL when the objects have
++ *   no concurrent reader: a batch can then be freed as soon as it is sealed.
++ * @param free_fn
++ *   Callback freeing one object.
++ * @param arg
++ *   Argument passed to free_fn.
++ * @return
++ *   On success - 0
++ *   On error - 1 with error code set in rte_errno.
++ *   Possible rte_errno codes are:
++ *   - EINVAL - list or free_fn is NULL
++ */
++__rte_experimental
++int
++rte_rcu_qsbr_list_init(struct rte_rcu_qsbr_list *list, struct rte_rcu_qsbr *v,
++		rte_rcu_qsbr_list_free_t free_fn, void *arg);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Add an object to the open batch of a deferred free list.
++ *
++ * The object must already be unreachable for new readers.
++ *
++ * @param list
++ *   Deferred free list.
++ * @param node
++ *   Link embedded in the object.
++ * @return
++ *   On success - 0
++ *   On error - 1 with error code set in rte_errno.
++ *   Possible rte_errno codes are:
++ *   - EINVAL - NULL parameter
++ */
++__rte_experimental
++int
++rte_rcu_qsbr_list_add(struct rte_rcu_qsbr_list *list,
++		struct rte_rcu_qsbr_list_node *node);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Seal the open batch of a deferred free list.
++ *
++ * The objects added since the last seal start one grace period together.
++ * When RTE_RCU_QSBR_LIST_BATCHES batches are already sealed, the objects join
++ * the newest one, which then waits for this new grace period.
++ * Nothing is done when no object was added.
++ *
++ * @param list
++ *   Deferred free list.
++ */
++__rte_experimental
++void
++rte_rcu_qsbr_list_seal(struct rte_rcu_qsbr_list *list);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Free the objects whose grace period is over, oldest first.
++ *
++ * It does not wait: it stops at the first sealed batch a reader may still
++ * be reading. The objects of the open batch are not freed.
++ *
++ * @param list
++ *   Deferred free list.
++ * @return
++ *   Number of objects freed.
++ */
++__rte_experimental
++uint64_t
++rte_rcu_qsbr_list_reclaim(struct rte_rcu_qsbr_list *list);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Seal the open batch, wait for the readers and free every object.
++ *
++ * It blocks until all the readers of the QS variable have reported a
++ * quiescent state. It must not be called by a thread that is a registered
++ * and online reader of this QS variable.
++ *
++ * @param list
++ *   Deferred free list.
++ * @return
++ *   Number of objects freed.
++ */
++__rte_experimental
++uint64_t
++rte_rcu_qsbr_list_flush(struct rte_rcu_qsbr_list *list);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Free every object without waiting for the readers.
++ *
++ * The caller guarantees that no reader holds a reference to any object of
++ * the list, for example because the data structure they were removed from
++ * can no longer be reached. Other readers of the QS variable may still run.
++ *
++ * @param list
++ *   Deferred free list.
++ * @return
++ *   Number of objects freed.
++ */
++__rte_experimental
++uint64_t
++rte_rcu_qsbr_list_drain(struct rte_rcu_qsbr_list *list);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Number of objects in a deferred free list, sealed or not.
++ *
++ * @param list
++ *   Deferred free list.
++ * @return
++ *   Number of objects waiting to be freed.
++ */
++__rte_experimental
++static inline uint64_t
++rte_rcu_qsbr_list_count(const struct rte_rcu_qsbr_list *list)
++{
++	return list->count;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.43.0
+

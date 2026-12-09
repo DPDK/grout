@@ -1,0 +1,219 @@
+From 0f91e75323e09901bea4890d610e3d45c3ec8ca5 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Wed, 2 Dec 2026 11:47:28 +0100
+Subject: [PATCH dpdk 04/10] app/test-fib: add path-compressed trie
+
+Add the pctrie algorithm (-b pctrie) for IPv4 and IPv6, with the size of
+its root (-k 8/16/24) and the memory of its nodes (-p, in MB, 4 KB per
+route by default).
+
+The LPM that checks the results (-c) took its number of tbl8 from the
+dir24_8 or trie configuration, which shares a union with the pctrie
+one: it now does so only for those types.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test-fib/main.c | 78 +++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 72 insertions(+), 6 deletions(-)
+
+diff --git a/app/test-fib/main.c b/app/test-fib/main.c
+index dd1a6d7297..db0e5af459 100644
+--- a/app/test-fib/main.c
++++ b/app/test-fib/main.c
+@@ -16,6 +16,7 @@
+ #include <rte_os_shim.h>
+ #include <rte_fib.h>
+ #include <rte_fib6.h>
++#include <rte_fib_pctrie.h>
+ 
+ #ifndef LINE_MAX
+ /* On Linux this constant is defined in limits.h, but not on Windows */
+@@ -46,7 +47,10 @@
+ #define FIB_RIB_TYPE		(1 << 3)
+ #define FIB_V4_DIR_TYPE		(1 << 4)
+ #define FIB_V6_TRIE_TYPE	(1 << 4)
+-#define FIB_TYPE_MASK		(FIB_RIB_TYPE|FIB_V4_DIR_TYPE|FIB_V6_TRIE_TYPE)
++#define FIB_PCTRIE_TYPE		(1 << 5)
++#define FIB_TYPE_MASK		(FIB_RIB_TYPE|FIB_V4_DIR_TYPE|FIB_V6_TRIE_TYPE|FIB_PCTRIE_TYPE)
++/* default memory of the pctrie nodes per route */
++#define PCTRIE_BYTES_PER_ROUTE	4096
+ #define SHUFFLE_FLAG		(1 << 7)
+ #define DRY_RUN_FLAG		(1 << 8)
+ 
+@@ -86,6 +90,8 @@ static struct {
+ 	uint8_t		rnd_lookup_ips_ratio;
+ 	uint8_t		print_fract;
+ 	uint8_t		lookup_fn;
++	uint8_t		root_bits;
++	uint32_t	pctrie_mb;
+ } config = {
+ 	.routes_file = NULL,
+ 	.lookup_ips_file = NULL,
+@@ -142,17 +148,35 @@ get_fib_type(void)
+ 	if (config.flags & IPV6_FLAG) {
+ 		if ((config.flags & FIB_TYPE_MASK) == FIB_V6_TRIE_TYPE)
+ 			return RTE_FIB6_TRIE;
++		else if ((config.flags & FIB_TYPE_MASK) == FIB_PCTRIE_TYPE)
++			return RTE_FIB6_PCTRIE;
+ 		else
+ 			return RTE_FIB6_DUMMY;
+ 	} else {
+ 		if ((config.flags & FIB_TYPE_MASK) == FIB_V4_DIR_TYPE)
+ 			return RTE_FIB_DIR24_8;
++		if ((config.flags & FIB_TYPE_MASK) == FIB_PCTRIE_TYPE)
++			return RTE_FIB_PCTRIE;
+ 		if ((config.flags & FIB_TYPE_MASK) == FIB_RIB_TYPE)
+ 			return RTE_FIB_DUMMY;
+ 	}
+ 	return -1;
+ }
+ 
++static void
++get_pctrie_conf(struct rte_fib_pctrie_conf *pctrie_conf)
++{
++	size_t max_size = (size_t)config.pctrie_mb << 20;
++
++	if (max_size == 0)
++		max_size = RTE_MAX((size_t)RTE_FIB_PCTRIE_MIN_SIZE,
++			(size_t)config.nb_routes * PCTRIE_BYTES_PER_ROUTE);
++	*pctrie_conf = (struct rte_fib_pctrie_conf){
++		.max_size = max_size,
++		.root_bits = config.root_bits,
++	};
++}
++
+ static int
+ complete_distrib(uint8_t depth_lim, const uint32_t n, uint8_t rpd[],
+ 	uint32_t nrpd[])
+@@ -617,13 +641,19 @@ print_usage(void)
+ 		"[-b <fib algorithm>]\n\tavailable options for ipv4\n"
+ 		"\t\trib - RIB based FIB\n"
+ 		"\t\tdir - DIR24_8 based FIB\n"
++		"\t\tpctrie - path-compressed trie based FIB\n"
+ 		"\tavailable options for ipv6:\n"
+ 		"\t\trib - RIB based FIB\n"
+ 		"\t\ttrie - TRIE based FIB\n"
++		"\t\tpctrie - path-compressed trie based FIB\n"
+ 		"defaults are: dir for ipv4 and trie for ipv6\n"
+ 		"[-e <entry size (valid only for dir and trie fib types): "
+ 		"1/2/4/8 (default 4)>]\n"
+ 		"[-g <number of tbl8's for dir24_8 or trie FIBs>]\n"
++		"[-k <root bits for pctrie FIBs: 8/16/24 "
++		"(default 24)>]\n"
++		"[-p <memory of the pctrie nodes in MB "
++		"(default 4 KB per route)>]\n"
+ 		"[-w <path to the file to dump routing table>]\n"
+ 		"[-u <path to the file to dump ip's for lookup>]\n"
+ 		"[-v <type of lookup function:"
+@@ -672,7 +702,7 @@ parse_opts(int argc, char **argv)
+ 	int opt;
+ 	char *endptr;
+ 
+-	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:w:u:sv:")) !=
++	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:k:p:w:u:sv:")) !=
+ 			-1) {
+ 		switch (opt) {
+ 		case 'f':
+@@ -745,6 +775,9 @@ parse_opts(int argc, char **argv)
+ 			} else if (strcmp(optarg, "trie") == 0) {
+ 				config.flags &= ~FIB_TYPE_MASK;
+ 				config.flags |= FIB_V6_TRIE_TYPE;
++			} else if (strcmp(optarg, "pctrie") == 0) {
++				config.flags &= ~FIB_TYPE_MASK;
++				config.flags |= FIB_PCTRIE_TYPE;
+ 			} else
+ 				rte_exit(-EINVAL, "Invalid option -b\n");
+ 			break;
+@@ -764,6 +797,27 @@ parse_opts(int argc, char **argv)
+ 				rte_exit(-EINVAL, "Invalid option -g\n");
+ 			}
+ 			break;
++		case 'k':
++			errno = 0;
++			config.root_bits = strtoul(optarg, &endptr, 10);
++			if ((errno != 0) || (config.root_bits != 8 &&
++					config.root_bits != 16 &&
++					config.root_bits != 24)) {
++				print_usage();
++				rte_exit(-EINVAL, "Invalid option -k\n");
++			}
++			break;
++		case 'p':
++			errno = 0;
++			config.pctrie_mb = strtoul(optarg, &endptr, 10);
++			/* the size in bytes must fit a size_t */
++			if ((errno != 0) || (config.pctrie_mb == 0) ||
++					((size_t)config.pctrie_mb << 20) >> 20 !=
++					config.pctrie_mb) {
++				print_usage();
++				rte_exit(-EINVAL, "Invalid option -p\n");
++			}
++			break;
+ 		case 'v':
+ 			if ((strcmp(optarg, "s1") == 0) ||
+ 					(strcmp(optarg, "s") == 0)) {
+@@ -822,6 +876,7 @@ run_v4(void)
+ 	uint64_t def_nh = 0;
+ 	struct rte_fib *fib;
+ 	struct rte_fib_conf conf = {0};
++	struct rte_fib_pctrie_conf pctrie_conf;
+ 	struct rt_rule_4 *rt;
+ 	uint32_t i, j, k;
+ 	int ret = 0;
+@@ -851,6 +906,9 @@ run_v4(void)
+ 		conf.dir24_8.nh_sz = rte_ctz32(config.ent_sz);
+ 		conf.dir24_8.num_tbl8 = RTE_MIN(config.tbl8,
+ 			get_max_nh(conf.dir24_8.nh_sz));
++	} else if (conf.type == RTE_FIB_PCTRIE) {
++		get_pctrie_conf(&pctrie_conf);
++		conf.pctrie.conf = &pctrie_conf;
+ 	}
+ 
+ 	fib = rte_fib_create("test", -1, &conf);
+@@ -898,8 +956,10 @@ run_v4(void)
+ 
+ 	if (config.flags & CMP_FLAG) {
+ 		lpm_conf.max_rules = config.nb_routes * 2;
+-		lpm_conf.number_tbl8s = RTE_MAX(conf.dir24_8.num_tbl8,
+-			config.tbl8);
++		/* conf.dir24_8 shares a union with conf.pctrie */
++		lpm_conf.number_tbl8s = conf.type == RTE_FIB_DIR24_8 ?
++			RTE_MAX(conf.dir24_8.num_tbl8, config.tbl8) :
++			config.tbl8;
+ 
+ 		lpm = rte_lpm_create("test_lpm", -1, &lpm_conf);
+ 		if (lpm == NULL) {
+@@ -1022,6 +1082,7 @@ run_v6(void)
+ 	uint64_t def_nh = 0;
+ 	struct rte_fib6 *fib;
+ 	struct rte_fib6_conf conf = {0};
++	struct rte_fib_pctrie_conf pctrie_conf;
+ 	struct rt_rule_6 *rt;
+ 	uint32_t i, j, k;
+ 	int ret = 0;
+@@ -1052,6 +1113,9 @@ run_v6(void)
+ 		conf.trie.nh_sz = rte_ctz32(config.ent_sz);
+ 		conf.trie.num_tbl8 = RTE_MIN(config.tbl8,
+ 			get_max_nh(conf.trie.nh_sz));
++	} else if (conf.type == RTE_FIB6_PCTRIE) {
++		get_pctrie_conf(&pctrie_conf);
++		conf.pctrie.conf = &pctrie_conf;
+ 	}
+ 
+ 	fib = rte_fib6_create("test", -1, &conf);
+@@ -1093,8 +1157,10 @@ run_v6(void)
+ 
+ 	if (config.flags & CMP_FLAG) {
+ 		lpm_conf.max_rules = config.nb_routes * 2;
+-		lpm_conf.number_tbl8s = RTE_MAX(conf.trie.num_tbl8,
+-			config.tbl8);
++		/* conf.trie shares a union with conf.pctrie */
++		lpm_conf.number_tbl8s = conf.type == RTE_FIB6_TRIE ?
++			RTE_MAX(conf.trie.num_tbl8, config.tbl8) :
++			config.tbl8;
+ 
+ 		lpm = rte_lpm6_create("test_lpm", -1, &lpm_conf);
+ 		if (lpm == NULL) {
+-- 
+2.43.0
+
