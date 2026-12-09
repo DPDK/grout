@@ -24,6 +24,8 @@ const struct nexthop *fib4_lookup_nh(uint16_t vrf_id, ip4_addr_t ip);
 struct fib4_memo {
 	const struct nexthop *nh;
 	uint64_t key; // vrf_id << 32 | dst
+	uint32_t hits;
+	uint32_t misses;
 };
 
 static inline const struct nexthop *
@@ -33,11 +35,14 @@ fib4_lookup(struct fib4_memo *m, uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_i
 	gr_debug_assert(m != NULL);
 
 	if (nh == NULL || m->key != key) {
+		m->misses++;
 		nh = fib4_lookup_nh(vrf_id, ip);
 		if (nh == NULL)
 			return NULL;
 		m->key = key;
 		m->nh = nh;
+	} else {
+		m->hits++;
 	}
 
 	if (nh->type == GR_NH_T_GROUP)

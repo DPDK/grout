@@ -33,6 +33,24 @@ static inline rte_be16_t vxlan_src_port(uint32_t hash) {
 	return rte_cpu_to_be_16(EPHEMERAL_PORT_START + (hash & EPHEMERAL_PORT_MASK));
 }
 
+enum xstats {
+	FIB4_MEMO_HIT,
+	FIB4_MEMO_MISS,
+	FIB6_MEMO_HIT,
+	FIB6_MEMO_MISS,
+	XSTATS_COUNT
+};
+
+static struct rte_node_xstats vxlan_output_xstats = {
+	.nb_xstats = XSTATS_COUNT,
+	.xstat_desc = {
+		[FIB4_MEMO_HIT] = "fib4_memo_hit",
+		[FIB4_MEMO_MISS] = "fib4_memo_miss",
+		[FIB6_MEMO_HIT] = "fib6_memo_hit",
+		[FIB6_MEMO_MISS] = "fib6_memo_miss",
+	},
+};
+
 static uint16_t vxlan_output_process(
 	struct rte_graph *graph,
 	struct rte_node *node,
@@ -141,6 +159,11 @@ next:
 		rte_node_enqueue_x1(graph, node, edge, m);
 	}
 
+	rte_node_xstat_increment(node, FIB4_MEMO_HIT, memo4.hits);
+	rte_node_xstat_increment(node, FIB4_MEMO_MISS, memo4.misses);
+	rte_node_xstat_increment(node, FIB6_MEMO_HIT, memo6.hits);
+	rte_node_xstat_increment(node, FIB6_MEMO_MISS, memo6.misses);
+
 	return nb_objs;
 }
 
@@ -152,6 +175,7 @@ static struct rte_node_register vxlan_output_node = {
 	.name = "vxlan_output",
 
 	.process = vxlan_output_process,
+	.xstats = &vxlan_output_xstats,
 
 	.nb_edges = EDGE_COUNT,
 	.next_nodes = {
