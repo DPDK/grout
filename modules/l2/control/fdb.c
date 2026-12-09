@@ -154,7 +154,7 @@ static int fdb_reconfig(unsigned max_entries) {
 }
 
 const struct fdb_entry *
-fdb_lookup(uint16_t bridge_id, const struct rte_ether_addr *mac, uint16_t vlan_id) {
+fdb_lookup_internal(uint16_t bridge_id, const struct rte_ether_addr *mac, uint16_t vlan_id) {
 	const struct fdb_key key = fdb_key(bridge_id, vlan_id, mac);
 	const hash_sig_t sig = fdb_key_hash(&key, sizeof(key), 0);
 	const struct fdb_entry *fdb;
@@ -166,7 +166,7 @@ fdb_lookup(uint16_t bridge_id, const struct rte_ether_addr *mac, uint16_t vlan_i
 }
 
 // Learn a new FDB entry or refresh its last_seen timestamp.
-void fdb_learn(
+void fdb_learn_internal(
 	uint16_t bridge_id,
 	uint16_t iface_id,
 	const struct rte_ether_addr *mac,
