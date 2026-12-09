@@ -41,6 +41,75 @@ void fdb_learn(
 	const struct l3_addr *vtep
 );
 
+// One entry memo of a bridge FDB lookup, valid for a single burst.
+struct fdb_lookup_memo {
+	uint64_t tag; // (mac48 << 16) | vlan_id
+	const struct fdb_entry *entry;
+	uint16_t bridge_id;
+};
+
+static inline uint64_t fdb_memo_tag(const struct rte_ether_addr *mac, uint16_t vlan_id) {
+	uint32_t lo;
+	uint16_t hi;
+	memcpy(&lo, &mac->addr_bytes[0], sizeof(lo));
+	memcpy(&hi, &mac->addr_bytes[4], sizeof(hi));
+	return ((uint64_t)hi << 48) | ((uint64_t)lo << 16) | vlan_id;
+}
+
+// Lookup a FDB entry from a MAC address and VLAN, memoized for one burst.
+static inline const struct fdb_entry *fdb_lookup_memo(
+	struct fdb_lookup_memo *m,
+	uint16_t bridge_id,
+	const struct rte_ether_addr *mac,
+	uint16_t vlan_id
+) {
+	uint64_t tag = fdb_memo_tag(mac, vlan_id);
+	const struct fdb_entry *fdb;
+
+	if (likely(m->bridge_id == bridge_id && m->tag == tag))
+		return m->entry;
+
+	fdb = fdb_lookup(bridge_id, mac, vlan_id);
+	if (fdb == NULL)
+		return NULL;
+
+	m->tag = tag;
+	m->bridge_id = bridge_id;
+	m->entry = fdb;
+
+	return m->entry;
+}
+
+// One entry memo of a bridge FDB learn, valid for a single burst.
+struct fdb_learn_memo {
+	uint64_t tag; // (mac48 << 16) | vlan_id
+	struct l3_addr vtep;
+	uint16_t bridge_id;
+	uint16_t iface_id;
+};
+
+static inline void fdb_learn_memo(
+	struct fdb_learn_memo *m,
+	uint16_t bridge_id,
+	uint16_t iface_id,
+	const struct rte_ether_addr *mac,
+	uint16_t vlan_id,
+	const struct l3_addr *vtep
+) {
+	uint64_t tag = fdb_memo_tag(mac, vlan_id);
+
+	if (likely(m->bridge_id == bridge_id && m->tag == tag && m->iface_id == iface_id
+		   && l3_addr_eq(&m->vtep, vtep)))
+		return;
+
+	fdb_learn(bridge_id, iface_id, mac, vlan_id, vtep);
+
+	m->tag = tag;
+	m->bridge_id = bridge_id;
+	m->iface_id = iface_id;
+	m->vtep = *vtep;
+}
+
 // Delete all FDB entries referencing the provided interface.
 void fdb_purge_iface(uint16_t iface_id);
 
