@@ -374,6 +374,24 @@ conn_key_hash(const void *key, uint32_t /*key_len*/, uint32_t init_val) {
 	return rte_hash_crc_8byte(k[1], rte_hash_crc_8byte(k[0], init_val));
 }
 
+// Called once per deleted or replaced key after an RCU grace period, possibly
+// from a datapath worker. The connection is freed when its last key is gone.
+static void conn_free_data(void * /*p*/, void *data) {
+	struct conn *conn = conn_ptr(data);
+
+	if (atomic_fetch_sub(&conn->hash_refs, 1) == 1)
+		rte_mempool_put(rte_mempool_from_obj(conn), conn);
+}
+
+static void conn_reclaim(void) {
+	unsigned freed, pending;
+
+	do {
+		if (rte_hash_rcu_qsbr_dq_reclaim(conn_hash, &freed, &pending, NULL) != 0)
+			break;
+	} while (freed > 0 && pending > 0);
+}
+
 static inline void *conn_data(struct conn *conn, conn_flow_t flow) {
 	if (!__rte_constant(flow))
 		return (void *)((uintptr_t)conn | (uintptr_t)flow);
@@ -405,6 +423,7 @@ struct conn *gr_conn_insert(const struct conn_key *fwd_key, const struct conn_ke
 	memset(conn, 0, sizeof(*conn));
 	conn->rev_key = *rev_key;
 	conn->fwd_key = *fwd_key;
+	atomic_init(&conn->hash_refs, 2);
 
 	hash_sig_t sig = conn_key_hash(fwd_key, sizeof(*fwd_key), 0);
 	void *data = conn_data(conn, CONN_FLOW_FWD);
@@ -418,9 +437,10 @@ struct conn *gr_conn_insert(const struct conn_key *fwd_key, const struct conn_ke
 	sig = conn_key_hash(rev_key, sizeof(*rev_key), 0);
 	data = conn_data(conn, CONN_FLOW_REV);
 	if (rte_hash_add_key_with_hash_data(conn_hash, rev_key, sig, data) < 0) {
-		// hash full, remove forward key,
+		// hash full, remove forward key. Datapath workers may already
+		// have found the connection, it is freed after a grace period.
+		atomic_store(&conn->hash_refs, 1);
 		rte_hash_del_key(conn_hash, fwd_key);
-		rte_mempool_put(conn_pool, conn);
 		return NULL;
 	}
 
@@ -483,6 +503,8 @@ static void do_ageing(evutil_socket_t, short /*what*/, void * /*priv*/) {
 		if (now - conn->last_update >= timeout * GR_NS_PER_S)
 			gr_conn_destroy(conn);
 	}
+
+	conn_reclaim();
 }
 
 void gr_conn_snat44_purge(struct snat44_policy *policy) {
@@ -502,11 +524,12 @@ void gr_conn_snat44_purge(struct snat44_policy *policy) {
 }
 
 void gr_conn_destroy(struct conn *conn) {
+	// Release the port now, the policy may be freed before the connection
+	// is reclaimed.
+	gr_conn_snat44_free_port(conn->nat.policy, conn->fwd_key.proto, conn->nat.tran_id);
+	// The connection is freed in conn_free_data() when both keys are reclaimed.
 	rte_hash_del_key(conn_hash, &conn->fwd_key);
 	rte_hash_del_key(conn_hash, &conn->rev_key);
-	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
-	gr_conn_snat44_free_port(conn->nat.policy, conn->fwd_key.proto, conn->nat.tran_id);
-	rte_mempool_put(rte_mempool_from_obj(conn), conn);
 }
 
 static int config_update(const struct gr_conntrack_config *new_conf) {
@@ -517,6 +540,10 @@ static int config_update(const struct gr_conntrack_config *new_conf) {
 		char name[128];
 		void *data;
 
+		if (conn_hash != NULL) {
+			rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
+			conn_reclaim();
+		}
 		if (conn_hash != NULL && rte_hash_iterate(conn_hash, &key, &data, &iter) >= 0)
 			return errno_set(EBUSY);
 
@@ -554,7 +581,8 @@ static int config_update(const struct gr_conntrack_config *new_conf) {
 
 		struct rte_hash_rcu_config ct_config = {
 			.v = gr_datapath_rcu(),
-			.mode = RTE_HASH_QSBR_MODE_SYNC,
+			.mode = RTE_HASH_QSBR_MODE_DQ,
+			.free_key_data_func = conn_free_data,
 		};
 		if (rte_hash_rcu_qsbr_add(h, &ct_config) != 0) {
 			rte_mempool_free(p);
@@ -569,8 +597,9 @@ static int config_update(const struct gr_conntrack_config *new_conf) {
 
 		// Wait until all datapath workers have done a round of main loop before freeing.
 		rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
-		rte_mempool_free(old_pool);
+		// Freeing the hash reclaims its defer queue into the old pool.
 		rte_hash_free(old_hash);
+		rte_mempool_free(old_pool);
 
 		conf.max_count = new_conf->max_count;
 	}
