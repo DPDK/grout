@@ -44,6 +44,7 @@ static uint16_t vxlan_output_process(
 	struct vxlan_template_ipv6 *vh6;
 	// Underlay route resolutions are memoized for the duration of the burst.
 	struct fib6_memo memo6 = {0};
+	struct fib4_memo memo4 = {0};
 	struct iface_mbuf_data *d;
 	const struct nexthop *nh;
 	struct rte_mbuf *m;
@@ -77,7 +78,7 @@ static uint16_t vxlan_output_process(
 
 		switch (d->vtep.af) {
 		case GR_AF_IP4:
-			nh = fib4_lookup(vxlan->encap_vrf_id, d->vtep.ipv4, m->hash.rss);
+			nh = fib4_lookup(&memo4, vxlan->encap_vrf_id, d->vtep.ipv4, m->hash.rss);
 			if (nh == NULL) {
 				edge = NO_ROUTE;
 				goto next;

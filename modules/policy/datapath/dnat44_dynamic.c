@@ -25,6 +25,7 @@ static uint16_t dnat44_dynamic_process(
 	uint16_t nb_objs
 ) {
 	const struct nexthop_info_l3 *l3;
+	struct fib4_memo memo = {0};
 	struct conn_mbuf_data *c;
 	struct rte_ipv4_hdr *ip;
 	struct l3_mbuf_data *o;
@@ -91,7 +92,7 @@ static uint16_t dnat44_dynamic_process(
 		);
 
 		o = l3_mbuf_data(m);
-		o->nh = fib4_lookup(o->iface->vrf_id, ip->dst_addr, m->hash.rss);
+		o->nh = fib4_lookup(&memo, o->iface->vrf_id, ip->dst_addr, m->hash.rss);
 
 		if (o->nh == NULL)
 			edge = NO_ROUTE;

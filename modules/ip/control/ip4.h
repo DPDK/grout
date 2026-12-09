@@ -16,7 +16,35 @@
 
 #include <stdint.h>
 
-const struct nexthop *fib4_lookup(uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_id);
+// Resolve an IPv4 destination to the raw FIB nexthop, which may be an ECMP
+// group: picking a member from the flow hash is the caller's job.
+const struct nexthop *fib4_lookup_nh(uint16_t vrf_id, ip4_addr_t ip);
+
+// One entry memo of an IPv4 route resolution, valid for a single burst.
+struct fib4_memo {
+	const struct nexthop *nh;
+	uint64_t key; // vrf_id << 32 | dst
+};
+
+static inline const struct nexthop *
+fib4_lookup(struct fib4_memo *m, uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_id) {
+	uint64_t key = (uint64_t)vrf_id << 32 | ip;
+	const struct nexthop *nh = m->nh;
+	gr_debug_assert(m != NULL);
+
+	if (nh == NULL || m->key != key) {
+		nh = fib4_lookup_nh(vrf_id, ip);
+		if (nh == NULL)
+			return NULL;
+		m->key = key;
+		m->nh = nh;
+	}
+
+	if (nh->type == GR_NH_T_GROUP)
+		nh = nexthop_group_get_nh(nexthop_info_group(nh), flow_id);
+
+	return nh;
+}
 
 static inline struct nexthop *nh4_lookup(uint16_t vrf_id, ip4_addr_t ip) {
 	// XXX: should we scope ip4 nh lookup based on rfc3927 ?

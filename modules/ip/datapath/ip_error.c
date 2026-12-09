@@ -34,6 +34,7 @@ ip_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, ui
 	struct ip_local_mbuf_data *ip_data;
 	const struct nexthop_info_l3 *l3;
 	const struct nexthop *nh, *local;
+	struct fib4_memo memo = {0};
 	const struct iface *iface;
 	struct rte_icmp_hdr *icmp;
 	struct rte_ipv4_hdr *ip;
@@ -75,7 +76,7 @@ ip_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, ui
 		}
 
 		// Get the local router IP address from the input iface
-		if ((nh = fib4_lookup(iface->vrf_id, src, mbuf->hash.rss)) == NULL) {
+		if ((nh = fib4_lookup(&memo, iface->vrf_id, src, mbuf->hash.rss)) == NULL) {
 			edge = NO_IP;
 			goto next;
 		}
