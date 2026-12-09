@@ -1,0 +1,45 @@
+From 365e227ef5226406859d9580c1e0de96447c1401 Mon Sep 17 00:00:00 2001
+From: Christophe Fontaine <cfontain@redhat.com>
+Date: Wed, 9 Dec 2026 16:16:48 +0100
+Subject: [PATCH dpdk] graph: fix node xstat offset computation
+
+rte_node_xstat_increment() computes the counter address as the node
+pointer plus node->xstat_off, so the offset must be relative to the
+start of the node structure. graph_nodes_populate() computes it against
+an offset that was already advanced past sizeof(struct rte_node): every
+xstat counter is written sizeof(struct rte_node) bytes before its
+allocated slot, inside the preceding node memory.
+
+The in-tree nodes that register xstats never call
+rte_node_xstat_increment(), so the bad offset was never exercised.
+
+Also zero the counters when they are assigned: the fast path memory
+comes from rte_memzone_reserve() which does not clear it, so counters
+would start at a stale value instead of zero.
+
+Fixes: 070db97e017b ("graph: support node xstats")
+Cc: stable@dpdk.org
+Signed-off-by: Christophe Fontaine <cfontain@redhat.com>
+---
+ lib/graph/graph_populate.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/lib/graph/graph_populate.c b/lib/graph/graph_populate.c
+index 5c6829a7c7..3377b0bc34 100644
+--- a/lib/graph/graph_populate.c
++++ b/lib/graph/graph_populate.c
+@@ -150,7 +150,10 @@ graph_nodes_populate(struct graph *_graph)
+ 						     ->node->name[0];
+ 
+ 		if (graph_node->node->xstats != NULL) {
+-			node->xstat_off = xstat_off - off;
++			/* Zero the counters, memzone memory is not cleared */
++			memset(RTE_PTR_ADD(graph, xstat_off), 0,
++			       sizeof(uint64_t) * graph_node->node->xstats->nb_xstats);
++			node->xstat_off = xstat_off - node->off;
+ 			xstat_off += sizeof(uint64_t) * graph_node->node->xstats->nb_xstats;
+ 			xstat_off = RTE_ALIGN(xstat_off, RTE_CACHE_LINE_SIZE);
+ 		}
+-- 
+2.54.0 (Apple Git-157)
+
