@@ -149,6 +149,18 @@ elif compiler.has_function(
 )
   grout_cflags += ['-DHAVE_RTE_FIB_TBL8_GET_STATS']
 endif
+if dpdk_dep.type_name() == 'internal'
+  # subproject: the patches of the 26.11 wraps add the path-compressed trie
+  if get_option('dpdk_version').startswith('26.11')
+    grout_cflags += ['-DHAVE_RTE_FIB_PCTRIE']
+  endif
+elif compiler.has_header_symbol(
+  'rte_fib.h',
+  'RTE_FIB_PCTRIE',
+  dependencies: [dpdk_dep],
+)
+  grout_cflags += ['-DHAVE_RTE_FIB_PCTRIE']
+endif
 
 # rte_pci_dump() lives in the bus/pci driver library. When DPDK is linked
 # statically, driver libraries are pulled in via libdpdk.pc Libs.private and the

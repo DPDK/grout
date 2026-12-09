@@ -34,12 +34,13 @@ vrf_list_info(struct gr_api_client *, const struct gr_iface *iface, char *buf, s
 	const struct gr_iface_info_vrf *info = PAYLOAD(iface);
 	size_t n = 0;
 
-	SAFE_BUF(
-		snprintf, len, "ip4 routes=%u tbl8=%u", info->ipv4.max_routes, info->ipv4.num_tbl8
-	);
-	SAFE_BUF(
-		snprintf, len, " ip6 routes=%u tbl8=%u", info->ipv6.max_routes, info->ipv6.num_tbl8
-	);
+	// a FIB without tbl8 (PCTRIE) has none to show
+	SAFE_BUF(snprintf, len, "ip4 routes=%u", info->ipv4.max_routes);
+	if (info->ipv4.num_tbl8)
+		SAFE_BUF(snprintf, len, " tbl8=%u", info->ipv4.num_tbl8);
+	SAFE_BUF(snprintf, len, " ip6 routes=%u", info->ipv6.max_routes);
+	if (info->ipv6.num_tbl8)
+		SAFE_BUF(snprintf, len, " tbl8=%u", info->ipv6.num_tbl8);
 err:;
 }
 
