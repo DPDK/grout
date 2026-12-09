@@ -30,16 +30,89 @@ GR_IFACE_INFO(GR_IFACE_TYPE_BRIDGE, iface_info_bridge, {
 
 // Lookup a FDB entry from a MAC address and VLAN
 const struct fdb_entry *
-fdb_lookup(uint16_t bridge_id, const struct rte_ether_addr *, uint16_t vlan_id);
+fdb_lookup_internal(uint16_t bridge_id, const struct rte_ether_addr *, uint16_t vlan_id);
 
 // Learn a new FDB entry or refresh its last_seen timestamp.
-void fdb_learn(
+void fdb_learn_internal(
 	uint16_t bridge_id,
 	uint16_t iface_id,
 	const struct rte_ether_addr *,
 	uint16_t vlan_id,
 	const struct l3_addr *vtep
 );
+
+// One entry memo of a bridge FDB lookup, valid for a single burst.
+struct fdb_lookup_memo {
+	uint64_t tag; // (mac48 << 16) | vlan_id
+	const struct fdb_entry *entry;
+	uint16_t bridge_id;
+};
+
+static inline uint64_t fdb_memo_tag(const struct rte_ether_addr *mac, uint16_t vlan_id) {
+	uint32_t lo;
+	uint16_t hi;
+	memcpy(&lo, &mac->addr_bytes[0], sizeof(lo));
+	memcpy(&hi, &mac->addr_bytes[4], sizeof(hi));
+	return ((uint64_t)hi << 48) | ((uint64_t)lo << 16) | vlan_id;
+}
+
+// Lookup a FDB entry from a MAC address and VLAN, memoized for one burst.
+static inline const struct fdb_entry *fdb_lookup(
+	struct fdb_lookup_memo *m,
+	uint16_t bridge_id,
+	const struct rte_ether_addr *mac,
+	uint16_t vlan_id
+) {
+	uint64_t tag = fdb_memo_tag(mac, vlan_id);
+	const struct fdb_entry *fdb;
+	gr_debug_assert(m != NULL);
+
+	if (likely(m->bridge_id == bridge_id && m->tag == tag))
+		return m->entry;
+
+	fdb = fdb_lookup_internal(bridge_id, mac, vlan_id);
+	if (fdb == NULL)
+		return NULL;
+
+	m->tag = tag;
+	m->bridge_id = bridge_id;
+	m->entry = fdb;
+
+	return m->entry;
+}
+
+// One entry memo of a bridge FDB learn, valid for a single burst.
+struct fdb_learn_memo {
+	uint64_t tag; // (mac48 << 16) | vlan_id
+	uint64_t key; // bridge_id | iface_id << 16 | has_vtep << 32
+	struct l3_addr vtep;
+};
+
+// Learn the source MAC of a frame, memoized for one burst. The vtep is only
+// meaningful for VXLAN bridge members: pass NULL for any other member so
+// that the vtep comparison is skipped entirely.
+static inline void fdb_learn(
+	struct fdb_learn_memo *m,
+	uint16_t bridge_id,
+	uint16_t iface_id,
+	const struct rte_ether_addr *mac,
+	uint16_t vlan_id,
+	const struct l3_addr *vtep
+) {
+	uint64_t key = bridge_id | (uint64_t)iface_id << 16 | (uint64_t)(vtep != NULL) << 32;
+	uint64_t tag = fdb_memo_tag(mac, vlan_id);
+	static const struct l3_addr zero = {0};
+	gr_debug_assert(m != NULL);
+
+	if (likely(m->tag == tag && m->key == key && (vtep == NULL || l3_addr_eq(&m->vtep, vtep))))
+		return;
+
+	fdb_learn_internal(bridge_id, iface_id, mac, vlan_id, vtep != NULL ? vtep : &zero);
+
+	m->tag = tag;
+	m->key = key;
+	m->vtep = vtep != NULL ? *vtep : zero;
+}
 
 // Delete all FDB entries referencing the provided interface.
 void fdb_purge_iface(uint16_t iface_id);

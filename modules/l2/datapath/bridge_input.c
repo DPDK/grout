@@ -34,7 +34,8 @@ static uint16_t bridge_input_process(
 ) {
 	const struct iface *bridge, *iface;
 	const struct iface_info_bridge *br;
-	const struct fdb_entry *fdb;
+	struct fdb_lookup_memo dst = {0};
+	struct fdb_learn_memo src = {0};
 	struct iface_mbuf_data *d;
 	struct rte_ether_hdr *eth;
 	struct rte_mbuf *m;
@@ -44,7 +45,6 @@ static uint16_t bridge_input_process(
 		m = objs[i];
 		d = iface_mbuf_data(m);
 		eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-		fdb = NULL;
 
 		if (gr_mbuf_is_traced(m)) {
 			struct bridge_input_trace *t = gr_mbuf_trace_add(m, node, sizeof(*t));
@@ -60,22 +60,29 @@ static uint16_t bridge_input_process(
 		br = iface_info_bridge(bridge);
 
 		if (rte_is_unicast_ether_addr(&eth->src_addr) && (br->flags & GR_BRIDGE_F_LEARN)) {
-			struct l3_addr vtep = {0};
+			const struct l3_addr *vtep = NULL;
 			bool learn = true;
 			if (d->iface->type == GR_IFACE_TYPE_VXLAN) {
 				// EVPN control planes own the overlay FDB. Only
 				// learn from a VXLAN member if explicitly enabled.
 				learn = iface_info_vxlan(d->iface)->flags & GR_VXLAN_F_LEARN;
-				vtep = d->vtep;
+				vtep = &d->vtep;
 			}
 			if (learn)
 				fdb_learn(
-					bridge->id, d->iface->id, &eth->src_addr, d->vlan_id, &vtep
+					&src,
+					bridge->id,
+					d->iface->id,
+					&eth->src_addr,
+					d->vlan_id,
+					vtep
 				);
 		}
 
 		if (rte_is_unicast_ether_addr(&eth->dst_addr)) {
-			fdb = fdb_lookup(bridge->id, &eth->dst_addr, d->vlan_id);
+			const struct fdb_entry *fdb;
+
+			fdb = fdb_lookup(&dst, bridge->id, &eth->dst_addr, d->vlan_id);
 			if (fdb == NULL) {
 				// Unknown unicast
 				edge = FLOOD;
