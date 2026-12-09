@@ -449,8 +449,7 @@ static void vxlan_init(struct event_base *) {
 		.entries = gr_config.max_ifaces,
 		.key_len = sizeof(struct vxlan_key),
 		.socket_id = SOCKET_ID_ANY,
-		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
-			| RTE_HASH_EXTRA_FLAGS_TRANS_MEM_SUPPORT,
+		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF,
 	};
 	vxlan_hash = rte_hash_create(&params);
 	if (vxlan_hash == NULL)
