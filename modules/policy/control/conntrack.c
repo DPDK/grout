@@ -527,7 +527,8 @@ static int config_update(const struct gr_conntrack_config *new_conf) {
 			.entries = new_conf->max_count * 2,
 			.key_len = sizeof(struct conn_key),
 			.socket_id = SOCKET_ID_ANY,
-			.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF,
+			.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
+				| RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD,
 		});
 		if (h == NULL) {
 			rte_mempool_free(p);
