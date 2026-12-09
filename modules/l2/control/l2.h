@@ -46,6 +46,8 @@ struct fdb_lookup_memo {
 	uint64_t tag; // (mac48 << 16) | vlan_id
 	const struct fdb_entry *entry;
 	uint16_t bridge_id;
+	uint32_t hits;
+	uint32_t misses;
 };
 
 static inline uint64_t fdb_memo_tag(const struct rte_ether_addr *mac, uint16_t vlan_id) {
@@ -67,9 +69,12 @@ static inline const struct fdb_entry *fdb_lookup(
 	const struct fdb_entry *fdb;
 	gr_debug_assert(m != NULL);
 
-	if (likely(m->bridge_id == bridge_id && m->tag == tag))
+	if (likely(m->bridge_id == bridge_id && m->tag == tag)) {
+		m->hits++;
 		return m->entry;
+	}
 
+	m->misses++;
 	fdb = fdb_lookup_internal(bridge_id, mac, vlan_id);
 	if (fdb == NULL)
 		return NULL;
@@ -86,6 +91,8 @@ struct fdb_learn_memo {
 	uint64_t tag; // (mac48 << 16) | vlan_id
 	uint64_t key; // bridge_id | iface_id << 16 | has_vtep << 32
 	struct l3_addr vtep;
+	uint32_t hits;
+	uint32_t misses;
 };
 
 // Learn the source MAC of a frame, memoized for one burst. The vtep is only
@@ -104,9 +111,13 @@ static inline void fdb_learn(
 	static const struct l3_addr zero = {0};
 	gr_debug_assert(m != NULL);
 
-	if (likely(m->tag == tag && m->key == key && (vtep == NULL || l3_addr_eq(&m->vtep, vtep))))
+	if (likely(m->tag == tag && m->key == key
+		   && (vtep == NULL || l3_addr_eq(&m->vtep, vtep)))) {
+		m->hits++;
 		return;
+	}
 
+	m->misses++;
 	fdb_learn_internal(bridge_id, iface_id, mac, vlan_id, vtep != NULL ? vtep : &zero);
 
 	m->tag = tag;

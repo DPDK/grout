@@ -34,6 +34,8 @@ struct fib6_memo {
 	const struct nexthop *nh;
 	struct rte_ipv6_addr dst;
 	uint32_t key; // vrf_id << 16 | iface_id
+	uint32_t hits;
+	uint32_t misses;
 };
 
 static inline const struct nexthop *fib6_lookup(
@@ -48,12 +50,15 @@ static inline const struct nexthop *fib6_lookup(
 	gr_debug_assert(m != NULL);
 
 	if (nh == NULL || m->key != key || !rte_ipv6_addr_eq(&m->dst, ip)) {
+		m->misses++;
 		nh = fib6_lookup_nh(vrf_id, iface_id, ip);
 		if (nh == NULL)
 			return NULL;
 		m->dst = *ip;
 		m->key = key;
 		m->nh = nh;
+	} else {
+		m->hits++;
 	}
 
 	if (nh->type == GR_NH_T_GROUP)
