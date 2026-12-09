@@ -71,8 +71,7 @@ static void snat44_init(struct event_base *) {
 		.entries = SNAT44_RULE_COUNT,
 		.key_len = sizeof(struct snat44_key),
 		.socket_id = SOCKET_ID_ANY,
-		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
-			| RTE_HASH_EXTRA_FLAGS_TRANS_MEM_SUPPORT,
+		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF,
 	});
 	if (snat_hash == NULL)
 		ABORT("rte_hash_create(snat44)");

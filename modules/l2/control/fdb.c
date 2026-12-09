@@ -39,8 +39,7 @@ static int fdb_reconfig(unsigned max_entries) {
 		.socket_id = SOCKET_ID_ANY,
 		.key_len = sizeof(struct fdb_key),
 		.entries = max_entries,
-		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
-			| RTE_HASH_EXTRA_FLAGS_TRANS_MEM_SUPPORT,
+		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF,
 	};
 
 	struct rte_hash *h = rte_hash_create(&params);
