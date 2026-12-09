@@ -4,6 +4,7 @@
 #include "iface.h"
 #include "log.h"
 #include "loopback.h"
+#include "module.h"
 #include "netlink.h"
 #include "vrf.h"
 
@@ -12,6 +13,9 @@
 #include <gr_net_types.h>
 
 #include <rte_ethdev.h>
+#ifdef HAVE_RTE_FIB_PCTRIE
+#include <rte_fib_pool.h>
+#endif
 
 #include <assert.h>
 #include <linux/rtnetlink.h>
@@ -20,6 +24,30 @@
 LOG_TYPE("vrf");
 
 static const struct vrf_fib_ops *fib_ops[256];
+
+#ifdef HAVE_RTE_FIB_PCTRIE
+static struct rte_fib_pool *fib_pool;
+
+struct rte_fib_pool *vrf_fib_pool(void) {
+	if (fib_pool == NULL) {
+		struct rte_fib_pool_conf conf = {.type = RTE_FIB_POOL_PCTRIE};
+
+		fib_pool = rte_fib_pool_create("vrf_fib", SOCKET_ID_ANY, &conf);
+	}
+	return fib_pool;
+}
+
+static void vrf_fini(struct event_base *) {
+	// the pool is freed with the last FIB that uses it
+	rte_fib_pool_free(fib_pool);
+	fib_pool = NULL;
+}
+
+static struct module vrf_module = {
+	.name = "vrf",
+	.fini = vrf_fini,
+};
+#endif
 
 void vrf_fib_ops_register(addr_family_t af, const struct vrf_fib_ops *ops) {
 	if (!gr_af_valid(af))
@@ -402,4 +430,7 @@ static struct iface_type iface_type_vrf = {
 RTE_INIT(vrf_type_constructor) {
 	iface_type_register(&iface_type_vrf);
 	iface_name_reserve(GR_DEFAULT_VRF_NAME, false);
+#ifdef HAVE_RTE_FIB_PCTRIE
+	module_register(&vrf_module);
+#endif
 }

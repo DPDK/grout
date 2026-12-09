@@ -19,6 +19,9 @@
 #include <event2/event.h>
 #include <rte_errno.h>
 #include <rte_fib6.h>
+#ifdef HAVE_RTE_FIB_PCTRIE
+#include <rte_fib_pctrie.h>
+#endif
 #include <rte_rib6.h>
 
 #include <errno.h>
@@ -69,8 +72,21 @@ static struct rte_fib6 *create_fib6(const struct iface *vrf) {
 		.max_routes = fib6_get_max_routes(vrf),
 		.rib_ext_sz = sizeof(gr_nh_origin_t),
 	};
+#ifdef HAVE_RTE_FIB_PCTRIE
+	struct rte_fib_pctrie_conf pctrie = {0};
+#endif
 	if (strcmp(gr_config.fib6_algorithm, "DUMMY") == 0) {
 		conf.type = RTE_FIB6_DUMMY;
+	} else if (strcmp(gr_config.fib6_algorithm, "PCTRIE") == 0) {
+#ifdef HAVE_RTE_FIB_PCTRIE
+		pctrie.pool = vrf_fib_pool();
+		if (pctrie.pool == NULL)
+			return errno_set_null(rte_errno);
+		conf.type = RTE_FIB6_PCTRIE;
+		conf.pctrie.conf = &pctrie;
+#else
+		return errno_set_null(ENOTSUP);
+#endif
 	} else {
 		conf.type = RTE_FIB6_TRIE;
 		conf.trie.nh_sz = RTE_FIB6_TRIE_8B;
@@ -110,9 +126,10 @@ static int fib6_init(struct iface *vrf) {
 		conf->num_tbl8 = fib6_auto_tbl8(conf->max_routes);
 
 	LOG(INFO,
-	    "creating IPv6 FIB for VRF %s(%u) max_routes=%u num_tbl8=%u",
+	    "creating IPv6 FIB for VRF %s(%u) algorithm=%s max_routes=%u num_tbl8=%u",
 	    vrf->name,
 	    vrf->id,
+	    gr_config.fib6_algorithm,
 	    conf->max_routes,
 	    conf->num_tbl8);
 
@@ -746,8 +763,8 @@ static void rib6_metrics_collect(struct metrics_writer *w) {
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		uint32_t used_tbl8, total_tbl8;
 		struct rte_fib6 *fib = iface_info_vrf(vrf_iface)->fib6;
-		if (fib != NULL) {
-			rte_fib6_tbl8_get_stats(fib, &used_tbl8, &total_tbl8);
+		// a FIB without tbl8 (PCTRIE) has none to report
+		if (fib != NULL && rte_fib6_tbl8_get_stats(fib, &used_tbl8, &total_tbl8) == 0) {
 			metric_emit(&ctx, &m_max_tbl8, total_tbl8);
 			metric_emit(&ctx, &m_used_tbl8, used_tbl8);
 		}
@@ -921,6 +938,9 @@ static struct api_out fib6_info_list(const void *request, struct api_ctx *ctx) {
 		info.used_routes = fib6_total_routes(v);
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		struct rte_fib6 *fib = iface_info_vrf(vrf)->fib6;
+		// a FIB without tbl8 (PCTRIE) leaves them unchanged
+		info.num_tbl8 = 0;
+		info.used_tbl8 = 0;
 		if (fib != NULL)
 			rte_fib6_tbl8_get_stats(fib, &info.used_tbl8, &info.num_tbl8);
 #else
