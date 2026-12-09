@@ -46,6 +46,8 @@ struct fdb_lookup_memo {
 	uint64_t tag; // (mac48 << 16) | vlan_id
 	const struct fdb_entry *entry;
 	uint16_t bridge_id;
+	uint32_t hits;
+	uint32_t misses;
 };
 
 static inline uint64_t fdb_memo_tag(const struct rte_ether_addr *mac, uint16_t vlan_id) {
@@ -66,9 +68,12 @@ static inline const struct fdb_entry *fdb_lookup_memo(
 	uint64_t tag = fdb_memo_tag(mac, vlan_id);
 	const struct fdb_entry *fdb;
 
-	if (likely(m->bridge_id == bridge_id && m->tag == tag))
+	if (likely(m->bridge_id == bridge_id && m->tag == tag)) {
+		m->hits++;
 		return m->entry;
+	}
 
+	m->misses++;
 	fdb = fdb_lookup(bridge_id, mac, vlan_id);
 	if (fdb == NULL)
 		return NULL;
@@ -86,6 +91,8 @@ struct fdb_learn_memo {
 	struct l3_addr vtep;
 	uint16_t bridge_id;
 	uint16_t iface_id;
+	uint32_t hits;
+	uint32_t misses;
 };
 
 static inline void fdb_learn_memo(
@@ -99,9 +106,12 @@ static inline void fdb_learn_memo(
 	uint64_t tag = fdb_memo_tag(mac, vlan_id);
 
 	if (likely(m->bridge_id == bridge_id && m->tag == tag && m->iface_id == iface_id
-		   && l3_addr_eq(&m->vtep, vtep)))
+		   && l3_addr_eq(&m->vtep, vtep))) {
+		m->hits++;
 		return;
+	}
 
+	m->misses++;
 	fdb_learn(bridge_id, iface_id, mac, vlan_id, vtep);
 
 	m->tag = tag;

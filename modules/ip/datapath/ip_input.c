@@ -43,6 +43,20 @@ void ip_input_register_nexthop_type(gr_nh_type_t type, const char *next_node) {
 	nh_type_edges[type] = gr_node_attach_parent("ip_input", next_node);
 }
 
+enum xstats {
+	FIB4_MEMO_HIT,
+	FIB4_MEMO_MISS,
+	XSTATS_COUNT
+};
+
+static struct rte_node_xstats ip_input_xstats = {
+	.nb_xstats = XSTATS_COUNT,
+	.xstat_desc = {
+		[FIB4_MEMO_HIT] = "fib4_memo_hit",
+		[FIB4_MEMO_MISS] = "fib4_memo_miss",
+	},
+};
+
 static uint16_t
 ip_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const struct nexthop_info_l3 *l3;
@@ -194,6 +208,9 @@ next:
 		rte_node_enqueue_x1(graph, node, edge, mbuf);
 	}
 
+	rte_node_xstat_increment(node, FIB4_MEMO_HIT, memo.hits);
+	rte_node_xstat_increment(node, FIB4_MEMO_MISS, memo.misses);
+
 	return nb_objs;
 }
 
@@ -208,6 +225,7 @@ static struct rte_node_register input_node = {
 	.name = "ip_input",
 
 	.process = ip_input_process,
+	.xstats = &ip_input_xstats,
 
 	.nb_edges = EDGE_COUNT,
 	.next_nodes = {

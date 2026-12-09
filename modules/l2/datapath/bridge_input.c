@@ -26,6 +26,24 @@ struct bridge_input_trace {
 	uint16_t bridge_id;
 };
 
+enum xstats {
+	SRC_MEMO_HIT,
+	SRC_MEMO_MISS,
+	DST_MEMO_HIT,
+	DST_MEMO_MISS,
+	XSTATS_COUNT
+};
+
+static struct rte_node_xstats bridge_input_xstats = {
+	.nb_xstats = XSTATS_COUNT,
+	.xstat_desc = {
+		[SRC_MEMO_HIT] = "src_memo_hit",
+		[SRC_MEMO_MISS] = "src_memo_miss",
+		[DST_MEMO_HIT] = "dst_memo_hit",
+		[DST_MEMO_MISS] = "dst_memo_miss",
+	},
+};
+
 static uint16_t bridge_input_process(
 	struct rte_graph *graph,
 	struct rte_node *node,
@@ -119,6 +137,11 @@ next:
 		rte_node_enqueue_x1(graph, node, edge, m);
 	}
 
+	rte_node_xstat_increment(node, SRC_MEMO_HIT, src.hits);
+	rte_node_xstat_increment(node, SRC_MEMO_MISS, src.misses);
+	rte_node_xstat_increment(node, DST_MEMO_HIT, dst.hits);
+	rte_node_xstat_increment(node, DST_MEMO_MISS, dst.misses);
+
 	return nb_objs;
 }
 
@@ -143,6 +166,7 @@ static void bridge_input_register(void) {
 static struct rte_node_register node = {
 	.name = "bridge_input",
 	.process = bridge_input_process,
+	.xstats = &bridge_input_xstats,
 	.nb_edges = EDGE_COUNT,
 	.next_nodes = {
 		[OUTPUT] = "iface_output",

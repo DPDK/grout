@@ -38,6 +38,8 @@ struct fib6_memo {
 	struct rte_ipv6_addr dst;
 	uint16_t vrf_id;
 	uint16_t iface_id;
+	uint32_t hits;
+	uint32_t misses;
 };
 
 static inline const struct nexthop *fib6_lookup_memo(
@@ -51,6 +53,7 @@ static inline const struct nexthop *fib6_lookup_memo(
 
 	if (nh == NULL || m->vrf_id != vrf_id || m->iface_id != iface_id
 	    || !rte_ipv6_addr_eq(&m->dst, ip)) {
+		m->misses++;
 		nh = fib6_lookup_nh(vrf_id, iface_id, ip);
 		if (nh == NULL)
 			return NULL;
@@ -58,6 +61,8 @@ static inline const struct nexthop *fib6_lookup_memo(
 		m->vrf_id = vrf_id;
 		m->iface_id = iface_id;
 		m->nh = nh;
+	} else {
+		m->hits++;
 	}
 
 	if (nh->type == GR_NH_T_GROUP)
