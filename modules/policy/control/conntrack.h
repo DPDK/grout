@@ -36,7 +36,9 @@ struct conn_key {
 	ip4_addr_t dst;
 	rte_be16_t src_id;
 	rte_be16_t dst_id;
-};
+} __rte_aligned(16);
+
+static_assert(sizeof(struct conn_key) == 2 * sizeof(uint64_t));
 
 // Connection tracking object
 struct conn {

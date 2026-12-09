@@ -11,6 +11,7 @@
 #include <gr_net_types.h>
 
 #include <rte_hash.h>
+#include <rte_hash_crc.h>
 #include <rte_icmp.h>
 #include <rte_ip.h>
 #include <rte_mempool.h>
@@ -364,6 +365,15 @@ static inline struct conn *conn_ptr(void *data) {
 	return (struct conn *)((uintptr_t)data & ~CONN_FLOW_REV_BIT);
 }
 
+// Keys are always 16 bytes and at least 8 bytes aligned (including the
+// internal key store copies). Datapath functions call it inline with a zero
+// init_val (the table default) and use the *_with_hash rte_hash variants.
+static __rte_always_inline uint32_t
+conn_key_hash(const void *key, uint32_t /*key_len*/, uint32_t init_val) {
+	const uint64_t *k = key;
+	return rte_hash_crc_8byte(k[1], rte_hash_crc_8byte(k[0], init_val));
+}
+
 static inline void *conn_data(struct conn *conn, conn_flow_t flow) {
 	if (!__rte_constant(flow))
 		return (void *)((uintptr_t)conn | (uintptr_t)flow);
@@ -375,7 +385,9 @@ static inline void *conn_data(struct conn *conn, conn_flow_t flow) {
 struct conn *gr_conn_lookup(const struct conn_key *key, conn_flow_t *flow) {
 	void *data;
 
-	if (rte_hash_lookup_data(conn_hash, key, &data) < 0)
+	const hash_sig_t sig = conn_key_hash(key, sizeof(*key), 0);
+
+	if (rte_hash_lookup_with_hash_data(conn_hash, key, sig, &data) < 0)
 		return NULL;
 
 	*flow = conn_flow(data);
@@ -394,14 +406,18 @@ struct conn *gr_conn_insert(const struct conn_key *fwd_key, const struct conn_ke
 	conn->rev_key = *rev_key;
 	conn->fwd_key = *fwd_key;
 
-	if (rte_hash_add_key_data(conn_hash, fwd_key, conn_data(conn, CONN_FLOW_FWD)) < 0) {
+	hash_sig_t sig = conn_key_hash(fwd_key, sizeof(*fwd_key), 0);
+	void *data = conn_data(conn, CONN_FLOW_FWD);
+	if (rte_hash_add_key_with_hash_data(conn_hash, fwd_key, sig, data) < 0) {
 		// hash full
 		rte_mempool_put(conn_pool, conn);
 		return NULL;
 	}
 
 	// Also reference the conntrack by its *reverse* key for replies.
-	if (rte_hash_add_key_data(conn_hash, rev_key, conn_data(conn, CONN_FLOW_REV)) < 0) {
+	sig = conn_key_hash(rev_key, sizeof(*rev_key), 0);
+	data = conn_data(conn, CONN_FLOW_REV);
+	if (rte_hash_add_key_with_hash_data(conn_hash, rev_key, sig, data) < 0) {
 		// hash full, remove forward key,
 		rte_hash_del_key(conn_hash, fwd_key);
 		rte_mempool_put(conn_pool, conn);
@@ -526,6 +542,7 @@ static int config_update(const struct gr_conntrack_config *new_conf) {
 			.name = name,
 			.entries = new_conf->max_count * 2,
 			.key_len = sizeof(struct conn_key),
+			.hash_func = conn_key_hash,
 			.socket_id = SOCKET_ID_ANY,
 			.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
 				| RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD,
