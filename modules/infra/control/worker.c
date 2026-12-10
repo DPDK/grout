@@ -567,7 +567,7 @@ vec struct gr_stat *worker_dump_stats(uint16_t cpu_id) {
 			continue;
 		for (unsigned i = 0; i < w_stats->n_stats; i++) {
 			const struct node_stats *n = &w_stats->stats[i];
-			const char *name = rte_node_id_to_name(n->node_id);
+			const char *name = n->name;
 
 			info = gr_node_info_get(n->node_id);
 			if (info == NULL)

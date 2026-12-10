@@ -169,6 +169,7 @@ static int stats_reload(const struct rte_graph *graph, struct stats_context *ctx
 		ctx->node_to_index[node->id] = count;
 		ctx->w_stats->stats[count].node_id = node->id;
 		ctx->w_stats->stats[count].parent_id = node->parent_id;
+		memcpy(ctx->w_stats->stats[count].name, node->name, RTE_NODE_NAMESIZE);
 		ctx->w_stats->stats[count].topo_order = count;
 		count++;
 	}
