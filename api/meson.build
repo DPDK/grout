@@ -30,6 +30,7 @@ grout_header = custom_target(
 )
 
 api_src = files(
+  'assert.c',
   'printf.c',
   'string.c',
 )
@@ -39,6 +40,10 @@ cli_src += api_src
 api_inc += include_directories('.')
 
 tests += [
+  {
+    'sources': files('assert_test.c'),
+    'link_args': [],
+  },
   {
     'sources': files('printf_test.c', 'printf.c'),
     'link_args': [],

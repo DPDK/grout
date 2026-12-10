@@ -35,3 +35,8 @@ option(
   'dpdk_cpu', type: 'string', value: 'auto',
   description: 'Value of DPDK cpu_instruction_set when compiled as a subproject.',
 )
+
+option(
+  'hot_asserts', type: 'boolean', value: false,
+  description: 'Enable gr_hot_assert() runtime checks in hot code paths. Only for development/debugging.',
+)

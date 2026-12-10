@@ -36,6 +36,10 @@ add_project_arguments('-Wmissing-prototypes', language: 'c')
 add_project_arguments('-Wstrict-aliasing', language: 'c')
 add_project_arguments('-fstrict-aliasing', language: 'c')
 
+if get_option('hot_asserts')
+  add_project_arguments('-DGR_HOT_ASSERTS', language: 'c')
+endif
+
 # optional project C flags (keep alpha sorted)
 optional_c_args = [
   '-Wcalloc-transposed-args',
@@ -250,7 +254,7 @@ if cmocka_dep.found()
   foreach t : tests
     name = fs.replace_suffix(t['sources'].get(0), '').underscorify()
     t += {
-      'sources': t['sources'] + files('api/string.c'),
+      'sources': t['sources'] + files('api/assert.c', 'api/string.c'),
       'include_directories': inc + api_inc,
       'c_args': ['-D__GROUT_MAIN__', '-D__GROUT_UNIT_TEST__'],
       'link_args': t['link_args'],
