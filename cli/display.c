@@ -4,9 +4,9 @@
 #include "cli.h"
 #include "display.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 
-#include <assert.h>
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -91,10 +91,10 @@ struct gr_table *gr_table_new(void) {
 }
 
 void gr_table_column(struct gr_table *t, const char *name, gr_display_flags_t flags) {
-	assert(t != NULL);
-	assert(t->n_cols < MAX_COLS);
-	assert(name != NULL);
-	assert(name[0] != '\0');
+	gr_assert(t != NULL);
+	gr_assert(t->n_cols < MAX_COLS);
+	gr_assert(name != NULL);
+	gr_assert(name[0] != '\0');
 
 	// previous column is no longer last
 	if (t->n_cols > 0)
@@ -263,9 +263,9 @@ out:
 }
 
 void gr_table_cell(struct gr_table *t, unsigned col, const char *fmt, ...) {
-	assert(t != NULL);
-	assert(col < t->n_cols);
-	assert(fmt != NULL);
+	gr_assert(t != NULL);
+	gr_assert(col < t->n_cols);
+	gr_assert(fmt != NULL);
 
 	va_list ap;
 	va_start(ap, fmt);
@@ -276,7 +276,7 @@ void gr_table_cell(struct gr_table *t, unsigned col, const char *fmt, ...) {
 int gr_table_print_row(struct gr_table *t) {
 	int ret = 0;
 
-	assert(t != NULL);
+	gr_assert(t != NULL);
 
 	if (json_output) {
 		ret = print_json_row(t, &t->cur_row);
@@ -386,9 +386,9 @@ struct gr_object *gr_object_new_fp(FILE *fp) {
 }
 
 void gr_object_set_separators(struct gr_object *o, const char *kv_sep, const char *field_sep) {
-	assert(o != NULL);
-	assert(kv_sep != NULL);
-	assert(field_sep != NULL);
+	gr_assert(o != NULL);
+	gr_assert(kv_sep != NULL);
+	gr_assert(field_sep != NULL);
 	o->kv_sep = kv_sep;
 	o->field_sep = field_sep;
 	o->compact = strcmp(field_sep, "\n") != 0;
@@ -421,10 +421,10 @@ void gr_object_field(
 	char buf[CELL_SIZE];
 	va_list ap;
 
-	assert(o != NULL);
-	assert(key != NULL);
-	assert(key[0] != '\0');
-	assert(fmt != NULL);
+	gr_assert(o != NULL);
+	gr_assert(key != NULL);
+	gr_assert(key[0] != '\0');
+	gr_assert(fmt != NULL);
 
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -449,8 +449,8 @@ void gr_object_array_item(struct gr_object *o, gr_display_flags_t flags, const c
 	char buf[CELL_SIZE];
 	va_list ap;
 
-	assert(o != NULL);
-	assert(fmt != NULL);
+	gr_assert(o != NULL);
+	gr_assert(fmt != NULL);
 
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -467,7 +467,7 @@ void gr_object_array_item(struct gr_object *o, gr_display_flags_t flags, const c
 		o->needs_sep = true;
 		fprintf(o->fp, "%s", buf);
 	} else {
-		assert(o->depth > 0 && o->in_array[o->depth - 1]);
+		gr_assert(o->depth > 0 && o->in_array[o->depth - 1]);
 		print_text_indent(o);
 		fprintf(o->fp, "%s\n", buf);
 		o->first_in_item[o->depth - 1] = true;
@@ -475,9 +475,9 @@ void gr_object_array_item(struct gr_object *o, gr_display_flags_t flags, const c
 }
 
 void gr_object_open(struct gr_object *o, const char *key) {
-	assert(o != NULL);
-	assert(o->depth < MAX_DEPTH);
-	assert(key == NULL || key[0] != '\0');
+	gr_assert(o != NULL);
+	gr_assert(o->depth < MAX_DEPTH);
+	gr_assert(key == NULL || key[0] != '\0');
 
 	if (o->json) {
 		if (o->needs_sep)
@@ -503,8 +503,8 @@ void gr_object_open(struct gr_object *o, const char *key) {
 }
 
 void gr_object_close(struct gr_object *o) {
-	assert(o != NULL);
-	assert(o->depth > 0);
+	gr_assert(o != NULL);
+	gr_assert(o->depth > 0);
 
 	o->depth--;
 	o->needs_sep = o->sep_stack[o->depth];
@@ -520,8 +520,8 @@ void gr_object_close(struct gr_object *o) {
 }
 
 void gr_object_array_open(struct gr_object *o, const char *key) {
-	assert(o != NULL);
-	assert(o->depth < MAX_DEPTH);
+	gr_assert(o != NULL);
+	gr_assert(o->depth < MAX_DEPTH);
 
 	if (o->json) {
 		if (o->needs_sep)
@@ -546,7 +546,7 @@ void gr_object_array_open(struct gr_object *o, const char *key) {
 }
 
 void gr_object_array_close(struct gr_object *o) {
-	assert(o->depth > 0);
+	gr_assert(o->depth > 0);
 	o->depth--;
 	o->needs_sep = o->sep_stack[o->depth];
 

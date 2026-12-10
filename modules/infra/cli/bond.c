@@ -6,6 +6,7 @@
 #include "display.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_net_types.h>
 
@@ -67,7 +68,7 @@ bond_list_info(struct gr_api_client *c, const struct gr_iface *iface, char *buf,
 
 	switch (bond->mode) {
 	case GR_BOND_MODE_ACTIVE_BACKUP:
-		assert(bond->primary_member < ARRAY_DIM(bond->members));
+		gr_assert(bond->primary_member < ARRAY_DIM(bond->members));
 		member_iface_id = bond->members[bond->primary_member].iface_id;
 		SAFE_BUF(snprintf, len, " primary=%s", iface_name_from_id(c, member_iface_id));
 		break;

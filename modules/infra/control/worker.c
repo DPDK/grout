@@ -11,6 +11,7 @@
 #include "vec.h"
 #include "worker.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_string.h>
 
@@ -309,7 +310,7 @@ static void worker_txq_distribute(vec struct iface_info_port **ports) {
 
 			if (vec_len(worker->rxqs) == 0)
 				continue;
-			assert(port->n_txq > 0);
+			gr_assert(port->n_txq > 0);
 			for (uint16_t i = 0; i < port->n_txq; i++) {
 				uint16_t candidate = (txq_idx + i) % port->n_txq;
 				if (!port->dynamic_queue_state || port->txq_enabled[candidate]) {
@@ -388,7 +389,7 @@ int worker_rxq_assign(uint16_t port_id, uint16_t rxq_id, uint16_t cpu_id) {
 move:
 	// prepare destination worker
 	dst_worker = worker_find(cpu_id);
-	assert(dst_worker != NULL);
+	gr_assert(dst_worker != NULL);
 
 	// unassign from src_worker
 	for (size_t i = 0; i < vec_len(src_worker->rxqs); i++) {
@@ -518,7 +519,7 @@ int worker_queue_distribute(const cpu_set_t *affinity, vec struct iface_info_por
 			}
 
 			worker = worker_find(cpus[i]);
-			assert(worker != NULL);
+			gr_assert(worker != NULL);
 
 			struct queue_map q = {
 				.port_id = port->port_id,
@@ -572,7 +573,7 @@ vec struct gr_stat *worker_dump_stats(uint16_t cpu_id) {
 			info = gr_node_info_get(n->node_id);
 			if (info == NULL)
 				info = gr_node_info_get(n->parent_id);
-			assert(info != NULL);
+			gr_assert(info != NULL);
 
 			s = find_stat(stats, name);
 			if (s != NULL) {

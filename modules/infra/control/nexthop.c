@@ -12,6 +12,8 @@
 #include "nexthop.h"
 #include "rcu.h"
 
+#include <gr_assert.h>
+
 #include <rte_hash.h>
 #include <rte_mempool.h>
 
@@ -503,7 +505,7 @@ static void nexthop_iface_cleanup(uint32_t /*ev_type*/, const void *data) {
 void nexthop_destroy(struct nexthop *nh) {
 	const struct nexthop_type_ops *ops;
 
-	assert(nh->ref_count == 0);
+	gr_assert(nh->ref_count == 0);
 
 	gr_nh_type_t t;
 	nexthop_type_ops_foreach (t, ops) {
@@ -529,7 +531,7 @@ void nexthop_destroy(struct nexthop *nh) {
 }
 
 void nexthop_decref(struct nexthop *nh) {
-	assert(nh->ref_count > 0);
+	gr_assert(nh->ref_count > 0);
 	nh->ref_count--;
 	if (nh->ref_count == 0)
 		nexthop_destroy(nh);

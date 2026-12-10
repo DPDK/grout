@@ -7,6 +7,8 @@
 #include "nexthop.h"
 #include "rcu.h"
 
+#include <gr_assert.h>
+
 #include <rte_malloc.h>
 
 #include <stdint.h>
@@ -59,7 +61,7 @@ static void group_reta_distribute(
 			total_weight += members[i].weight;
 	}
 
-	assert(total_weight > 0);
+	gr_assert(total_weight > 0);
 
 	uint32_t reta_idx = 0;
 	uint32_t entries;

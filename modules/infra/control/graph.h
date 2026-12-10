@@ -5,6 +5,8 @@
 
 #include "trace.h"
 
+#include <gr_assert.h>
+
 #include <rte_common.h>
 #include <rte_graph.h>
 
@@ -68,8 +70,8 @@ extern struct node_infos node_infos;
 
 #define GR_NODE_REGISTER(info)                                                                     \
 	RTE_INIT(gr_node_register_##info) {                                                        \
-		assert(info.node != NULL);                                                         \
-		assert(info.type != 0);                                                            \
+		gr_assert(info.node != NULL);                                                      \
+		gr_assert(info.type != 0);                                                         \
 		STAILQ_INSERT_TAIL(&node_infos, &info, next);                                      \
 	}
 

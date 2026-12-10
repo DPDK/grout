@@ -6,6 +6,7 @@
 #include "exec.h"
 #include "tty.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 
 #include <ecoli.h>
@@ -16,8 +17,8 @@
 static STAILQ_HEAD(, cli_context) contexts = STAILQ_HEAD_INITIALIZER(contexts);
 
 void cli_context_register(struct cli_context *ctx) {
-	assert(ctx != NULL);
-	assert(ctx->init || ctx->pre_cmd || ctx->post_cmd);
+	gr_assert(ctx != NULL);
+	gr_assert(ctx->init || ctx->pre_cmd || ctx->post_cmd);
 	STAILQ_INSERT_HEAD(&contexts, ctx, next);
 }
 

@@ -12,6 +12,7 @@
 #include "vec.h"
 #include "vrf.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_ip6.h>
 #include <gr_net_types.h>
@@ -342,9 +343,9 @@ static int rib6_insert_or_replace(
 	rn = rte_rib6_lookup_exact(rib, scoped_ip, prefixlen);
 	o = rte_rib6_get_ext(rn);
 	if (existing) {
-		assert(route_counts[vrf_id][*o] > 0);
+		gr_assert(route_counts[vrf_id][*o] > 0);
 		route_counts[vrf_id][*o]--;
-		assert(route_prefixlens[vrf_id][prefixlen] > 0);
+		gr_assert(route_prefixlens[vrf_id][prefixlen] > 0);
 		route_prefixlens[vrf_id][prefixlen]--;
 	}
 	*o = origin;
@@ -431,9 +432,9 @@ int rib6_delete(
 		);
 	}
 
-	assert(route_counts[vrf_id][origin] > 0);
+	gr_assert(route_counts[vrf_id][origin] > 0);
 	route_counts[vrf_id][origin]--;
-	assert(route_prefixlens[vrf_id][prefixlen] > 0);
+	gr_assert(route_prefixlens[vrf_id][prefixlen] > 0);
 	route_prefixlens[vrf_id][prefixlen]--;
 
 	nexthop_decref(nh);

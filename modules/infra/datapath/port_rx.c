@@ -49,8 +49,8 @@ void rx_burst_histogram_get(uint16_t port_id, uint64_t *buckets, unsigned n_buck
 		.buckets = buckets,
 		.n_buckets = n_buckets,
 	};
-	assert(n_buckets <= RTE_GRAPH_BURST_SIZE + 1);
-	assert(port_id < RTE_MAX_ETHPORTS);
+	gr_assert(n_buckets <= RTE_GRAPH_BURST_SIZE + 1);
+	gr_assert(port_id < RTE_MAX_ETHPORTS);
 	memset(buckets, 0, n_buckets * sizeof(*buckets));
 	rte_lcore_iterate(histogram_iter_cb, &ctx);
 }

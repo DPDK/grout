@@ -13,6 +13,7 @@
 #include "trace.h"
 #include "worker.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 #include <gr_net_types.h>
 
@@ -727,7 +728,7 @@ void *gr_mbuf_trace_add(struct rte_mbuf *m, struct rte_node *node, size_t data_l
 	struct gr_trace_item *trace;
 
 	// XXX: should we always abort even if -DNDEBUG is defined?
-	assert(data_len <= GR_TRACE_ITEM_MAX_LEN);
+	gr_assert(data_len <= GR_TRACE_ITEM_MAX_LEN);
 
 	if (!trace_item_get(m, &trace))
 		return trace_scratch;
