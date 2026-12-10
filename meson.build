@@ -34,7 +34,11 @@ endforeach
 # additional project C flags (keep alpha sorted)
 add_project_arguments('-Wmissing-prototypes', language: 'c')
 add_project_arguments('-Wstrict-aliasing', language: 'c')
+add_project_arguments('-Wundef', language: 'c')
 add_project_arguments('-fstrict-aliasing', language: 'c')
+
+asserts = get_option('asserts')
+add_project_arguments('-DGROUT_ASSERTS=@0@'.format((asserts != 'disabled').to_int()), language: 'c')
 
 # optional project C flags (keep alpha sorted)
 optional_c_args = [
@@ -254,7 +258,7 @@ if cmocka_dep.found()
   foreach t : tests
     name = fs.replace_suffix(t['sources'].get(0), '').underscorify()
     t += {
-      'sources': t['sources'] + files('common/string.c'),
+      'sources': t['sources'] + assert_src + files('common/string.c'),
       'include_directories': inc + api_inc,
       'c_args': ['-D__GROUT_MAIN__', '-D__GROUT_UNIT_TEST__'],
       'link_args': t['link_args'],

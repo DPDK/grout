@@ -118,6 +118,7 @@ FRR dplane plugin for grout
 %else
 	-Dfrr=disabled \
 %endif
+	-Dasserts=enabled \
 	-Ddpdk_cpu=%{dpdk_cpu}
 
 %meson_build

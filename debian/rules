@@ -8,6 +8,9 @@ include /usr/share/dpkg/default.mk
 meson_opts := --wrap-mode=default
 meson_opts += --auto-features=enabled
 meson_opts += -Ddpdk_cpu=generic
+# Pin the assertion level: packages must keep gr_assert() checks even if the
+# upstream default ever changes.
+meson_opts += -Dasserts=enabled
 
 # FRR support can be disabled with DEB_BUILD_OPTIONS=nofrr
 ifneq (,$(filter nofrr,$(DEB_BUILD_OPTIONS)))
