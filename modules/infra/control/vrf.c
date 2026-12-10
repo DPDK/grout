@@ -227,6 +227,7 @@ static int iface_vrf_init(struct iface *iface, const void *api_info) {
 	struct iface_info_vrf *vrf = iface_info_vrf(iface);
 	const struct gr_iface_info_vrf *info = api_info;
 	unsigned af;
+	int err;
 
 	// VRF's vrf_id is its own iface_id (VRF identifier)
 	iface->vrf_id = iface->id;
@@ -256,6 +257,8 @@ static int iface_vrf_init(struct iface *iface, const void *api_info) {
 	return 0;
 
 fib_fail:
+	// a successful netlink request sets errno to 0
+	err = errno;
 	// Only fini AFs that completed init; the failing one cleans up itself.
 	for (unsigned i = 0; i < af; i++) {
 		if (fib_ops[i] == NULL)
@@ -263,6 +266,8 @@ fib_fail:
 		fib_ops[i]->fini(iface);
 	}
 	netlink_vrf_del(iface);
+	iface_loopback_destroy(iface);
+	return errno_set(err);
 netlink_fail:
 	iface_loopback_destroy(iface);
 	return -errno;
