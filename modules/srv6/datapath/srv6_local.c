@@ -9,6 +9,7 @@
 #include "nexthop.h"
 #include "srv6.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 
 //
@@ -68,7 +69,7 @@ static int walk_ext_headers(struct rte_mbuf *m, struct ip6_info *ip6_info, bool 
 		ext = rte_pktmbuf_mtod_offset(m, uint8_t *, ip6_info->ext_offset);
 		next_proto = rte_ipv6_get_next_ext(ext, ip6_info->proto, &ext_len);
 		// is_ipv6_ext already checked current proto is a valid IPv6 extension
-		assert(next_proto >= 0 && next_proto < 256);
+		gr_hot_assert(next_proto >= 0 && next_proto < 256);
 		ip6_info->ext_offset += ext_len;
 
 		if (stop_sr && ip6_info->proto == IPPROTO_ROUTING) {
@@ -115,7 +116,7 @@ static int ip6_parse_to_srh(struct rte_mbuf *m, struct ip6_info *ip6_info) {
 	struct rte_ipv6_hdr *ip6;
 
 	// already checked by ip6_input_process
-	assert(rte_pktmbuf_data_len(m) >= sizeof(struct rte_ipv6_hdr));
+	gr_hot_assert(rte_pktmbuf_data_len(m) >= sizeof(struct rte_ipv6_hdr));
 	ip6 = rte_pktmbuf_mtod(m, struct rte_ipv6_hdr *);
 	ip6_info->ip6_hdr = ip6;
 
@@ -246,7 +247,7 @@ static int process_upper_layer(struct rte_mbuf *m, struct ip6_info *ip6_info) {
 		// Optionally send ICMP Parameter Problem, Code 4, pointer = ip6_info->ext_offsets
 		return NOT_ALLOWED_UPPER;
 
-	assert(ip6_info->ip6_hdr != NULL);
+	gr_hot_assert(ip6_info->ip6_hdr != NULL);
 	return IP6_LOCAL;
 }
 
@@ -344,7 +345,7 @@ static inline bool csid_shift(struct rte_ipv6_addr *da, uint8_t block_bits, uint
 	uint8_t arg_off = block_end + csid_len;
 	uint8_t arg = 0;
 
-	assert(arg_off <= ARRAY_DIM(da->a));
+	gr_hot_assert(arg_off <= ARRAY_DIM(da->a));
 
 	for (uint8_t i = arg_off; i < ARRAY_DIM(da->a); i++)
 		arg |= da->a[i];

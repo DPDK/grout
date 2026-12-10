@@ -7,6 +7,8 @@
 #include "mbuf.h"
 #include "trace.h"
 
+#include <gr_assert.h>
+
 #include <rte_icmp.h>
 
 enum {
@@ -80,7 +82,7 @@ icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 		case RTE_ICMP_TYPE_ECHO_REQUEST:
 			// Interfaces that ignore pings must not spend any echo token.
 			iface = mbuf_data(mbuf)->iface;
-			assert(iface != NULL);
+			gr_hot_assert(iface != NULL);
 			if (iface->flags & GR_IFACE_F_PING_IGNORE) {
 				edge = IGNORED;
 				goto next;

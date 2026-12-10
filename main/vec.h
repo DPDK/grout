@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <gr_assert.h>
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -29,7 +31,10 @@ static inline struct __vec_hdr *__vec_hdr(const void *v) {
 
 	struct __vec_hdr *hdr = ((struct __vec_hdr *)v) - 1;
 #ifndef NDEBUG
-	assert(hdr->magic == __VEC_MAGIC);
+	// __vec_hdr() is reached from vec_len()/vec_foreach(), used on the per-packet datapath
+	// (e.g. address lookups), unlike the other asserts in this file which only guard
+	// control-plane vector mutations.
+	gr_hot_assert(hdr->magic == __VEC_MAGIC);
 #endif
 	return hdr;
 }

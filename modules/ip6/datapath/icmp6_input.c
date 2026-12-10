@@ -9,6 +9,8 @@
 #include "mbuf.h"
 #include "trace.h"
 
+#include <gr_assert.h>
+
 enum {
 	ICMP6_OUTPUT = 0,
 	NEIGH_SOLICIT,
@@ -77,7 +79,7 @@ icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		case ICMP6_TYPE_ECHO_REQUEST:
 			// Interfaces that ignore pings must not spend any echo token.
 			iface = mbuf_data(mbuf)->iface;
-			assert(iface != NULL);
+			gr_hot_assert(iface != NULL);
 			if (iface->flags & GR_IFACE_F_PING_IGNORE) {
 				next = IGNORED;
 				goto next;

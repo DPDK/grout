@@ -6,6 +6,7 @@
 #include "l2.h"
 #include "mbuf.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 
 enum edges {
@@ -56,7 +57,7 @@ static uint16_t bridge_flood_process(
 			gr_mbuf_trace_add(m, node, 0);
 
 		iface = mbuf_data(m)->iface;
-		assert(iface != NULL);
+		gr_hot_assert(iface != NULL);
 
 		br = iface_from_id(iface->domain_id);
 		if (br == NULL || br->type != GR_IFACE_TYPE_BRIDGE)

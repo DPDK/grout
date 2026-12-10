@@ -11,6 +11,7 @@
 #include "vec.h"
 #include "vrf.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 
 #include <rte_ethdev.h>
@@ -493,7 +494,7 @@ int iface_get_eth_addr(const struct iface *iface, struct rte_ether_addr *mac) {
 		return errno_set(EINVAL);
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_hot_assert(type != NULL);
 	if (type->get_eth_addr == NULL)
 		return errno_set(EOPNOTSUPP);
 
