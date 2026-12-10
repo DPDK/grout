@@ -51,6 +51,11 @@ static inline uint32_t fib6_get_max_routes(const struct iface *vrf) {
 	return iface_info_vrf(vrf)->ipv6.max_routes;
 }
 
+// A PCTRIE FIB has no tbl8 and takes its RIB nodes when routes need them.
+static inline bool fib6_has_limit(void) {
+	return strcmp(gr_config.fib6_algorithm, "PCTRIE") != 0;
+}
+
 static inline uint32_t fib6_get_num_tbl8(const struct iface *vrf) {
 	return iface_info_vrf(vrf)->ipv6.num_tbl8;
 }
@@ -139,10 +144,14 @@ static int fib6_init(struct iface *vrf) {
 	struct gr_iface_info_vrf_fib *conf = &iface_info_vrf(vrf)->ipv6;
 	struct rte_fib6 *fib;
 
-	if (!conf->max_routes)
-		conf->max_routes = max_routes_default;
-	if (!conf->num_tbl8)
-		conf->num_tbl8 = fib6_auto_tbl8(conf->max_routes);
+	if (fib6_has_limit()) {
+		if (!conf->max_routes)
+			conf->max_routes = max_routes_default;
+		if (!conf->num_tbl8)
+			conf->num_tbl8 = fib6_auto_tbl8(conf->max_routes);
+	} else if (conf->max_routes || conf->num_tbl8) {
+		return errno_set(ENOTSUP);
+	}
 
 	LOG(INFO,
 	    "creating IPv6 FIB for VRF %s(%u) algorithm=%s max_routes=%u num_tbl8=%u",
@@ -948,6 +957,8 @@ static int fib6_reconfig(struct iface *vrf) {
 	struct gr_iface_info_vrf_fib *conf = &iface_info_vrf(vrf)->ipv6;
 	struct rte_fib6 *old_fib, *new_fib;
 
+	if (!fib6_has_limit())
+		return errno_set(ENOTSUP);
 	if (!conf->max_routes)
 		conf->max_routes = max_routes_default;
 	if (!conf->num_tbl8)
@@ -984,9 +995,9 @@ static struct api_out fib6_info_list(const void *request, struct api_ctx *ctx) {
 
 	if (req->vrf_id == GR_VRF_ID_UNDEF) {
 		info.vrf_id = GR_VRF_ID_UNDEF;
-		info.max_routes = max_routes_default;
+		info.max_routes = fib6_has_limit() ? max_routes_default : 0;
 		info.used_routes = 0;
-		info.num_tbl8 = fib6_auto_tbl8(max_routes_default);
+		info.num_tbl8 = fib6_has_limit() ? fib6_auto_tbl8(max_routes_default) : 0;
 		info.used_tbl8 = 0;
 		api_send(ctx, sizeof(info), &info);
 	}
@@ -1087,6 +1098,8 @@ static struct api_out fib6_default_set(const void *request, struct api_ctx *) {
 
 	if (req->max_routes == 0)
 		return api_out(0, 0, NULL);
+	if (!fib6_has_limit())
+		return api_out(ENOTSUP, 0, NULL);
 
 	if (req->max_routes != max_routes_default) {
 		LOG(INFO, "IPv6 default max_routes %u -> %u", max_routes_default, req->max_routes);

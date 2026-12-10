@@ -121,14 +121,17 @@ static int route6_config_show(struct gr_api_client *c, uint16_t vrf_id, struct g
 			gr_table_cell(table, 0, "%s", iface_name_from_id(c, info->vrf_id));
 		}
 		gr_table_cell(table, 1, "%s", gr_af_name(GR_AF_IP6));
-		gr_table_cell(
-			table,
-			2,
-			"%u/%u (%.1f%%)",
-			info->used_routes,
-			info->max_routes,
-			info->max_routes ? 100.0 * info->used_routes / info->max_routes : 0
-		);
+		if (info->max_routes == 0)
+			gr_table_cell(table, 2, "%u", info->used_routes);
+		else
+			gr_table_cell(
+				table,
+				2,
+				"%u/%u (%.1f%%)",
+				info->used_routes,
+				info->max_routes,
+				100.0 * info->used_routes / info->max_routes
+			);
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		gr_table_cell(
 			table,
