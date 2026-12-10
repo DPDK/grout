@@ -35,3 +35,9 @@ option(
   'dpdk_cpu', type: 'string', value: 'auto',
   description: 'Value of DPDK cpu_instruction_set when compiled as a subproject.',
 )
+
+option(
+  'asserts', type: 'combo', choices: ['disabled', 'enabled'], value: 'enabled',
+  description: 'Assertion level compiled in: disabled = none, enabled = gr_assert(). ' +
+    'NDEBUG has no effect, release builds keep assertions unless disabled here.',
+)

@@ -5,6 +5,7 @@ BUILDDIR ?= build
 BUILDTYPE ?= debugoptimized
 SANITIZE ?= none
 COVERAGE ?= false
+ASSERTS ?= enabled
 FRR ?= $(shell sed -En "s/.*'frr_version'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
 DPDK ?= $(shell sed -En "s/.*'dpdk_version'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
 DPDK_CPU ?= $(shell sed -En "s/.*'dpdk_cpu'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
@@ -133,6 +134,7 @@ install: $(BUILDDIR)/build.ninja
 
 meson_opts = --buildtype=$(BUILDTYPE) --werror --warnlevel=2
 meson_opts += -Db_sanitize=$(SANITIZE) -Db_coverage=$(COVERAGE)
+meson_opts += -Dasserts=$(ASSERTS)
 meson_opts += -Dfrr_version=$(FRR)
 meson_opts += -Ddpdk_version=$(DPDK)
 meson_opts += -Ddpdk_cpu=$(DPDK_CPU)

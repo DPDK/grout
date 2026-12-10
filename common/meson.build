@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 Robin Jarry
 
-common_src = files(
+# gr_assert_fail() is only referenced when assertions are compiled in. Leaving
+# assert.c out otherwise also avoids running its backtrace() constructor for
+# nothing. Reused by the unit test targets in ../meson.build.
+assert_src = asserts == 'disabled' ? [] : files('assert.c')
+
+common_src = assert_src + files(
   'printf.c',
   'string.c',
 )
@@ -22,3 +27,10 @@ tests += [
     'link_args': [],
   },
 ]
+
+if asserts != 'disabled'
+  tests += {
+    'sources': files('assert_test.c') + assert_src,
+    'link_args': [],
+  }
+endif
