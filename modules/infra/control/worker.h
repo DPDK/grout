@@ -31,6 +31,7 @@ struct queue_map {
 struct node_stats {
 	rte_node_t node_id;
 	rte_node_t parent_id;
+	char name[RTE_NODE_NAMESIZE];
 	uint16_t topo_order;
 	uint8_t nb_xstats;
 	uint64_t packets;
