@@ -494,7 +494,7 @@ int iface_get_eth_addr(const struct iface *iface, struct rte_ether_addr *mac) {
 		return errno_set(EINVAL);
 
 	type = iface_type_get(iface->type);
-	gr_assert(type != NULL);
+	gr_debug_assert(type != NULL);
 	if (type->get_eth_addr == NULL)
 		return errno_set(EOPNOTSUPP);
 

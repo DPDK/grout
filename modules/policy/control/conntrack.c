@@ -89,7 +89,7 @@ static inline tcp_flagstate_t tcp_flagstate(uint8_t tcp_flags) {
 		| ((tcp_flags & RTE_TCP_ACK_FLAG /*0x10*/) >> 2);
 	s = (0x02430140 >> (tcp_flags << 2)) & 0xF;
 
-	gr_assert(s < TCP_FS_COUNT);
+	gr_debug_assert(s < TCP_FS_COUNT);
 
 	return s;
 }

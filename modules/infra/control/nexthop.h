@@ -39,7 +39,7 @@ static_assert(sizeof(struct nexthop) <= (RTE_CACHE_LINE_MIN_SIZE * 2));
 #define GR_NH_TYPE_INFO(type_id, type_name, fields)                                                \
 	struct type_name fields __attribute__((__may_alias__, aligned(alignof(void *))));          \
 	static inline struct type_name *type_name(const struct nexthop *nh) {                      \
-		gr_assert(nh->type == type_id);                                                    \
+		gr_debug_assert(nh->type == type_id);                                              \
 		return (struct type_name *)&nh->info;                                              \
 	}                                                                                          \
 	static_assert(sizeof(struct type_name) <= MEMBER_SIZE(struct nexthop, info))

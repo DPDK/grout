@@ -35,7 +35,7 @@ ip_hold_process(struct rte_graph *graph, struct rte_node *node, void **objs, uin
 		ops = nexthop_af_ops_from_nh(nh);
 		if (ops == NULL)
 			ops = nexthop_af_ops_from_mbuf(mbuf);
-		gr_assert(ops != NULL);
+		gr_debug_assert(ops != NULL);
 		control_output_set_cb(mbuf, ops->resolve, 0);
 		edge = CONTROL;
 next:

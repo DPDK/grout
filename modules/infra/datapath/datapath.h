@@ -39,7 +39,7 @@ static inline uint16_t rate_limit_grant_bucket(
 	uint64_t elapsed, add;
 	uint16_t granted;
 
-	gr_assert(ctx != NULL);
+	gr_debug_assert(ctx != NULL);
 
 	if (max_rate == 0)
 		return nb_pkts;
@@ -71,13 +71,13 @@ static inline uint16_t rate_limit_grant(
 ) {
 	const uint16_t max_rate = graph_conf.rates[id];
 
-	gr_assert(id < GR_RATE_LIMIT_COUNT);
+	gr_debug_assert(id < GR_RATE_LIMIT_COUNT);
 
 	// Keep the buckets untouched when the class is not limited.
 	if (max_rate == 0)
 		return nb_pkts;
 
-	gr_assert(rte_lcore_id() < RTE_MAX_LCORE);
+	gr_debug_assert(rte_lcore_id() < RTE_MAX_LCORE);
 
 	return rate_limit_grant_bucket(
 		&rate_limits->lcores[rte_lcore_id()].buckets[id], max_rate, nb_pkts, now, hz
