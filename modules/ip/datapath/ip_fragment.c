@@ -64,7 +64,7 @@ ip_fragment_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		}
 
 		iface = mbuf_data(mbuf)->iface;
-		gr_assert(iface != NULL);
+		gr_debug_assert(iface != NULL);
 
 		ip_hdr_len = rte_ipv4_hdr_len(ip);
 		data_len = rte_be_to_cpu_16(ip->total_length) - ip_hdr_len;
@@ -78,7 +78,7 @@ ip_fragment_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		}
 
 		num_frags = (data_len + frag_size - 1) / frag_size;
-		gr_assert(num_frags > 1);
+		gr_debug_assert(num_frags > 1);
 		if (num_frags > MAX_FRAGMENTS) {
 			edge = TOO_MANY_FRAGMENTS;
 			num_frags = 1;

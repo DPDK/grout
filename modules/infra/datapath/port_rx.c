@@ -60,8 +60,8 @@ void rx_burst_histogram_reset(void) {
 }
 
 static inline void rx_burst_histogram_inc(uint16_t port_id, uint16_t n_pkts) {
-	gr_assert(port_id < RTE_MAX_ETHPORTS);
-	gr_assert(n_pkts <= RTE_GRAPH_BURST_SIZE);
+	gr_debug_assert(port_id < RTE_MAX_ETHPORTS);
+	gr_debug_assert(n_pkts <= RTE_GRAPH_BURST_SIZE);
 	histogram->lcores[rte_lcore_id()].ports[port_id].bursts[n_pkts]++;
 }
 

@@ -35,8 +35,8 @@ int control_queue_push(control_queue_cb_t cb, void *obj, uintptr_t priv) {
 	};
 	int ret;
 
-	gr_assert(cb != NULL);
-	gr_assert(obj != NULL);
+	gr_debug_assert(cb != NULL);
+	gr_debug_assert(obj != NULL);
 
 	ret = rte_ring_enqueue_elem(ctrlq_ring, &item, sizeof(item));
 	if (ret == 0)

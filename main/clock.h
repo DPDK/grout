@@ -42,7 +42,7 @@ static inline void clock_set_trusted(bool trusted) {
 // Otherwise, falls back to gr_clock_ns().
 static inline gr_clock_ns_t clock_ns(void) {
 	if (likely(clock_trusted)) {
-		gr_assert(clock_snapshot_ns > 0);
+		gr_debug_assert(clock_snapshot_ns > 0);
 		return clock_snapshot_ns;
 	}
 	return gr_clock_ns();
@@ -59,7 +59,7 @@ static inline gr_clock_ns_t clock_ns(void) {
 // Otherwise, falls back to gr_wallclock_ns().
 static inline gr_wallclock_ns_t wallclock_ns(void) {
 	if (likely(clock_trusted)) {
-		gr_assert(wallclock_snapshot_ns > 0);
+		gr_debug_assert(wallclock_snapshot_ns > 0);
 		return wallclock_snapshot_ns;
 	}
 	return gr_wallclock_ns();
