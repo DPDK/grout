@@ -12,6 +12,7 @@
 
 #include <rte_common.h>
 #include <rte_hash.h>
+#include <rte_hash_crc.h>
 
 LOG_TYPE("fdb");
 
@@ -23,6 +24,16 @@ struct fdb_key {
 } __rte_aligned(16);
 
 static_assert(sizeof(struct fdb_key) == 2 * sizeof(uint64_t));
+
+// rte_hash_crc() handles any length and alignment. Keys are always 16 bytes
+// and at least 8 bytes aligned (including the internal key store copies).
+// Datapath functions call it inline with a zero init_val (the table default)
+// and use the *_with_hash rte_hash variants.
+static __rte_always_inline uint32_t
+fdb_key_hash(const void *key, uint32_t /*key_len*/, uint32_t init_val) {
+	const uint64_t *k = key;
+	return rte_hash_crc_8byte(k[1], rte_hash_crc_8byte(k[0], init_val));
+}
 
 static unsigned fdb_max_entries;
 static struct rte_hash *fdb_hash;
@@ -51,6 +62,7 @@ static int fdb_reconfig(unsigned max_entries) {
 		.name = name,
 		.socket_id = SOCKET_ID_ANY,
 		.key_len = sizeof(struct fdb_key),
+		.hash_func = fdb_key_hash,
 		.entries = max_entries,
 		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
 			| RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD,
@@ -108,9 +120,10 @@ static int fdb_reconfig(unsigned max_entries) {
 const struct fdb_entry *
 fdb_lookup(uint16_t bridge_id, const struct rte_ether_addr *mac, uint16_t vlan_id) {
 	const struct fdb_key key = fdb_key(bridge_id, vlan_id, mac);
+	const hash_sig_t sig = fdb_key_hash(&key, sizeof(key), 0);
 	const struct fdb_entry *fdb;
 
-	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&fdb) < 0)
+	if (rte_hash_lookup_with_hash_data(fdb_hash, &key, sig, (void **)&fdb) < 0)
 		return errno_set_null(ENOENT);
 
 	return fdb;
@@ -125,10 +138,11 @@ void fdb_learn(
 	const struct l3_addr *vtep
 ) {
 	const struct fdb_key key = fdb_key(bridge_id, vlan_id, mac);
+	const hash_sig_t sig = fdb_key_hash(&key, sizeof(key), 0);
 	gr_clock_ns_t now = clock_ns();
 	struct fdb_entry *fdb;
 
-	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&fdb) < 0) {
+	if (rte_hash_lookup_with_hash_data(fdb_hash, &key, sig, (void **)&fdb) < 0) {
 		if (rte_mempool_get(fdb_pool, (void **)&fdb) < 0)
 			return; // pool exhausted
 
@@ -141,7 +155,7 @@ void fdb_learn(
 		fdb->vtep = *vtep;
 		fdb->last_seen = now;
 
-		if (rte_hash_add_key_data(fdb_hash, &key, fdb) < 0) {
+		if (rte_hash_add_key_with_hash_data(fdb_hash, &key, sig, fdb) < 0) {
 			// no space left in hash
 			rte_mempool_put(fdb_pool, fdb);
 			return;
