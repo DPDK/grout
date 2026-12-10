@@ -1,0 +1,536 @@
+From 0f731e6b134e7edaf5c03ef0c760e8aa8df76f0d Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Thu, 10 Dec 2026 14:33:20 +0100
+Subject: [PATCH dpdk 06/10] fib: grow the path-compressed trie pool on demand
+
+A pool took all its memory when it was created, so its size had to be
+guessed for the largest routing table it could ever hold.
+
+Take the memory by chunks of 64 KB when nodes are needed, up to the
+limit of the pool, or without limit when max_size is 0. The limit only
+bounds the memory: an add beyond it fails with -ENOSPC as before, and an
+add whose chunk cannot be taken from the system fails with -ENOMEM. An
+update now waits for the readers only when no chunk can be taken. A FIB
+without configuration now gets a private pool with no limit and the
+default root, and test-fib no longer guesses a size.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test-fib/main.c               |  13 +---
+ app/test/test_fib_pctrie.c        | 102 +++++++++++++++++++++++++++---
+ doc/guides/prog_guide/fib_lib.rst |  18 ++++--
+ lib/fib/pctrie.c                  |  71 +++++++++++----------
+ lib/fib/pctrie.h                  |   5 +-
+ lib/fib/rte_fib_pctrie.h          |  10 +--
+ lib/fib/rte_fib_pool.h            |   8 +--
+ 7 files changed, 159 insertions(+), 68 deletions(-)
+
+diff --git a/app/test-fib/main.c b/app/test-fib/main.c
+index db0e5af459..7ae2bea31e 100644
+--- a/app/test-fib/main.c
++++ b/app/test-fib/main.c
+@@ -49,8 +49,6 @@
+ #define FIB_V6_TRIE_TYPE	(1 << 4)
+ #define FIB_PCTRIE_TYPE		(1 << 5)
+ #define FIB_TYPE_MASK		(FIB_RIB_TYPE|FIB_V4_DIR_TYPE|FIB_V6_TRIE_TYPE|FIB_PCTRIE_TYPE)
+-/* default memory of the pctrie nodes per route */
+-#define PCTRIE_BYTES_PER_ROUTE	4096
+ #define SHUFFLE_FLAG		(1 << 7)
+ #define DRY_RUN_FLAG		(1 << 8)
+ 
+@@ -166,13 +164,8 @@ get_fib_type(void)
+ static void
+ get_pctrie_conf(struct rte_fib_pctrie_conf *pctrie_conf)
+ {
+-	size_t max_size = (size_t)config.pctrie_mb << 20;
+-
+-	if (max_size == 0)
+-		max_size = RTE_MAX((size_t)RTE_FIB_PCTRIE_MIN_SIZE,
+-			(size_t)config.nb_routes * PCTRIE_BYTES_PER_ROUTE);
+ 	*pctrie_conf = (struct rte_fib_pctrie_conf){
+-		.max_size = max_size,
++		.max_size = (size_t)config.pctrie_mb << 20,
+ 		.root_bits = config.root_bits,
+ 	};
+ }
+@@ -652,8 +645,8 @@ print_usage(void)
+ 		"[-g <number of tbl8's for dir24_8 or trie FIBs>]\n"
+ 		"[-k <root bits for pctrie FIBs: 8/16/24 "
+ 		"(default 24)>]\n"
+-		"[-p <memory of the pctrie nodes in MB "
+-		"(default 4 KB per route)>]\n"
++		"[-p <most memory of the pctrie nodes in MB "
++		"(default no limit)>]\n"
+ 		"[-w <path to the file to dump routing table>]\n"
+ 		"[-u <path to the file to dump ip's for lookup>]\n"
+ 		"[-v <type of lookup function:"
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+index 292c3c4c5f..6ab00d50b3 100644
+--- a/app/test/test_fib_pctrie.c
++++ b/app/test/test_fib_pctrie.c
+@@ -328,11 +328,6 @@ test_invalid(void)
+ 	uint8_t k[KEY_MAX] = {10};
+ 	struct tfib f;
+ 
+-	conf.pctrie.conf = NULL;
+-	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+-		"FIB created without a configuration");
+-	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+-	conf.pctrie.conf = &pconf;
+ 	pconf.max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1;
+ 	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+ 		"FIB created with too small a pool");
+@@ -715,8 +710,9 @@ random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
+ 	struct tfib f;
+ 
+ 	gen_routes(routes, n, v6 ? 16 : 4);
+-	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, root_bits, POOL_SIZE,
+-		DEF_NH), "FIB create failed");
++	/* a private pool with no limit: it grows during the operations */
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, root_bits, 0, DEF_NH),
++		"FIB create failed");
+ 
+ 	for (op = 0; op < ops; op++) {
+ 		struct route *r = &routes[rnd() % n];
+@@ -1417,9 +1413,8 @@ test_pool_invalid(void)
+ 	TEST_ASSERT_EQUAL(rte_fib_pool_get_stats(pool, NULL), -EINVAL,
+ 		"stats to nowhere");
+ 	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
+-	TEST_ASSERT(st.size > POOL_SIZE - 64 * 1024 && st.size <= POOL_SIZE,
+-		"pool of %zu bytes for %u asked", st.size, POOL_SIZE);
+-	TEST_ASSERT_EQUAL(st.max_size, st.size, "fixed pool has room to grow");
++	TEST_ASSERT_EQUAL(st.size, 0, "memory taken before any node is needed");
++	TEST_ASSERT_EQUAL(st.max_size, POOL_SIZE, "limit of %zu bytes", st.max_size);
+ 	TEST_ASSERT_SUCCESS(pool_expect(pool, 0, 0, false), "new pool");
+ 
+ 	/* a shared pool has its own size */
+@@ -1439,6 +1434,91 @@ test_pool_invalid(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/*
++ * Without a configuration, a FIB gets a private pool with no limit and the
++ * default root.
++ */
++static int
++test_defaults(void)
++{
++	const struct route r4 = route("0a000101", 32, 1);
++	const struct route r6 = route("20010db8000000000000000000000001", 128, 2);
++	struct tfib f4, f6;
++
++	TEST_ASSERT_SUCCESS(tfib_create_conf(&f4, "pctrie_def4", false, NULL, DEF_NH),
++		"FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_create_conf(&f6, "pctrie_def6", true, NULL, DEF_NH),
++		"FIB6 create failed");
++	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f4.dp)->root_bits, 24, "IPv4 root");
++	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f6.dp)->root_bits, 24, "IPv6 root");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f4, &r4), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, &r6), "add failed");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f4, r4.k), 1, "IPv4 lookup");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f6, r6.k), 2, "IPv6 lookup");
++	tfib_free(&f4);
++	tfib_free(&f6);
++	return TEST_SUCCESS;
++}
++
++/*
++ * A pool takes memory chunk by chunk when nodes are needed, and without a
++ * limit an add never runs out of nodes. Deletes keep the memory.
++ */
++static int
++test_pool_grow(void)
++{
++	struct rte_fib_pool_conf pconf = {
++		.type = RTE_FIB_POOL_PCTRIE,
++		.max_size = 0,
++	};
++	struct rte_fib_pool_stats st;
++	struct rte_fib_pool *pool;
++	uint8_t k[KEY_MAX];
++	size_t size = 0;
++	unsigned int i, grew = 0;
++	struct tfib f;
++
++	pool = rte_fib_pool_create(__func__, SOCKET_ID_ANY, &pconf);
++	TEST_ASSERT_NOT_NULL(pool, "pool create failed");
++	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
++	TEST_ASSERT(st.size == 0 && st.max_size == 0, "new pool of %zu bytes, "
++		"limit %zu", st.size, st.max_size);
++	TEST_ASSERT_SUCCESS(tfib_create_shared(&f, __func__, true, 16, pool),
++		"FIB create failed");
++
++	/* lone /128 in distinct root slots, one skip each */
++	key(k, "20010db8000000000000000000000001");
++	for (i = 0; i < 20000; i++) {
++		k[0] = 0x20 + i / 256;
++		k[1] = i % 256;
++		TEST_ASSERT_SUCCESS(tfib_add(&f, k, 128, 1), "add %u refused", i);
++		TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
++		TEST_ASSERT(st.size >= size && st.size % RTE_RIB_CHUNK_SIZE == 0,
++			"pool of %zu bytes after %zu", st.size, size);
++		grew += st.size > size;
++		size = st.size;
++	}
++	TEST_ASSERT_EQUAL(st.used, 20000 * sizeof(struct pctrie_skip),
++		"%zu bytes used", st.used);
++	TEST_ASSERT(grew > 10, "the pool grew %u times only", grew);
++	/* the deletes of these skips need no skip: at most one chunk per kind spare */
++	TEST_ASSERT(st.size <= 2 * st.used + 2 * RTE_RIB_CHUNK_SIZE,
++		"pool of %zu bytes for %zu used", st.size, st.used);
++	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
++
++	for (i = 0; i < 20000; i++) {
++		k[0] = 0x20 + i / 256;
++		k[1] = i % 256;
++		TEST_ASSERT_SUCCESS(tfib_del(&f, k, 128), "delete failed");
++	}
++	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
++	TEST_ASSERT(st.used == 0 && st.size == size, "%zu bytes used, pool of %zu",
++		st.used, st.size);
++	tfib_free(&f);
++	rte_fib_pool_free(pool);
++	return TEST_SUCCESS;
++}
++
+ /*
+  * An IPv4 and an IPv6 FIB share a pool: it counts the nodes of both, a freed
+  * FIB gives its nodes back, and the pool lives until its last FIB is freed.
+@@ -1907,7 +1987,9 @@ static struct unit_test_suite fib_pctrie_tests = {
+ 		TEST_CASE(test_rcu_sync),
+ 		TEST_CASE(test_rcu_pool_exhausted),
+ 		TEST_CASE(test_rcu_reader),
++		TEST_CASE(test_defaults),
+ 		TEST_CASE(test_pool_invalid),
++		TEST_CASE(test_pool_grow),
+ 		TEST_CASE(test_shared_pool),
+ 		TEST_CASE(test_shared_pool_full),
+ 		TEST_CASE(test_shared_pool_rcu),
+diff --git a/doc/guides/prog_guide/fib_lib.rst b/doc/guides/prog_guide/fib_lib.rst
+index 27f67e2596..6f2dd6dcd3 100644
+--- a/doc/guides/prog_guide/fib_lib.rst
++++ b/doc/guides/prog_guide/fib_lib.rst
+@@ -157,11 +157,12 @@ A host route below a covering route costs one skip
+ instead of a chain of 256-entry groups.
+ 
+ The configuration is given by ``pctrie.conf`` in ``rte_fib_conf``
+-or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``:
++or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``,
++or NULL for the defaults:
+ 
+ ``max_size``
+-   The memory of the nodes in bytes, taken when the FIB is created,
+-   for a pool private to the FIB. It must be 0 with a shared pool.
++   The most memory of the nodes in bytes, for a pool private to the FIB,
++   or 0 for no limit. It must be 0 with a shared pool.
+ 
+ ``flags``
+    No flag is defined yet: it must be 0.
+@@ -175,6 +176,7 @@ or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``:
+    A pool of type ``RTE_FIB_POOL_PCTRIE`` shared with other FIBs,
+    or NULL for a private pool.
+ 
++A pool takes memory by chunks when nodes are needed, up to its limit if any.
+ A pool of type ``RTE_FIB_POOL_PCTRIE`` created by ``rte_fib_pool_create()``
+ can be shared by any number of IPv4 and IPv6 FIBs.
+ It lives until it is released by ``rte_fib_pool_free()``
+@@ -186,10 +188,12 @@ that create, change or free the FIBs sharing a pool,
+ and the calls on the pool itself.
+ A FIB that is freed gives its nodes back to the pool at once.
+ 
+-An add that needs nodes fails with ``-ENOSPC`` and leaves the FIB unchanged
++An add that needs nodes leaves the FIB unchanged
+ when the pool cannot keep free the nodes of the largest add,
+ 2 groups and 3 skips, besides those kept for the deletes,
+ even if the add would take fewer.
++It fails with ``-ENOSPC`` when the pool is at its limit,
++or with ``-ENOMEM`` when the memory of a chunk cannot be taken.
+ Next hop changes and adds that need no node never fail.
+ The nodes that the deletes of all the FIBs of a pool may need are kept aside,
+ so deletes never fail.
+@@ -198,8 +202,10 @@ With an RCU QSBR variable attached by ``rte_fib_rcu_qsbr_add()``
+ or ``rte_fib6_rcu_qsbr_add()``, the nodes removed by an update wait
+ in a deferred free list of the RCU library until the readers report
+ a quiescent state, and are never dropped.
+-When a node is needed and every free node of the pool still waits
+-for the readers, the update blocks until they report a quiescent state.
++When a node is needed, the pool cannot take a chunk
++(it is at its limit, or the memory cannot be taken)
++and every free node of the pool still waits for the readers,
++the update blocks until they report a quiescent state.
+ The ``dq_size``, ``reclaim_thd`` and ``reclaim_max`` fields are not used.
+ An update may wait for the readers, whatever the RCU mode:
+ the thread that updates a FIB must not be an online reader
+diff --git a/lib/fib/pctrie.c b/lib/fib/pctrie.c
+index ae537fee69..ec268b851a 100644
+--- a/lib/fib/pctrie.c
++++ b/lib/fib/pctrie.c
+@@ -111,11 +111,14 @@ pool_take(struct rte_fib_pool *p, unsigned int k)
+ 	return n;
+ }
+ 
+-/* Cut the next chunk not cut yet into free nodes of kind k. */
+-static bool
++/*
++ * Take a chunk from the system and cut it into free nodes of kind k.
++ * Returns -ENOSPC at the limit of the pool, -ENOMEM without memory.
++ */
++static int
+ pool_carve(struct rte_fib_pool *p, unsigned int k)
+ {
+-	return rte_rib_chunks_carve(&p->chunks, k) == 0;
++	return rte_rib_chunks_carve(&p->chunks, k);
+ }
+ 
+ /* A node removed from a table has waited long enough: it is free again. */
+@@ -159,28 +162,31 @@ pool_has(const struct rte_fib_pool *p, const uint32_t need[PCTRIE_KINDS],
+  * Make sure that need[k] nodes of each kind k can be taken at once, and that
+  * the pool owns skips_kept skips that are free or waiting for the lookups.
+  * The nodes removed from any table of the pool count.
++ * Returns -ENOSPC when the pool is at its limit, -ENOMEM without memory.
+  */
+-static bool
++static int
+ pool_reserve(struct pctrie_tbl *t, const uint32_t need[PCTRIE_KINDS],
+ 	     uint64_t skips_kept)
+ {
+ 	struct rte_fib_pool *p = t->pool;
++	int ret = 0;
+ 
+ 	if (pool_has(p, need, skips_kept))
+-		return true;
++		return 0;
+ 	rte_rcu_qsbr_list_reclaim(&p->wait);
+ 	while (!pool_has(p, need, skips_kept)) {
+-		if (!pool_carve(p, pool_free(p, PCTRIE_K_GROUP) < need[PCTRIE_K_GROUP] ?
+-				PCTRIE_K_GROUP : PCTRIE_K_SKIP))
++		ret = pool_carve(p, pool_free(p, PCTRIE_K_GROUP) <
++				 need[PCTRIE_K_GROUP] ? PCTRIE_K_GROUP : PCTRIE_K_SKIP);
++		if (ret != 0)
+ 			break;
+ 	}
+-	if (pool_has(p, need, skips_kept))
+-		return true;
++	if (ret == 0)
++		return 0;
+ 	/* Last resort: wait for the lookups that hold the removed nodes. */
+ 	if (rte_rcu_qsbr_list_count(&p->wait) == 0)
+-		return false;
++		return ret;
+ 	rte_rcu_qsbr_list_flush(&p->wait);
+-	return pool_has(p, need, skips_kept);
++	return pool_has(p, need, skips_kept) ? 0 : ret;
+ }
+ 
+ /*
+@@ -191,7 +197,7 @@ pool_reserve(struct pctrie_tbl *t, const uint32_t need[PCTRIE_KINDS],
+  * becomes a skip, two skips in a row become one. An add therefore also keeps
+  * 2 skips for each group and 1 for each skip of the tables of the pool.
+  */
+-static bool
++static int
+ add_reserve(struct pctrie_tbl *t)
+ {
+ 	static const uint32_t need[PCTRIE_KINDS] = {
+@@ -206,7 +212,7 @@ add_reserve(struct pctrie_tbl *t)
+ }
+ 
+ /* add_reserve() has kept the skips of every possible delete. */
+-static bool
++static int
+ del_reserve(struct pctrie_tbl *t)
+ {
+ 	const struct pctrie_nodes *n = t->pool->kind;
+@@ -489,6 +495,7 @@ pctrie_add(struct pctrie_tbl *t, const uint8_t *k, unsigned int len, uint64_t nh
+ 	const uint64_t leaf = LEAF(nh, len);
+ 	pctrie_slot_t *slot;
+ 	unsigned int d;
++	int ret;
+ 
+ 	if (len <= t->root_bits) {
+ 		paint_root(t, k, len, false, leaf);
+@@ -506,8 +513,9 @@ pctrie_add(struct pctrie_tbl *t, const uint8_t *k, unsigned int len, uint64_t nh
+ 			return 0;
+ 		}
+ 		if (PCTRIE_TAG(e) == PCTRIE_T_LEAF) {
+-			if (!add_reserve(t))
+-				return -ENOSPC;
++			ret = add_reserve(t);
++			if (ret != 0)
++				return ret;
+ 			publish(slot, tail_new(t->pool, k, len, d, e, leaf));
+ 			return 0;
+ 		}
+@@ -525,8 +533,9 @@ pctrie_add(struct pctrie_tbl *t, const uint8_t *k, unsigned int len, uint64_t nh
+ 			unsigned int j = skip_match(s, k, len, d);
+ 
+ 			if (j < s->len) {
+-				if (!add_reserve(t))
+-					return -ENOSPC;
++				ret = add_reserve(t);
++				if (ret != 0)
++					return ret;
+ 				skip_split(t, slot, s, k, len, d, j, leaf);
+ 				return 0;
+ 			}
+@@ -647,13 +656,15 @@ pctrie_del(struct pctrie_tbl *t, const uint8_t *k, unsigned int len,
+ 	unsigned int depth[PCTRIE_KEY_MAX + 1];
+ 	unsigned int n = 0, d;
+ 	pctrie_slot_t *slot;
++	int ret;
+ 
+ 	if (len <= t->root_bits) {
+ 		paint_root(t, k, len, true, parent);
+ 		return 0;
+ 	}
+-	if (!del_reserve(t))
+-		return -ENOSPC;
++	ret = del_reserve(t);
++	if (ret != 0)
++		return ret;
+ 
+ 	slot = &t->root[pctrie_root_index(t, k)];
+ 	d = t->root_bits;
+@@ -875,7 +886,7 @@ pctrie_pool_create(const char *name, int socket_id, size_t max_size)
+ 		offsetof(struct pctrie_node, chunk));
+ 	RTE_BUILD_BUG_ON(RTE_FIB_PCTRIE_MIN_SIZE < 2 * RTE_RIB_CHUNK_SIZE);
+ 
+-	if (max_size < RTE_FIB_PCTRIE_MIN_SIZE) {
++	if (max_size != 0 && max_size < RTE_FIB_PCTRIE_MIN_SIZE) {
+ 		rte_errno = EINVAL;
+ 		return NULL;
+ 	}
+@@ -886,14 +897,8 @@ pctrie_pool_create(const char *name, int socket_id, size_t max_size)
+ 	}
+ 	rte_rib_chunks_init(&p->chunks, socket_id, max_size / RTE_RIB_CHUNK_SIZE,
+ 		false, PCTRIE_KINDS, node_size);
+-	if (rte_rib_chunks_reserve(&p->chunks,
+-			max_size / RTE_RIB_CHUNK_SIZE) != 0) {
+-		rte_rib_chunks_fini(&p->chunks);
+-		rte_free(p);
+-		rte_errno = ENOMEM;
+-		return NULL;
+-	}
+ 	p->type = RTE_FIB_POOL_PCTRIE;
++	p->max_size = max_size;
+ 	p->refcnt = 1;
+ 	TAILQ_INIT(&p->tables);
+ 	rte_rcu_qsbr_list_init(&p->wait, NULL, wait_done, p);
+@@ -921,7 +926,7 @@ pctrie_pool_get_stats(struct rte_fib_pool *p, struct rte_fib_pool_stats *stats)
+ 		stats->waiting += p->kind[k].waiting * node_size[k];
+ 	}
+ 	stats->size = (size_t)p->chunks.live_chunks * RTE_RIB_CHUNK_SIZE;
+-	stats->max_size = (size_t)p->chunks.max_chunks * RTE_RIB_CHUNK_SIZE;
++	stats->max_size = p->max_size;
+ }
+ 
+ /*
+@@ -933,19 +938,21 @@ pctrie_create(const char *name, int socket_id,
+ 	      const struct rte_fib_pctrie_conf *conf, uint8_t key_len,
+ 	      uint64_t def_nh)
+ {
++	static const struct rte_fib_pctrie_conf defaults;
+ 	uint8_t root_bits = PCTRIE_DEFAULT_ROOT_BITS;
+ 	struct rte_fib_pool *pool;
+ 	struct pctrie_tbl *t;
+ 	uint32_t i;
+ 
+-	if (conf != NULL && conf->root_bits != 0)
++	if (conf == NULL)
++		conf = &defaults;
++	if (conf->root_bits != 0)
+ 		root_bits = conf->root_bits;
+ 	/* a shared pool has its own size */
+-	if (conf == NULL || conf->flags != 0 ||
+-			(conf->pool != NULL && (conf->max_size != 0 ||
++	if ((conf->pool != NULL && (conf->max_size != 0 ||
+ 			conf->pool->type != RTE_FIB_POOL_PCTRIE)) ||
+ 			(root_bits != 8 && root_bits != 16 && root_bits != 24) ||
+-			def_nh > PCTRIE_MAX_NH) {
++			conf->flags != 0 || def_nh > PCTRIE_MAX_NH) {
+ 		rte_errno = EINVAL;
+ 		return NULL;
+ 	}
+diff --git a/lib/fib/pctrie.h b/lib/fib/pctrie.h
+index d42694705c..832097f32a 100644
+--- a/lib/fib/pctrie.h
++++ b/lib/fib/pctrie.h
+@@ -117,8 +117,8 @@ struct pctrie_tbl;
+ 
+ /*
+  * Pool of type RTE_FIB_POOL_PCTRIE: nodes of the tables of one or more FIBs,
+- * cut in chunks that each hold one kind of node. The caller serializes the
+- * updates of all these tables.
++ * cut in chunks taken when nodes are needed. The caller serializes the updates
++ * of all these tables.
+  */
+ struct rte_fib_pool {
+ 	enum rte_fib_pool_type type;
+@@ -127,6 +127,7 @@ struct rte_fib_pool {
+ 	struct rte_rcu_qsbr *v;		/* RCU QSBR variable of its tables */
+ 	/* removed nodes of its tables, waiting for the lookups */
+ 	struct rte_rcu_qsbr_list wait;
++	size_t max_size;	/* most memory of the chunks, 0: no limit */
+ 	/* the kind of a node is the class of its chunk */
+ 	struct rte_rib_chunks chunks;
+ 	struct pctrie_nodes kind[PCTRIE_KINDS];
+diff --git a/lib/fib/rte_fib_pctrie.h b/lib/fib/rte_fib_pctrie.h
+index 274cd4e8a8..40380de2e6 100644
+--- a/lib/fib/rte_fib_pctrie.h
++++ b/lib/fib/rte_fib_pctrie.h
+@@ -29,7 +29,7 @@
+ extern "C" {
+ #endif
+ 
+-/** Smallest memory of a pool of path-compressed trie nodes. */
++/** Smallest limit of the memory of a pool of path-compressed trie nodes. */
+ #define RTE_FIB_PCTRIE_MIN_SIZE (128 * 1024)
+ 
+ struct rte_fib_pool;
+@@ -39,12 +39,14 @@ struct rte_fib_pool;
+  * @b EXPERIMENTAL: this structure may change without prior notice.
+  *
+  * Configuration of a FIB of type RTE_FIB_PCTRIE or RTE_FIB6_PCTRIE.
++ * A NULL configuration gives the defaults: a private pool with no limit
++ * and the default root size.
+  */
+ struct rte_fib_pctrie_conf {
+ 	/**
+-	 * Memory of the private pool of the FIB in bytes, taken when the FIB
+-	 * is created, at least RTE_FIB_PCTRIE_MIN_SIZE. Must be 0 with a
+-	 * shared pool. The root array is not part of it.
++	 * Most memory of the private pool of the FIB in bytes, at least
++	 * RTE_FIB_PCTRIE_MIN_SIZE, or 0 for no limit. Must be 0 with a shared
++	 * pool. The root array is not part of it.
+ 	 */
+ 	size_t max_size;
+ 	/** No flag is defined yet: must be 0. */
+diff --git a/lib/fib/rte_fib_pool.h b/lib/fib/rte_fib_pool.h
+index cebe901de8..6df423da64 100644
+--- a/lib/fib/rte_fib_pool.h
++++ b/lib/fib/rte_fib_pool.h
+@@ -56,9 +56,9 @@ struct rte_fib_pool_conf {
+ 	/** Type of the pool. */
+ 	enum rte_fib_pool_type type;
+ 	/**
+-	 * Memory of the pool in bytes, taken when the pool is created.
+-	 * A pool of type RTE_FIB_POOL_PCTRIE takes at least
+-	 * RTE_FIB_PCTRIE_MIN_SIZE.
++	 * Most memory the pool may take in bytes, or 0 for no limit. The
++	 * memory is taken when nodes are needed. The limit of a pool of type
++	 * RTE_FIB_POOL_PCTRIE is at least RTE_FIB_PCTRIE_MIN_SIZE.
+ 	 */
+ 	size_t max_size;
+ };
+@@ -73,7 +73,7 @@ struct rte_fib_pool_stats {
+ 	size_t used;		/**< Memory of the nodes in the FIBs. */
+ 	size_t waiting;		/**< Memory of nodes removed, waiting for the readers. */
+ 	size_t size;		/**< Memory taken from the system. */
+-	size_t max_size;	/**< Most memory the pool may take. */
++	size_t max_size;	/**< Most memory the pool may take, 0 for no limit. */
+ };
+ 
+ /**
+-- 
+2.43.0
+

@@ -18,6 +18,18 @@
 
 const struct nexthop *fib4_lookup(uint16_t vrf_id, ip4_addr_t ip, uint32_t flow_id);
 
+// Look up n destination addresses, each in the FIB of its VRF, and resolve
+// the nexthop groups with the flow IDs. Sets nhs[i] to NULL without a route.
+// The VRFs must exist, and n must not exceed RTE_GRAPH_BURST_SIZE. With the
+// PCTRIE algorithm, the addresses are looked up in one call.
+void fib4_lookup_bulk(
+	unsigned n,
+	const uint16_t *vrf_ids,
+	const ip4_addr_t *ips,
+	const uint32_t *flow_ids,
+	const struct nexthop **nhs
+);
+
 static inline struct nexthop *nh4_lookup(uint16_t vrf_id, ip4_addr_t ip) {
 	// XXX: should we scope ip4 nh lookup based on rfc3927 ?
 	return nexthop_lookup_l3(GR_AF_IP4, vrf_id, GR_IFACE_ID_UNDEF, &ip);

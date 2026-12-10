@@ -1,0 +1,1361 @@
+From 18bdae3e3b933c3e2d889a78e4bb340cad4c52f9 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Wed, 9 Dec 2026 16:43:41 +0100
+Subject: [PATCH dpdk 10/10] fib: add groups of FIBs with bulk lookup across
+ them
+
+A burst may carry packets of several VRFs. An application keeping one
+FIB per VRF then calls the bulk lookup once per packet, or regroups the
+burst per VRF before the lookup.
+
+Add groups of FIBs, for the path-compressed trie: FIBs created with the
+same root size, and for IPv4 the same flags, join a group through their
+configuration. rte_fib_group_lookup_bulk() and
+rte_fib6_group_lookup_bulk() then look up each address in its own FIB
+with one call, given one dataplane pointer per address. The FIBs stay
+independent: each one is created when its VRF is, with a pool of its
+own or a shared one, and freed with its VRF. No VRF identifier is
+imposed on the application, and nothing is allocated for a VRF that
+does not exist. Only the root size is imposed by the group: each FIB of
+a group of 16 root bits takes 512 KB for its root array, of 24 root
+bits 128 MB.
+
+The root array of a table sits at a fixed place of its dataplane
+structure and the group gives its size, so the root entry of an address
+is the first read from its dataplane pointer, as in a lookup in a
+single FIB. The lookup loops are those of a single FIB, compiled for
+one table per address. With RTE_ENABLE_ASSERT, they check the root size
+of each table they read.
+
+The group pointers are in struct rte_fib_pctrie_conf: rte_fib_conf and
+rte_fib6_conf keep their layout.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_fib_pctrie.c        | 373 ++++++++++++++++++++++++++++--
+ doc/guides/prog_guide/fib_lib.rst |  24 ++
+ lib/fib/pctrie.c                  | 154 ++++++++++--
+ lib/fib/pctrie.h                  |  28 +++
+ lib/fib/rte_fib.c                 |  95 ++++++++
+ lib/fib/rte_fib.h                 |  89 +++++++
+ lib/fib/rte_fib6.c                |  90 +++++++
+ lib/fib/rte_fib6.h                |  88 +++++++
+ lib/fib/rte_fib_pctrie.h          |  14 ++
+ 9 files changed, 906 insertions(+), 49 deletions(-)
+
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+index 9212865f1e..7eebc2f36d 100644
+--- a/app/test/test_fib_pctrie.c
++++ b/app/test/test_fib_pctrie.c
+@@ -827,6 +827,272 @@ test_random_ipv6(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/* A FIB of a group, of either family: grp is the group of its family. */
++static int
++tfib_create_grouped(struct tfib *f, const char *name, bool v6, uint8_t root_bits,
++		    unsigned int flags, void *grp)
++{
++	struct rte_fib_pctrie_conf pconf = { .root_bits = root_bits };
++
++	f->v6 = v6;
++	f->key_len = v6 ? 16 : 4;
++	if (!v6) {
++		struct rte_fib_conf conf = {
++			.type = RTE_FIB_PCTRIE,
++			.default_nh = DEF_NH,
++			.max_routes = 1 << 16,
++			.pctrie.conf = &pconf,
++			.flags = flags,
++		};
++
++		pconf.group = grp;
++		f->fib = rte_fib_create(name, SOCKET_ID_ANY, &conf);
++		f->dp = rte_fib_get_dp(f->fib);
++	} else {
++		struct rte_fib6_conf conf = {
++			.type = RTE_FIB6_PCTRIE,
++			.default_nh = DEF_NH,
++			.max_routes = 1 << 16,
++			.pctrie.conf = &pconf,
++		};
++
++		pconf.group6 = grp;
++		f->fib = rte_fib6_create(name, SOCKET_ID_ANY, &conf);
++		f->dp = rte_fib6_get_dp(f->fib);
++	}
++	return f->fib != NULL ? 0 : -rte_errno;
++}
++
++static void *
++group_create(bool v6, uint8_t root_bits, unsigned int flags)
++{
++	struct rte_fib_group_conf conf = {
++		.type = RTE_FIB_PCTRIE,
++		.flags = flags,
++		.pctrie.root_bits = root_bits,
++	};
++	struct rte_fib6_group_conf conf6 = {
++		.type = RTE_FIB6_PCTRIE,
++		.pctrie.root_bits = root_bits,
++	};
++
++	if (!v6)
++		return rte_fib_group_create(&conf);
++	return rte_fib6_group_create(&conf6);
++}
++
++static void
++group_free(bool v6, void *grp)
++{
++	if (!v6)
++		rte_fib_group_free(grp);
++	else
++		rte_fib6_group_free(grp);
++}
++
++#define GROUP_FIBS	5
++#define GROUP_ROUTES	64
++#define GROUP_IPS	150
++
++/*
++ * The FIBs of a group hold different routes. Addresses drawn each with a FIB
++ * of its own get, from one lookup across the group, the next hops that the
++ * lookups in each FIB return, whatever the number of addresses of the call.
++ */
++static int
++group_lookups(bool v6, uint8_t root_bits, unsigned int flags)
++{
++	static const uint8_t alphabet[] = { 0, 1, 2, 128, 255 };
++	static struct route routes[GROUP_FIBS][GROUP_ROUTES];
++	static struct rte_ipv6_addr ips6[GROUP_IPS];
++	static uint32_t ips4[GROUP_IPS];
++	uint64_t one[GROUP_IPS], all[GROUP_IPS];
++	const unsigned int key_len = v6 ? 16 : 4;
++	struct tfib f[GROUP_FIBS];
++	void *dps[GROUP_IPS];
++	unsigned int i, j, b, n, differ = 0;
++	uint8_t a[KEY_MAX];
++	char name[32];
++	void *grp;
++
++	grp = group_create(v6, root_bits, flags);
++	TEST_ASSERT_NOT_NULL(grp, "group create failed");
++	for (j = 0; j < GROUP_FIBS; j++) {
++		snprintf(name, sizeof(name), "pctrie_grp%u", j);
++		TEST_ASSERT_SUCCESS(tfib_create_grouped(&f[j], name, v6, root_bits,
++			flags, grp), "FIB create failed");
++		gen_routes(routes[j], GROUP_ROUTES, key_len);
++		for (i = 0; i < GROUP_ROUTES; i++) {
++			/* next hops that tell the FIBs apart */
++			routes[j][i].nh += 10 * j;
++			routes[j][i].in = true;
++			TEST_ASSERT_SUCCESS(tfib_add_route(&f[j], &routes[j][i]),
++				"add failed");
++		}
++	}
++	/* the group lives until its last FIB is freed */
++	group_free(v6, grp);
++
++	for (i = 0; i < GROUP_IPS; i++) {
++		j = rnd() % GROUP_FIBS;
++		memset(a, 0, sizeof(a));
++		if (i % 3 != 0) {
++			/* next to a route of its FIB */
++			memcpy(a, routes[j][rnd() % GROUP_ROUTES].k, key_len);
++			a[key_len - 1] ^= rnd() & 1;
++		} else {
++			for (b = 0; b < key_len; b++)
++				a[b] = alphabet[rnd() % RTE_DIM(alphabet)];
++		}
++		dps[i] = f[j].dp;
++		if (!v6) {
++			/* in the byte order the FIBs are created for */
++			ips4[i] = to_ip4(a);
++			if ((flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0)
++				ips4[i] = rte_cpu_to_be_32(ips4[i]);
++			rte_fib_lookup_bulk(f[j].fib, &ips4[i], &one[i], 1);
++		} else {
++			memcpy(ips6[i].a, a, sizeof(ips6[i].a));
++			rte_fib6_lookup_bulk(f[j].fib, &ips6[i], &one[i], 1);
++		}
++		TEST_ASSERT_EQUAL(one[i], longest(routes[j], GROUP_ROUTES, a, DEF_NH),
++			"lookup %u differs from the longest match", i);
++		differ += one[i] != DEF_NH;
++	}
++	TEST_ASSERT(differ > GROUP_IPS / 4, "%u lookups match a route", differ);
++
++	for (n = 1; n <= GROUP_IPS; n = n < 40 ? n + 1 : n + 37) {
++		memset(all, 0xff, sizeof(all));
++		if (!v6)
++			TEST_ASSERT_SUCCESS(rte_fib_group_lookup_bulk(grp, dps, ips4,
++				all, n), "group lookup failed");
++		else
++			TEST_ASSERT_SUCCESS(rte_fib6_group_lookup_bulk(grp, dps, ips6,
++				all, n), "group lookup failed");
++		for (i = 0; i < n; i++)
++			TEST_ASSERT_EQUAL(all[i], one[i], "lookup %u of %u: next hop %"
++				PRIu64 " from the group, %" PRIu64 " from its FIB",
++				i, n, all[i], one[i]);
++		if (n < GROUP_IPS)
++			TEST_ASSERT_EQUAL(all[n], UINT64_MAX,
++				"next hop written past the %u asked", n);
++	}
++
++	for (j = 0; j < GROUP_FIBS; j++)
++		tfib_free(&f[j]);
++	return TEST_SUCCESS;
++}
++
++static int
++test_group_lookup(void)
++{
++	static const uint8_t bits[] = { 8, 16, 24 };
++	unsigned int i;
++
++	rng = 0x2545f4914f6cdd1dULL;
++	for (i = 0; i < RTE_DIM(bits); i++) {
++		TEST_ASSERT_SUCCESS(group_lookups(false, bits[i], 0),
++			"IPv4, root of %u bits", bits[i]);
++		TEST_ASSERT_SUCCESS(group_lookups(false, bits[i],
++			RTE_FIB_F_LOOKUP_NETWORK_ORDER),
++			"IPv4 in network order, root of %u bits", bits[i]);
++		TEST_ASSERT_SUCCESS(group_lookups(true, bits[i], 0),
++			"IPv6, root of %u bits", bits[i]);
++	}
++	return TEST_SUCCESS;
++}
++
++/* A group refuses what its lookup cannot read like its other FIBs. */
++static int
++test_group_invalid(void)
++{
++	struct rte_fib_group_conf conf = { .type = RTE_FIB_PCTRIE };
++	struct rte_fib6_group_conf conf6 = { .type = RTE_FIB6_PCTRIE };
++	struct rte_fib6_group *grp6;
++	struct rte_fib_group *grp;
++	struct tfib f, g;
++
++	TEST_ASSERT_NULL(rte_fib_group_create(NULL), "group without configuration");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	conf.pctrie.root_bits = 12;
++	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "root of 12 bits");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	conf.pctrie.root_bits = 0;
++	conf.flags = ~RTE_FIB_ALLOWED_FLAGS;
++	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "unknown flags");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	conf.flags = 0;
++	conf.type = RTE_FIB_DIR24_8;
++	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "group of DIR24_8 FIBs");
++	TEST_ASSERT_EQUAL(rte_errno, ENOTSUP, "rte_errno %d", rte_errno);
++	conf.type = RTE_FIB_PCTRIE + 1;
++	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "unknown type");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	conf.type = RTE_FIB_PCTRIE;
++
++	TEST_ASSERT_NULL(rte_fib6_group_create(NULL), "group without configuration");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	conf6.type = RTE_FIB6_TRIE;
++	TEST_ASSERT_NULL(rte_fib6_group_create(&conf6), "group of TRIE FIBs");
++	TEST_ASSERT_EQUAL(rte_errno, ENOTSUP, "rte_errno %d", rte_errno);
++	conf6.type = RTE_FIB6_PCTRIE;
++	conf6.pctrie.root_bits = 12;
++	TEST_ASSERT_NULL(rte_fib6_group_create(&conf6), "root of 12 bits");
++	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	conf6.pctrie.root_bits = 0;
++	rte_fib_group_free(NULL);
++	rte_fib6_group_free(NULL);
++
++	/* the default root size: 24 bits */
++	grp = rte_fib_group_create(&conf);
++	TEST_ASSERT_NOT_NULL(grp, "group create failed");
++	grp6 = rte_fib6_group_create(&conf6);
++	TEST_ASSERT_NOT_NULL(grp6, "group create failed");
++
++	TEST_ASSERT_SUCCESS(tfib_create_grouped(&f, "pctrie_gi", false, 0, 0, grp),
++		"FIB with the default root");
++	TEST_ASSERT_EQUAL(tfib_create_grouped(&g, "pctrie_gj", false, 16, 0, grp),
++		-EINVAL, "FIB of another root size in the group");
++	TEST_ASSERT_EQUAL(tfib_create_grouped(&g, "pctrie_gj", false, 24,
++		RTE_FIB_F_LOOKUP_NETWORK_ORDER, grp), -EINVAL,
++		"FIB of another byte order in the group");
++	tfib_free(&f);
++
++	TEST_ASSERT_SUCCESS(tfib_create_grouped(&f, "pctrie_gi", true, 24, 0, grp6),
++		"FIB with the default root");
++	TEST_ASSERT_EQUAL(tfib_create_grouped(&g, "pctrie_gj", true, 16, 0, grp6),
++		-EINVAL, "FIB of another root size in the group");
++	tfib_free(&f);
++
++	/* a FIB of one family takes no group of the other */
++	{
++		struct rte_fib_pctrie_conf pconf = { .group6 = grp6 };
++		struct rte_fib_conf c = {
++			.type = RTE_FIB_PCTRIE,
++			.max_routes = 16,
++			.pctrie.conf = &pconf,
++		};
++		struct rte_fib6_conf c6 = {
++			.type = RTE_FIB6_PCTRIE,
++			.max_routes = 16,
++			.pctrie.conf = &pconf,
++		};
++
++		TEST_ASSERT_NULL(rte_fib_create("pctrie_gk", SOCKET_ID_ANY, &c),
++			"IPv4 FIB in an IPv6 group");
++		TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++		pconf.group6 = NULL;
++		pconf.group = grp;
++		TEST_ASSERT_NULL(rte_fib6_create("pctrie_gk", SOCKET_ID_ANY, &c6),
++			"IPv6 FIB in an IPv4 group");
++		TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
++	}
++
++	rte_fib_group_free(grp);
++	rte_fib6_group_free(grp6);
++	return TEST_SUCCESS;
++}
++
+ /* A short run of the same, for the fast tests. */
+ static int
+ test_random_quick(void)
+@@ -2840,11 +3106,15 @@ test_hide_full_pool(void)
+  * A reader looks up routes whose covering routes change their next hops, go
+  * and come back: they are shown and hidden under its feet, and the reader
+  * must always find their next hops. It looks them up in one bulk, whose walks
+- * end at different depths.
++ * end at different depths, in one FIB or across the FIBs of a group.
+  */
+ #define HIDE_PROBES	32
++#define HIDE_FIBS	3
++#define HIDE_COVERS	3
+ 
+-static struct tfib hide_fib;
++static struct tfib hide_fib[HIDE_FIBS];
++static struct rte_fib6_group *hide_grp;
++static void *hide_dps[HIDE_PROBES];
+ static struct rte_rcu_qsbr *hide_qs;
+ static struct rte_ipv6_addr hide_probe[HIDE_PROBES];
+ static uint64_t hide_want[HIDE_PROBES];
+@@ -2862,7 +3132,12 @@ hide_reader_main(void *arg)
+ 	rte_rcu_qsbr_thread_register(hide_qs, 0);
+ 	rte_rcu_qsbr_thread_online(hide_qs, 0);
+ 	while (!rte_atomic_load_explicit(&hide_stop, rte_memory_order_relaxed)) {
+-		rte_fib6_lookup_bulk(hide_fib.fib, hide_probe, nh, HIDE_PROBES);
++		if (hide_grp != NULL)
++			rte_fib6_group_lookup_bulk(hide_grp, hide_dps, hide_probe, nh,
++				HIDE_PROBES);
++		else
++			rte_fib6_lookup_bulk(hide_fib[0].fib, hide_probe, nh,
++				HIDE_PROBES);
+ 		for (i = 0; i < HIDE_PROBES; i++) {
+ 			if (nh[i] != hide_want[i]) {
+ 				rte_atomic_fetch_add_explicit(&hide_errors, 1,
+@@ -2879,8 +3154,9 @@ hide_reader_main(void *arg)
+ 	return 0;
+ }
+ 
++/* The next hops of the FIB j are those of the first FIB plus 10 * j. */
+ static int
+-test_hide_reader(void)
++hide_reader(bool group)
+ {
+ 	const struct route stable[] = {
+ 		/* shown or hidden as the covers change */
+@@ -2891,14 +3167,21 @@ test_hide_reader(void)
+ 		/* in the root */
+ 		route("3fff", 16, 3),
+ 	};
+-	struct route covers[] = {
++	const struct route cover[HIDE_COVERS] = {
+ 		route("20010db81111", 48, 1),
+ 		route("20010db811112222", 64, 1),
+ 		route("20010db8", 32, 1),
+ 	};
+ 	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
++	struct rte_fib6_group_conf gconf = {
++		.type = RTE_FIB6_PCTRIE,
++		.pctrie.root_bits = 16,
++	};
+ 	unsigned int worker = rte_get_next_lcore(-1, 1, 0);
+-	unsigned int i;
++	const unsigned int nb = group ? HIDE_FIBS : 1;
++	struct route covers[HIDE_FIBS][HIDE_COVERS];
++	unsigned int i, j;
++	char name[32];
+ 	int ret = 0;
+ 
+ 	if (worker == RTE_MAX_LCORE) {
+@@ -2908,20 +3191,41 @@ test_hide_reader(void)
+ 	hide_qs = qs_create();
+ 	TEST_ASSERT_NOT_NULL(hide_qs, "no memory");
+ 	rcu.v = hide_qs;
+-	TEST_ASSERT_SUCCESS(tfib_create(&hide_fib, __func__, true, 16, 0, DEF_NH),
+-		"FIB create failed");
+-	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(hide_fib.fib, &rcu),
+-		"RCU add failed");
+-	for (i = 0; i < RTE_DIM(stable); i++)
+-		TEST_ASSERT_SUCCESS(tfib_add_route(&hide_fib, &stable[i]),
+-			"add failed");
++	hide_grp = NULL;
++	if (group) {
++		hide_grp = rte_fib6_group_create(&gconf);
++		TEST_ASSERT_NOT_NULL(hide_grp, "group create failed");
++	}
++	for (j = 0; j < nb; j++) {
++		snprintf(name, sizeof(name), "pctrie_hide%u", j);
++		if (group)
++			ret = tfib_create_grouped(&hide_fib[j], name, true, 16, 0,
++				hide_grp);
++		else
++			ret = tfib_create(&hide_fib[j], name, true, 16, 0, DEF_NH);
++		TEST_ASSERT_SUCCESS(ret, "FIB create failed");
++		TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(hide_fib[j].fib, &rcu),
++			"RCU add failed");
++		for (i = 0; i < RTE_DIM(stable); i++) {
++			struct route r = stable[i];
++
++			r.nh += 10 * j;
++			TEST_ASSERT_SUCCESS(tfib_add_route(&hide_fib[j], &r),
++				"add failed");
++		}
++		for (i = 0; i < HIDE_COVERS; i++)
++			covers[j][i] = cover[i];
++	}
+ 	for (i = 0; i < HIDE_PROBES; i++) {
+-		const struct route *r = &stable[i % RTE_DIM(stable)];
++		const struct route *r = &stable[i / nb % RTE_DIM(stable)];
+ 
++		j = i % nb;
+ 		memcpy(hide_probe[i].a, r->k, KEY_MAX);
++		/* away from the /128 */
+ 		if (r->len < 128)
+-			hide_probe[i].a[15] = i;
+-		hide_want[i] = r->nh;
++			hide_probe[i].a[15] = 0x80 | i;
++		hide_want[i] = r->nh + 10 * j;
++		hide_dps[i] = hide_fib[j].dp;
+ 	}
+ 
+ 	rte_atomic_store_explicit(&hide_stop, false, rte_memory_order_relaxed);
+@@ -2932,17 +3236,19 @@ test_hide_reader(void)
+ 
+ 	rng = 88172645463325252ULL;
+ 	for (i = 0; i < 30000 && ret == 0; i++) {
+-		struct route *r = &covers[rnd() % RTE_DIM(covers)];
++		struct route *r;
+ 
++		j = rnd() % nb;
++		r = &covers[j][rnd() % HIDE_COVERS];
+ 		if (!r->in) {
+-			r->nh = 1 + rnd() % 2;
+-			ret = tfib_add_route(&hide_fib, r);
++			r->nh = 1 + 10 * j + rnd() % 2;
++			ret = tfib_add_route(&hide_fib[j], r);
+ 			r->in = true;
+ 		} else if (rnd() % 2 == 0) {
+-			r->nh = 3 - r->nh;
+-			ret = tfib_add_route(&hide_fib, r);
++			r->nh = r->nh == 1 + 10 * j ? 2 + 10 * j : 1 + 10 * j;
++			ret = tfib_add_route(&hide_fib[j], r);
+ 		} else {
+-			ret = tfib_del_route(&hide_fib, r);
++			ret = tfib_del_route(&hide_fib[j], r);
+ 			r->in = false;
+ 		}
+ 	}
+@@ -2955,12 +3261,28 @@ test_hide_reader(void)
+ 		rte_memory_order_relaxed) > 0, "the reader did not run");
+ 	TEST_ASSERT_EQUAL(rte_atomic_load_explicit(&hide_errors,
+ 		rte_memory_order_relaxed), 0, "the reader got a wrong next hop");
+-	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(hide_fib.dp, NULL), "check failed");
+-	tfib_free(&hide_fib);
++	for (j = 0; j < nb; j++) {
++		TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(hide_fib[j].dp, NULL),
++			"check failed");
++		tfib_free(&hide_fib[j]);
++	}
++	rte_fib6_group_free(hide_grp);
+ 	rte_free(hide_qs);
+ 	return TEST_SUCCESS;
+ }
+ 
++static int
++test_hide_reader(void)
++{
++	return hide_reader(false);
++}
++
++static int
++test_group_reader(void)
++{
++	return hide_reader(true);
++}
++
+ static struct unit_test_suite fib_pctrie_tests = {
+ 	.suite_name = "fib pctrie autotest",
+ 	.setup = NULL,
+@@ -2998,6 +3320,9 @@ static struct unit_test_suite fib_pctrie_tests = {
+ 		TEST_CASE(test_hide_many),
+ 		TEST_CASE(test_hide_full_pool),
+ 		TEST_CASE(test_hide_reader),
++		TEST_CASE(test_group_lookup),
++		TEST_CASE(test_group_invalid),
++		TEST_CASE(test_group_reader),
+ 		TEST_CASE(test_random_quick),
+ 		TEST_CASES_END()
+ 	}
+diff --git a/doc/guides/prog_guide/fib_lib.rst b/doc/guides/prog_guide/fib_lib.rst
+index bb2f9d1e73..d0a808d9d3 100644
+--- a/doc/guides/prog_guide/fib_lib.rst
++++ b/doc/guides/prog_guide/fib_lib.rst
+@@ -230,6 +230,30 @@ Without an RCU QSBR variable on its pool, a node removed by an update
+ is free again before the update returns, and may be reused or given back:
+ no lookup may run on the FIB while it is updated.
+ 
++A burst may carry packets of several VRFs.
++An application that keeps one FIB per VRF can gather its FIBs in a group
++created by ``rte_fib_group_create()`` or ``rte_fib6_group_create()``.
++A FIB joins a group when it is created, through the ``group``
++or ``group6`` field of ``struct rte_fib_pctrie_conf``:
++it must have the root size of the group and, for IPv4, its flags.
++``rte_fib_group_lookup_bulk()`` and ``rte_fib6_group_lookup_bulk()``
++then look up each address in its own FIB with one call,
++given one dataplane pointer per address
++(``rte_fib_get_dp()`` or ``rte_fib6_get_dp()``).
++The root array sits at a fixed place of the dataplane structure,
++so the root entry of an address is the first read,
++as in a lookup in a single FIB.
++The FIBs of a group stay independent: each one is created and freed
++on its own, and may use a pool of its own or a shared one.
++Only the root size is the group's: every FIB of a group of 16 root bits
++takes 512 KB for its root array, of 24 root bits 128 MB.
++The application must stop passing the dataplane pointer of a FIB
++before freeing it, as for its other RCU protected structures.
++A reader that looks up across a group must report its quiescent states
++on the RCU QSBR variable of every pool whose FIBs it reads.
++A group is released by ``rte_fib_group_free()``
++or ``rte_fib6_group_free()``, and lives until its last FIB is freed.
++
+ 
+ Use cases
+ ---------
+diff --git a/lib/fib/pctrie.c b/lib/fib/pctrie.c
+index 3f6bd1adfb..597d174723 100644
+--- a/lib/fib/pctrie.c
++++ b/lib/fib/pctrie.c
+@@ -1144,14 +1144,34 @@ key_from_ip4(uint8_t key[PCTRIE_KEY_MAX], uint32_t ip)
+ 	memcpy(key, &be, sizeof(be));
+ }
+ 
+-/* The IPv4 addresses that neither the root nor one group resolves. */
++/*
++ * The table of the lookup i: the only one, or its own in a lookup across
++ * tables, where t is NULL and dps holds one table per address. Its root has
++ * 32 - shift bits.
++ */
++static inline const struct pctrie_tbl *
++lookup_tbl(const struct pctrie_tbl *t, void * const *dps, unsigned int i,
++	   uint8_t shift)
++{
++	const struct pctrie_tbl *own = t != NULL ? t : dps[i];
++
++	RTE_ASSERT(own->root_shift == shift);
++	return own;
++}
++
++/*
++ * The IPv4 addresses that neither the root nor one group resolves: b is the
++ * number of key bytes the root reads.
++ */
+ static __rte_noinline uint64_t
+-walk_ip4(const struct pctrie_tbl *t, uint64_t e, uint32_t ip)
++walk_ip4(uint64_t e, uint32_t ip, unsigned int b)
+ {
+ 	uint8_t key[PCTRIE_KEY_MAX];
+ 
+ 	key_from_ip4(key, ip);
+-	return pctrie_walk(t, e, key);
++	while (PCTRIE_TAG(e) != PCTRIE_T_LEAF)
++		e = pctrie_step(e, key, &b);
++	return PCTRIE_NH(e);
+ }
+ 
+ /*
+@@ -1179,7 +1199,7 @@ static __rte_noinline void
+ walk_one_ip4(const struct pctrie_tbl *t, uint64_t e, uint32_t ip,
+ 	     uint64_t *next_hop)
+ {
+-	*next_hop = walk_ip4(t, e, ip);
++	*next_hop = walk_ip4(e, ip, t->root_bytes);
+ }
+ 
+ /*
+@@ -1197,13 +1217,16 @@ lookup_one4(const struct pctrie_tbl *t, uint32_t ip, uint64_t *next_hop)
+ 		walk_one_ip4(t, e, ip, next_hop);
+ }
+ 
+-/* Several addresses, whose root entries are prefetched 15 lookups ahead. */
++/*
++ * Several addresses, whose root entries are prefetched 15 lookups ahead. The
++ * roots have 32 - shift bits. The root of a table sits at a fixed place of
++ * it: across tables too, the root entry of an address is the first read.
++ */
+ static inline void
+-lookup_bulk4(const struct pctrie_tbl *t, const uint32_t *ips,
+-	     uint64_t *next_hops, const unsigned int n, const bool be)
++lookup_bulk4(const struct pctrie_tbl *t, void * const *dps, const uint32_t *ips,
++	     uint64_t *next_hops, const unsigned int n, const uint8_t shift,
++	     const bool be)
+ {
+-	const pctrie_slot_t *root = t->root;
+-	const uint8_t shift = t->root_shift;
+ 	const unsigned int ahead = RTE_MIN(PREFETCH_AHEAD, n);
+ 	unsigned int i;
+ 	uint64_t e;
+@@ -1211,19 +1234,19 @@ lookup_bulk4(const struct pctrie_tbl *t, const uint32_t *ips,
+ 
+ 	for (i = 0; i < ahead; i++) {
+ 		ip = be ? rte_be_to_cpu_32(ips[i]) : ips[i];
+-		rte_prefetch0(&root[ip >> shift]);
++		rte_prefetch0(&lookup_tbl(t, dps, i, shift)->root[ip >> shift]);
+ 	}
+ 	for (i = 0; i < n; i++) {
+ 		if (i + ahead < n) {
+ 			ip = be ? rte_be_to_cpu_32(ips[i + ahead]) : ips[i + ahead];
+-			rte_prefetch0(&root[ip >> shift]);
++			rte_prefetch0(&lookup_tbl(t, dps, i + ahead, shift)->root[ip >> shift]);
+ 		}
+ 		ip = be ? rte_be_to_cpu_32(ips[i]) : ips[i];
+-		e = lookup4_entry(root, shift, ip);
++		e = lookup4_entry(lookup_tbl(t, dps, i, shift)->root, shift, ip);
+ 		if (likely(PCTRIE_TAG(e) == PCTRIE_T_LEAF))
+ 			next_hops[i] = PCTRIE_NH(e);
+ 		else
+-			next_hops[i] = walk_ip4(t, e, ip);
++			next_hops[i] = walk_ip4(e, ip, (32 - shift) / 8);
+ 	}
+ }
+ 
+@@ -1232,14 +1255,14 @@ static __rte_noinline void
+ lookup_many4(const struct pctrie_tbl *t, const uint32_t *ips,
+ 	     uint64_t *next_hops, const unsigned int n)
+ {
+-	lookup_bulk4(t, ips, next_hops, n, false);
++	lookup_bulk4(t, NULL, ips, next_hops, n, t->root_shift, false);
+ }
+ 
+ static __rte_noinline void
+ lookup_many4_be(const struct pctrie_tbl *t, const uint32_t *ips,
+ 		uint64_t *next_hops, const unsigned int n)
+ {
+-	lookup_bulk4(t, ips, next_hops, n, true);
++	lookup_bulk4(t, NULL, ips, next_hops, n, t->root_shift, true);
+ }
+ 
+ void
+@@ -1275,16 +1298,29 @@ prefetch_step(uint64_t e, const uint8_t *key, unsigned int b)
+ 	}
+ }
+ 
++/* The root slot of the lookup i, in roots of 32 - shift bits. */
++static inline const pctrie_slot_t *
++root_slot6(const struct pctrie_tbl *t, void * const *dps, unsigned int i,
++	   const uint8_t *key, uint8_t shift)
++{
++	uint32_t v;
++
++	memcpy(&v, key, sizeof(v));
++	return &lookup_tbl(t, dps, i, shift)->root[rte_be_to_cpu_32(v) >> shift];
++}
++
+ /*
+  * The IPv6 lookups walk by batches: each round moves every walk of the batch
+  * one node down and prefetches the node it reads next, so that the cache
+- * misses of the walks overlap instead of following each other.
++ * misses of the walks overlap instead of following each other. The roots have
++ * 32 - shift bits, and a table is only read for its root entry.
+  */
+-static __rte_noinline void
+-lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
+-	     uint64_t *next_hops, const unsigned int n)
++static inline void
++lookup_batches6(const struct pctrie_tbl *t, void * const *dps,
++		const struct rte_ipv6_addr *ips, uint64_t *next_hops,
++		const unsigned int n, const uint8_t shift)
+ {
+-	const pctrie_slot_t *root = t->root;
++	const unsigned int root_bytes = (32 - shift) / 8;
+ 	/* entry, next key byte and lookup of the walks not done */
+ 	uint64_t e[LOOKUP_BATCH];
+ 	unsigned int b[LOOKUP_BATCH];
+@@ -1292,24 +1328,24 @@ lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
+ 	unsigned int base, end, i, j, k, nw;
+ 
+ 	for (i = 0; i < RTE_MIN(LOOKUP_BATCH, n); i++)
+-		rte_prefetch0(&root[pctrie_root_index(t, ips[i].a)]);
++		rte_prefetch0(root_slot6(t, dps, i, ips[i].a, shift));
+ 	for (base = 0; base < n; base += LOOKUP_BATCH) {
+ 		end = RTE_MIN(base + LOOKUP_BATCH, n);
+ 		/* the root entries of the next batch */
+ 		for (i = end; i < RTE_MIN(end + LOOKUP_BATCH, n); i++)
+-			rte_prefetch0(&root[pctrie_root_index(t, ips[i].a)]);
++			rte_prefetch0(root_slot6(t, dps, i, ips[i].a, shift));
+ 		nw = 0;
+ 		for (i = base; i < end; i++) {
+ 			const uint8_t *key = ips[i].a;
+-			uint64_t x = pctrie_load(&root[pctrie_root_index(t, key)]);
++			uint64_t x = pctrie_load(root_slot6(t, dps, i, key, shift));
+ 
+ 			if (PCTRIE_TAG(x) == PCTRIE_T_LEAF) {
+ 				next_hops[i] = PCTRIE_NH(x);
+ 				continue;
+ 			}
+-			prefetch_step(x, key, t->root_bytes);
++			prefetch_step(x, key, root_bytes);
+ 			e[nw] = x;
+-			b[nw] = t->root_bytes;
++			b[nw] = root_bytes;
+ 			idx[nw++] = i;
+ 		}
+ 		while (nw > 0) {
+@@ -1332,6 +1368,13 @@ lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
+ 	}
+ }
+ 
++static __rte_noinline void
++lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
++	     uint64_t *next_hops, const unsigned int n)
++{
++	lookup_batches6(t, NULL, ips, next_hops, n, t->root_shift);
++}
++
+ static inline uint64_t
+ lookup_one6(const struct pctrie_tbl *t, const uint8_t *key)
+ {
+@@ -1371,6 +1414,67 @@ pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
+ 		lookup_bulk6(t, ips, next_hops, n);
+ }
+ 
++/*
++ * Lookups across the tables of a group, which have the same root size: the
++ * address i is looked up in the table dps[i].
++ */
++#define GROUP_LOOKUP4(bits, name, be)					\
++static void								\
++name(void * const *dps, const uint32_t *ips, uint64_t *next_hops,	\
++	const unsigned int n)						\
++{									\
++	lookup_bulk4(NULL, dps, ips, next_hops, n, 32 - (bits), be);	\
++}
++
++GROUP_LOOKUP4(8, group_lookup4_8, false)
++GROUP_LOOKUP4(16, group_lookup4_16, false)
++GROUP_LOOKUP4(24, group_lookup4_24, false)
++GROUP_LOOKUP4(8, group_lookup4_8_be, true)
++GROUP_LOOKUP4(16, group_lookup4_16_be, true)
++GROUP_LOOKUP4(24, group_lookup4_24_be, true)
++
++#define GROUP_LOOKUP6(bits, name)					\
++static void								\
++name(void * const *dps, const struct rte_ipv6_addr *ips,		\
++	uint64_t *next_hops, const unsigned int n)			\
++{									\
++	lookup_batches6(NULL, dps, ips, next_hops, n, 32 - (bits));	\
++}
++
++GROUP_LOOKUP6(8, group_lookup6_8)
++GROUP_LOOKUP6(16, group_lookup6_16)
++GROUP_LOOKUP6(24, group_lookup6_24)
++
++pctrie_group_lookup4_t
++pctrie_group_lookup4(uint8_t root_bits, bool be)
++{
++	switch (root_bits) {
++	case 8:
++		return be ? group_lookup4_8_be : group_lookup4_8;
++	case 16:
++		return be ? group_lookup4_16_be : group_lookup4_16;
++	case 24:
++		return be ? group_lookup4_24_be : group_lookup4_24;
++	default:
++		return NULL;
++	}
++}
++
++pctrie_group_lookup6_t
++pctrie_group_lookup6(uint8_t root_bits)
++{
++	switch (root_bits) {
++	case 8:
++		return group_lookup6_8;
++	case 16:
++		return group_lookup6_16;
++	case 24:
++		return group_lookup6_24;
++	default:
++		return NULL;
++	}
++}
++
+ /*
+  * Routes.
+  *
+diff --git a/lib/fib/pctrie.h b/lib/fib/pctrie.h
+index e6da83a284..c491e8cb8f 100644
+--- a/lib/fib/pctrie.h
++++ b/lib/fib/pctrie.h
+@@ -153,6 +153,14 @@ struct pctrie_tbl {
+ 	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
+ };
+ 
++static inline uint8_t
++pctrie_root_bits(const void *dp)
++{
++	const struct pctrie_tbl *t = dp;
++
++	return t->root_bits;
++}
++
+ /* The first 8 and last 8 bytes of a key, as they are in memory. */
+ static inline void
+ pctrie_key_words(const uint8_t *key, uint64_t w[2])
+@@ -254,6 +262,26 @@ void
+ pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
+ 		    uint64_t *next_hops, const unsigned int n);
+ 
++/*
++ * Lookups across tables of the same root size: the address i is looked up in
++ * the table dps[i].
++ */
++typedef void (*pctrie_group_lookup4_t)(void * const *dps, const uint32_t *ips,
++				       uint64_t *next_hops,
++				       const unsigned int n);
++
++typedef void (*pctrie_group_lookup6_t)(void * const *dps,
++				       const struct rte_ipv6_addr *ips,
++				       uint64_t *next_hops,
++				       const unsigned int n);
++
++/* The lookup across tables of root_bits root bits, NULL when there is none. */
++pctrie_group_lookup4_t
++pctrie_group_lookup4(uint8_t root_bits, bool be);
++
++pctrie_group_lookup6_t
++pctrie_group_lookup6(uint8_t root_bits);
++
+ struct rte_fib;
+ struct rte_fib6;
+ 
+diff --git a/lib/fib/rte_fib.c b/lib/fib/rte_fib.c
+index a57971ac9c..c81733f3e0 100644
+--- a/lib/fib/rte_fib.c
++++ b/lib/fib/rte_fib.c
+@@ -16,6 +16,7 @@
+ 
+ #include <rte_rib.h>
+ #include <rte_fib.h>
++#include <rte_fib_pctrie.h>
+ 
+ #include "dir24_8.h"
+ #include "pctrie.h"
+@@ -47,6 +48,15 @@ struct rte_fib {
+ 	rte_fib_lookup_fn_t	lookup;	/**< FIB lookup function */
+ 	rte_fib_modify_fn_t	modify; /**< modify FIB datastructure */
+ 	uint64_t		def_nh;
++	struct rte_fib_group	*group;	/**< group the FIB belongs to */
++};
++
++struct rte_fib_group {
++	pctrie_group_lookup4_t	lookup;	/**< lookup, one FIB per IP */
++	enum rte_fib_type	type;	/**< Type of the FIBs */
++	unsigned int		flags;	/**< Flags of the FIBs */
++	uint8_t			root_bits; /**< Root size of the FIBs */
++	uint32_t		refcnt;	/**< the creator, and one per FIB */
+ };
+ 
+ static void
+@@ -118,6 +128,22 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
+ 			sizeof(uint32_t), conf->default_nh);
+ 		if (fib->dp == NULL)
+ 			return -rte_errno;
++		if (conf->pctrie.conf != NULL) {
++			struct rte_fib_group *grp = conf->pctrie.conf->group;
++
++			/* the lookup of a group reads all its FIBs alike */
++			if (conf->pctrie.conf->group6 != NULL || (grp != NULL &&
++					(grp->type != fib->type ||
++					grp->flags != fib->flags ||
++					grp->root_bits != pctrie_root_bits(fib->dp)))) {
++				pctrie_free(fib->dp);
++				return -EINVAL;
++			}
++			if (grp != NULL) {
++				fib->group = grp;
++				grp->refcnt++;
++			}
++		}
+ 		fib->lookup = (fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0 ?
+ 			pctrie_lookup_bulk4_be : pctrie_lookup_bulk4;
+ 		fib->modify = pctrie4_modify;
+@@ -160,6 +186,73 @@ rte_fib_lookup_bulk(struct rte_fib *fib, uint32_t *ips,
+ 	return 0;
+ }
+ 
++static void
++fib_group_unref(struct rte_fib_group *grp)
++{
++	if (--grp->refcnt == 0)
++		rte_free(grp);
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib_group_create, 27.03)
++struct rte_fib_group *
++rte_fib_group_create(const struct rte_fib_group_conf *conf)
++{
++	pctrie_group_lookup4_t lookup;
++	struct rte_fib_group *grp;
++	uint8_t root_bits;
++
++	if (conf == NULL || conf->type > RTE_FIB_PCTRIE ||
++			(conf->flags & ~RTE_FIB_ALLOWED_FLAGS) != 0) {
++		rte_errno = EINVAL;
++		return NULL;
++	}
++	if (conf->type != RTE_FIB_PCTRIE) {
++		rte_errno = ENOTSUP;
++		return NULL;
++	}
++	root_bits = conf->pctrie.root_bits != 0 ? conf->pctrie.root_bits :
++		PCTRIE_DEFAULT_ROOT_BITS;
++	lookup = pctrie_group_lookup4(root_bits,
++		(conf->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0);
++	if (lookup == NULL) {
++		rte_errno = EINVAL;
++		return NULL;
++	}
++
++	grp = rte_zmalloc("FIB_GROUP", sizeof(*grp), RTE_CACHE_LINE_SIZE);
++	if (grp == NULL) {
++		rte_errno = ENOMEM;
++		return NULL;
++	}
++	grp->lookup = lookup;
++	grp->type = conf->type;
++	grp->flags = conf->flags;
++	grp->root_bits = root_bits;
++	grp->refcnt = 1;
++	return grp;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib_group_free, 27.03)
++void
++rte_fib_group_free(struct rte_fib_group *grp)
++{
++	if (grp == NULL)
++		return;
++	fib_group_unref(grp);
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib_group_lookup_bulk, 27.03)
++int
++rte_fib_group_lookup_bulk(struct rte_fib_group *grp, void * const *dps,
++			  const uint32_t *ips, uint64_t *next_hops, int n)
++{
++	FIB_RETURN_IF_TRUE(((grp == NULL) || (dps == NULL) || (ips == NULL) ||
++		(next_hops == NULL)), -EINVAL);
++
++	grp->lookup(dps, ips, next_hops, n);
++	return 0;
++}
++
+ RTE_EXPORT_SYMBOL(rte_fib_create)
+ struct rte_fib *
+ rte_fib_create(const char *name, int socket_id, struct rte_fib_conf *conf)
+@@ -325,6 +418,8 @@ rte_fib_free(struct rte_fib *fib)
+ 	rte_mcfg_tailq_write_unlock();
+ 
+ 	free_dataplane(fib);
++	if (fib->group != NULL)
++		fib_group_unref(fib->group);
+ 	rte_rib_free(fib->rib);
+ 	rte_free(fib);
+ 	rte_free(te);
+diff --git a/lib/fib/rte_fib.h b/lib/fib/rte_fib.h
+index 66dec96158..3d70464e0a 100644
+--- a/lib/fib/rte_fib.h
++++ b/lib/fib/rte_fib.h
+@@ -25,6 +25,7 @@ extern "C" {
+ #endif
+ 
+ struct rte_fib;
++struct rte_fib_group;
+ struct rte_rib;
+ struct rte_fib_pctrie_conf;
+ 
+@@ -216,6 +217,94 @@ rte_fib_add(struct rte_fib *fib, uint32_t ip, uint8_t depth, uint64_t next_hop);
+ int
+ rte_fib_delete(struct rte_fib *fib, uint32_t ip, uint8_t depth);
+ 
++/**
++ * @warning
++ * @b EXPERIMENTAL: this structure may change without prior notice.
++ *
++ * FIB group configuration structure
++ */
++struct rte_fib_group_conf {
++	/** Type of the FIBs of the group: only RTE_FIB_PCTRIE is supported */
++	enum rte_fib_type type;
++	unsigned int flags; /**< RTE_FIB_F_* flags of the FIBs of the group */
++	union {
++		struct {
++			/**
++			 * Root size of the FIBs of the group: 8, 16 or 24,
++			 * or 0 for the default (24).
++			 */
++			uint8_t root_bits;
++		} pctrie;
++	};
++};
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Create a group of FIBs
++ *
++ * A group gathers FIBs of the same type, flags and root size, so that
++ * IP addresses belonging to different FIBs can be looked up in one call.
++ * A FIB joins a group when it is created, through its configuration,
++ * and leaves it when it is freed.
++ *
++ * Creating and freeing a group and its FIBs must be serialized by the caller.
++ *
++ * @param conf
++ *   Group configuration
++ * @return
++ *   Handle to the group on success
++ *   NULL otherwise with rte_errno set to an appropriate values.
++ */
++__rte_experimental
++struct rte_fib_group *
++rte_fib_group_create(const struct rte_fib_group_conf *conf);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Release a group of FIBs
++ *
++ * The group is freed once all its FIBs have been freed.
++ *
++ * @param grp
++ *   Group handle (NULL is allowed)
++ */
++__rte_experimental
++void
++rte_fib_group_free(struct rte_fib_group *grp);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Lookup multiple IP addresses, each in its own FIB of a group
++ *
++ * @param grp
++ *   Group handle
++ * @param dps
++ *   Array of dataplane struct pointers returned by rte_fib_get_dp(),
++ *   one per IP: ips[i] is looked up in the FIB owning dps[i].
++ *   All these FIBs must belong to grp.
++ * @param ips
++ *   Array of IPs to be looked up in the FIBs
++ * @param next_hops
++ *   Next hop of the most specific rule found for IP.
++ *   This is an array of eight byte values.
++ *   If the lookup for the given IP failed, then corresponding element would
++ *   contain default nexthop value configured for its FIB.
++ * @param n
++ *   Number of elements in dps, ips (and next_hops) arrays to lookup.
++ * @return
++ *   -EINVAL for incorrect arguments, otherwise 0
++ */
++__rte_experimental
++int
++rte_fib_group_lookup_bulk(struct rte_fib_group *grp, void * const *dps,
++			  const uint32_t *ips, uint64_t *next_hops, int n);
++
+ /**
+  * Lookup multiple IP addresses in the FIB.
+  *
+diff --git a/lib/fib/rte_fib6.c b/lib/fib/rte_fib6.c
+index 950acac767..8d34369c3c 100644
+--- a/lib/fib/rte_fib6.c
++++ b/lib/fib/rte_fib6.c
+@@ -18,6 +18,7 @@
+ #include <rte_ip6.h>
+ #include <rte_rib6.h>
+ #include <rte_fib6.h>
++#include <rte_fib_pctrie.h>
+ 
+ #include "pctrie.h"
+ #include "trie.h"
+@@ -46,6 +47,14 @@ struct rte_fib6 {
+ 	rte_fib6_lookup_fn_t	lookup;	/**< FIB lookup function */
+ 	rte_fib6_modify_fn_t	modify; /**< modify FIB datastructure */
+ 	uint64_t		def_nh;
++	struct rte_fib6_group	*group;	/**< group the FIB belongs to */
++};
++
++struct rte_fib6_group {
++	pctrie_group_lookup6_t	lookup;	/**< lookup, one FIB per IP */
++	enum rte_fib6_type	type;	/**< Type of the FIBs */
++	uint8_t			root_bits; /**< Root size of the FIBs */
++	uint32_t		refcnt;	/**< the creator, and one per FIB */
+ };
+ 
+ static void
+@@ -116,6 +125,21 @@ init_dataplane(struct rte_fib6 *fib, __rte_unused int socket_id,
+ 			RTE_IPV6_ADDR_SIZE, conf->default_nh);
+ 		if (fib->dp == NULL)
+ 			return -rte_errno;
++		if (conf->pctrie.conf != NULL) {
++			struct rte_fib6_group *grp = conf->pctrie.conf->group6;
++
++			/* the lookup of a group reads all its FIBs alike */
++			if (conf->pctrie.conf->group != NULL || (grp != NULL &&
++					(grp->type != fib->type ||
++					grp->root_bits != pctrie_root_bits(fib->dp)))) {
++				pctrie_free(fib->dp);
++				return -EINVAL;
++			}
++			if (grp != NULL) {
++				fib->group = grp;
++				grp->refcnt++;
++			}
++		}
+ 		fib->lookup = pctrie_lookup_bulk6;
+ 		fib->modify = pctrie6_modify;
+ 		return 0;
+@@ -159,6 +183,70 @@ rte_fib6_lookup_bulk(struct rte_fib6 *fib,
+ 	return 0;
+ }
+ 
++static void
++fib6_group_unref(struct rte_fib6_group *grp)
++{
++	if (--grp->refcnt == 0)
++		rte_free(grp);
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib6_group_create, 27.03)
++struct rte_fib6_group *
++rte_fib6_group_create(const struct rte_fib6_group_conf *conf)
++{
++	pctrie_group_lookup6_t lookup;
++	struct rte_fib6_group *grp;
++	uint8_t root_bits;
++
++	if (conf == NULL || conf->type > RTE_FIB6_PCTRIE) {
++		rte_errno = EINVAL;
++		return NULL;
++	}
++	if (conf->type != RTE_FIB6_PCTRIE) {
++		rte_errno = ENOTSUP;
++		return NULL;
++	}
++	root_bits = conf->pctrie.root_bits != 0 ? conf->pctrie.root_bits :
++		PCTRIE_DEFAULT_ROOT_BITS;
++	lookup = pctrie_group_lookup6(root_bits);
++	if (lookup == NULL) {
++		rte_errno = EINVAL;
++		return NULL;
++	}
++
++	grp = rte_zmalloc("FIB6_GROUP", sizeof(*grp), RTE_CACHE_LINE_SIZE);
++	if (grp == NULL) {
++		rte_errno = ENOMEM;
++		return NULL;
++	}
++	grp->lookup = lookup;
++	grp->type = conf->type;
++	grp->root_bits = root_bits;
++	grp->refcnt = 1;
++	return grp;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib6_group_free, 27.03)
++void
++rte_fib6_group_free(struct rte_fib6_group *grp)
++{
++	if (grp == NULL)
++		return;
++	fib6_group_unref(grp);
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib6_group_lookup_bulk, 27.03)
++int
++rte_fib6_group_lookup_bulk(struct rte_fib6_group *grp, void * const *dps,
++			   const struct rte_ipv6_addr *ips, uint64_t *next_hops, int n)
++{
++	FIB6_RETURN_IF_TRUE(((grp == NULL) || (dps == NULL) || (ips == NULL) ||
++		(next_hops == NULL)), -EINVAL);
++
++	grp->lookup(dps, ips, next_hops, n);
++	return 0;
++}
++
+ RTE_EXPORT_SYMBOL(rte_fib6_create)
+ struct rte_fib6 *
+ rte_fib6_create(const char *name, int socket_id, struct rte_fib6_conf *conf)
+@@ -322,6 +410,8 @@ rte_fib6_free(struct rte_fib6 *fib)
+ 	rte_mcfg_tailq_write_unlock();
+ 
+ 	free_dataplane(fib);
++	if (fib->group != NULL)
++		fib6_group_unref(fib->group);
+ 	rte_rib6_free(fib->rib);
+ 	rte_free(fib);
+ 	rte_free(te);
+diff --git a/lib/fib/rte_fib6.h b/lib/fib/rte_fib6.h
+index e3fa15cbdd..17f14a73ee 100644
+--- a/lib/fib/rte_fib6.h
++++ b/lib/fib/rte_fib6.h
+@@ -28,6 +28,7 @@ extern "C" {
+ #define RTE_FIB6_NAMESIZE	64
+ 
+ struct rte_fib6;
++struct rte_fib6_group;
+ struct rte_rib6;
+ struct rte_fib_pctrie_conf;
+ 
+@@ -200,6 +201,93 @@ int
+ rte_fib6_delete(struct rte_fib6 *fib,
+ 	const struct rte_ipv6_addr *ip, uint8_t depth);
+ 
++/**
++ * @warning
++ * @b EXPERIMENTAL: this structure may change without prior notice.
++ *
++ * FIB group configuration structure
++ */
++struct rte_fib6_group_conf {
++	/** Type of the FIBs of the group: only RTE_FIB6_PCTRIE is supported */
++	enum rte_fib6_type type;
++	union {
++		struct {
++			/**
++			 * Root size of the FIBs of the group: 8, 16 or 24,
++			 * or 0 for the default (24).
++			 */
++			uint8_t root_bits;
++		} pctrie;
++	};
++};
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Create a group of FIBs
++ *
++ * A group gathers FIBs of the same type and root size, so that
++ * IP addresses belonging to different FIBs can be looked up in one call.
++ * A FIB joins a group when it is created, through its configuration,
++ * and leaves it when it is freed.
++ *
++ * Creating and freeing a group and its FIBs must be serialized by the caller.
++ *
++ * @param conf
++ *   Group configuration
++ * @return
++ *   Handle to the group on success
++ *   NULL otherwise with rte_errno set to an appropriate values.
++ */
++__rte_experimental
++struct rte_fib6_group *
++rte_fib6_group_create(const struct rte_fib6_group_conf *conf);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Release a group of FIBs
++ *
++ * The group is freed once all its FIBs have been freed.
++ *
++ * @param grp
++ *   Group handle (NULL is allowed)
++ */
++__rte_experimental
++void
++rte_fib6_group_free(struct rte_fib6_group *grp);
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Lookup multiple IP addresses, each in its own FIB of a group
++ *
++ * @param grp
++ *   Group handle
++ * @param dps
++ *   Array of dataplane struct pointers returned by rte_fib6_get_dp(),
++ *   one per IP: ips[i] is looked up in the FIB owning dps[i].
++ *   All these FIBs must belong to grp.
++ * @param ips
++ *   Array of IPs to be looked up in the FIBs
++ * @param next_hops
++ *   Next hop of the most specific rule found for IP.
++ *   This is an array of eight byte values.
++ *   If the lookup for the given IP failed, then corresponding element would
++ *   contain default nexthop value configured for its FIB.
++ * @param n
++ *   Number of elements in dps, ips (and next_hops) arrays to lookup.
++ * @return
++ *   -EINVAL for incorrect arguments, otherwise 0
++ */
++__rte_experimental
++int
++rte_fib6_group_lookup_bulk(struct rte_fib6_group *grp, void * const *dps,
++			   const struct rte_ipv6_addr *ips, uint64_t *next_hops, int n);
++
+ /**
+  * Lookup multiple IP addresses in the FIB.
+  *
+diff --git a/lib/fib/rte_fib_pctrie.h b/lib/fib/rte_fib_pctrie.h
+index 40380de2e6..5656415fe0 100644
+--- a/lib/fib/rte_fib_pctrie.h
++++ b/lib/fib/rte_fib_pctrie.h
+@@ -33,6 +33,8 @@ extern "C" {
+ #define RTE_FIB_PCTRIE_MIN_SIZE (128 * 1024)
+ 
+ struct rte_fib_pool;
++struct rte_fib_group;
++struct rte_fib6_group;
+ 
+ /**
+  * @warning
+@@ -62,6 +64,18 @@ struct rte_fib_pctrie_conf {
+ 	 * for a pool private to the FIB.
+ 	 */
+ 	struct rte_fib_pool *pool;
++	/**
++	 * Group that an IPv4 FIB joins when it is created, or NULL, see
++	 * rte_fib_group_create(). The FIB must have the flags and the root
++	 * size of the group. Must be NULL for an IPv6 FIB.
++	 */
++	struct rte_fib_group *group;
++	/**
++	 * Group that an IPv6 FIB joins when it is created, or NULL, see
++	 * rte_fib6_group_create(). The FIB must have the root size of the
++	 * group. Must be NULL for an IPv4 FIB.
++	 */
++	struct rte_fib6_group *group6;
+ };
+ 
+ #ifdef __cplusplus
+-- 
+2.43.0
+

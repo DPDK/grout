@@ -5,7 +5,17 @@ depth = 1
 diff_files =
 	dpdk/ring-assert-wraparound-enqueue-stays-within-input.patch,
 	dpdk/ring-suppress-unoptimized-GCC-string-warnings-locall.patch,
-	dpdk/fib-expose-tbl8-usage-statistics.patch
+	dpdk/fib-expose-tbl8-usage-statistics.patch,
+	dpdk/rcu-add-deferred-free-list.patch,
+	dpdk/rib-take-the-nodes-on-demand.patch,
+	dpdk/fib-add-path-compressed-trie.patch,
+	dpdk/app-test-fib-add-path-compressed-trie.patch,
+	dpdk/fib-share-the-path-compressed-trie-nodes-between-FIB.patch,
+	dpdk/fib-grow-the-path-compressed-trie-pool-on-demand.patch,
+	dpdk/fib-give-the-unused-path-compressed-trie-memory-back.patch,
+	dpdk/rib-add-a-query-of-the-routes-below-a-prefix.patch,
+	dpdk/fib-hide-routes-with-the-next-hop-of-their-covering.patch,
+	dpdk/fib-add-groups-of-FIBs-with-bulk-lookup-across-them.patch
 
 [provide]
 dependency_names = libdpdk-26.11-head

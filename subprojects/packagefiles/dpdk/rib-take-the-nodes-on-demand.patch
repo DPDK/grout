@@ -1,0 +1,1176 @@
+From a40920286cd620e941425b7ee893b1d35e116914 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Thu, 10 Dec 2026 11:11:44 +0100
+Subject: [PATCH dpdk 02/10] rib: take the nodes on demand
+
+A RIB took the memory of max_nodes nodes from a mempool when it was
+created: a FIB without routes held the memory of a full table, and its
+size had to be guessed for the largest table it could ever hold.
+
+Cut the nodes from chunks of 64 KB, kept by a small allocator internal
+to the library. It takes nodes from the lowest chunk with free ones,
+found in a bitmap of the chunks, so that the highest chunks empty first.
+A RIB with max_nodes set to 0 takes a chunk when nodes are needed, and
+gives a chunk back once its nodes are all free, keeping one empty chunk
+for the next routes. A RIB with a limit takes all its chunks when it is
+created, as before, and before it locks the list of the RIBs, as the
+mempool was. A FIB with max_routes set to 0 gets a RIB without limit.
+
+A node keeps the index of its chunk, which adds 8 bytes to an IPv4 node
+on 64-bit, while the mempool header and the ring entry of each node are
+gone. An extension that makes a node larger than a chunk is refused.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_fib.c               |  10 +-
+ app/test/test_fib6.c              |  10 +-
+ app/test/test_rib.c               | 102 +++++++++++-
+ app/test/test_rib6.c              | 128 ++++++++++++++-
+ doc/guides/prog_guide/rib_lib.rst |   5 +-
+ lib/fib/rte_fib.h                 |   1 +
+ lib/fib/rte_fib6.h                |   1 +
+ lib/rib/meson.build               |   4 +-
+ lib/rib/rib_chunks.c              | 250 ++++++++++++++++++++++++++++++
+ lib/rib/rib_chunks.h              | 107 +++++++++++++
+ lib/rib/rte_rib.c                 |  63 ++++----
+ lib/rib/rte_rib.h                 |   9 +-
+ lib/rib/rte_rib6.c                |  63 ++++----
+ lib/rib/rte_rib6.h                |   9 +-
+ 14 files changed, 681 insertions(+), 81 deletions(-)
+ create mode 100644 lib/rib/rib_chunks.c
+ create mode 100644 lib/rib/rib_chunks.h
+
+diff --git a/app/test/test_fib.c b/app/test/test_fib.c
+index 62c0ce1e70..1a849c1332 100644
+--- a/app/test/test_fib.c
++++ b/app/test/test_fib.c
+@@ -59,11 +59,17 @@ test_create_invalid(void)
+ 	RTE_TEST_ASSERT(fib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+ 
+-	/* rte_fib_create: max_routes = 0 */
+-	config.max_routes = 0;
++	/* rte_fib_create: max_routes < 0 */
++	config.max_routes = -1;
+ 	fib = rte_fib_create(__func__, SOCKET_ID_ANY, &config);
+ 	RTE_TEST_ASSERT(fib == NULL,
+ 		"Call succeeded with invalid parameters\n");
++
++	/* rte_fib_create: max_routes = 0, no limit */
++	config.max_routes = 0;
++	fib = rte_fib_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(fib != NULL, "Failed to create FIB without limit\n");
++	rte_fib_free(fib);
+ 	config.max_routes = MAX_ROUTES;
+ 
+ 	config.type = RTE_FIB_DIR24_8 + 1;
+diff --git a/app/test/test_fib6.c b/app/test/test_fib6.c
+index 7204047941..c11430254c 100644
+--- a/app/test/test_fib6.c
++++ b/app/test/test_fib6.c
+@@ -69,11 +69,17 @@ test_create_invalid(void)
+ 	RTE_TEST_ASSERT(fib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+ 
+-	/* rte_fib6_create: max_routes = 0 */
+-	config.max_routes = 0;
++	/* rte_fib6_create: max_routes < 0 */
++	config.max_routes = -1;
+ 	fib = rte_fib6_create(__func__, SOCKET_ID_ANY, &config);
+ 	RTE_TEST_ASSERT(fib == NULL,
+ 		"Call succeeded with invalid parameters\n");
++
++	/* rte_fib6_create: max_routes = 0, no limit */
++	config.max_routes = 0;
++	fib = rte_fib6_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(fib != NULL, "Failed to create FIB without limit\n");
++	rte_fib6_free(fib);
+ 	config.max_routes = MAX_ROUTES;
+ 
+ 	config.type = RTE_FIB6_TRIE + 1;
+diff --git a/app/test/test_rib.c b/app/test/test_rib.c
+index a4a683140d..d93c9ad2ae 100644
+--- a/app/test/test_rib.c
++++ b/app/test/test_rib.c
+@@ -9,7 +9,10 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ 
++#include <rte_errno.h>
+ #include <rte_ip.h>
++#include <rte_lcore.h>
++#include <rte_malloc.h>
+ #include <rte_rib.h>
+ 
+ typedef int32_t (*rte_rib_test)(void);
+@@ -21,6 +24,8 @@ static int32_t test_insert_invalid(void);
+ static int32_t test_get_fn(void);
+ static int32_t test_basic(void);
+ static int32_t test_tree_traversal(void);
++static int32_t test_max_nodes(void);
++static int32_t test_nodes_on_demand(void);
+ 
+ #define MAX_DEPTH 32
+ #define MAX_RULES (1 << 22)
+@@ -53,13 +58,20 @@ test_create_invalid(void)
+ 	RTE_TEST_ASSERT(rib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+ 
+-	/* rte_rib_create: max_nodes = 0 */
+-	config.max_nodes = 0;
++	/* rte_rib_create: max_nodes < 0 */
++	config.max_nodes = -1;
+ 	rib = rte_rib_create(__func__, SOCKET_ID_ANY, &config);
+ 	RTE_TEST_ASSERT(rib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+ 	config.max_nodes = MAX_RULES;
+ 
++	/* rte_rib_create: a node larger than a chunk */
++	config.ext_sz = 1 << 16;
++	rib = rte_rib_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib == NULL,
++		"Call succeeded with invalid parameters\n");
++	config.ext_sz = 0;
++
+ 	return TEST_SUCCESS;
+ }
+ 
+@@ -323,6 +335,90 @@ test_tree_traversal(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/* Memory taken from the heaps of all the sockets. */
++static size_t
++heap_used(void)
++{
++	struct rte_malloc_socket_stats stats;
++	size_t used = 0;
++	unsigned int i;
++
++	for (i = 0; i < rte_socket_count(); i++)
++		if (rte_malloc_get_socket_stats(rte_socket_id_by_idx(i), &stats) == 0)
++			used += stats.heap_allocsz_bytes;
++	return used;
++}
++
++/*
++ * A RIB with a limit takes its memory when it is created, and refuses the
++ * routes that need more nodes.
++ */
++int32_t
++test_max_nodes(void)
++{
++	struct rte_rib_conf config = { .ext_sz = 0, .max_nodes = 3 };
++	struct rte_rib *rib;
++	size_t used;
++
++	rib = rte_rib_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib != NULL, "Failed to create RIB\n");
++	used = heap_used();
++
++	/* the second route takes one node more where the two split */
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 0, 0, 1), 32) != NULL,
++		"Failed to insert rule\n");
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 0, 0, 2), 32) != NULL,
++		"Failed to insert rule\n");
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 0, 0, 3), 32) == NULL &&
++		rte_errno == ENOMEM, "Rule inserted beyond the limit\n");
++	rte_rib_remove(rib, RTE_IPV4(10, 0, 0, 2), 32);
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 0, 0, 3), 32) != NULL,
++		"Failed to insert rule\n");
++	RTE_TEST_ASSERT(heap_used() == used, "Memory taken after the creation\n");
++
++	rte_rib_free(rib);
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * A RIB without limit takes its nodes when they are needed, and gives their
++ * memory back once they are free.
++ */
++int32_t
++test_nodes_on_demand(void)
++{
++	struct rte_rib_conf config = { .ext_sz = 0, .max_nodes = 0 };
++	const uint32_t n = 100000;
++	struct rte_rib *rib;
++	size_t base, full;
++	uint32_t i;
++
++	base = heap_used();
++	rib = rte_rib_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib != NULL, "Failed to create RIB\n");
++
++	for (i = 0; i < n; i++)
++		RTE_TEST_ASSERT(rte_rib_insert(rib, i * 2654435761u, 32) != NULL,
++			"Failed to insert rule\n");
++	full = heap_used();
++	for (i = 0; i < n; i++)
++		RTE_TEST_ASSERT(rte_rib_lookup_exact(rib, i * 2654435761u, 32) != NULL,
++			"Failed to find rule\n");
++	for (i = 0; i < n; i++)
++		rte_rib_remove(rib, i * 2654435761u, 32);
++	RTE_TEST_ASSERT((heap_used() - base) * 10 < full - base,
++		"Memory of the free nodes kept\n");
++	for (i = 0; i < n; i++)
++		RTE_TEST_ASSERT(rte_rib_insert(rib, i * 2654435761u, 32) != NULL,
++			"Failed to insert rule\n");
++
++	rte_rib_free(rib);
++	RTE_TEST_ASSERT(heap_used() == base, "Memory kept by a freed RIB\n");
++
++	return TEST_SUCCESS;
++}
++
+ static struct unit_test_suite rib_tests = {
+ 	.suite_name = "rib autotest",
+ 	.setup = NULL,
+@@ -334,6 +430,8 @@ static struct unit_test_suite rib_tests = {
+ 		TEST_CASE(test_get_fn),
+ 		TEST_CASE(test_basic),
+ 		TEST_CASE(test_tree_traversal),
++		TEST_CASE(test_max_nodes),
++		TEST_CASE(test_nodes_on_demand),
+ 		TEST_CASES_END()
+ 	}
+ };
+diff --git a/app/test/test_rib6.c b/app/test/test_rib6.c
+index 0295a9640c..c7381a8db3 100644
+--- a/app/test/test_rib6.c
++++ b/app/test/test_rib6.c
+@@ -6,7 +6,13 @@
+ #include <stdio.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
++
++#include <rte_byteorder.h>
++#include <rte_errno.h>
+ #include <rte_ip6.h>
++#include <rte_lcore.h>
++#include <rte_malloc.h>
+ #include <rte_rib6.h>
+ 
+ #include "test.h"
+@@ -20,6 +26,8 @@ static int32_t test_insert_invalid(void);
+ static int32_t test_get_fn(void);
+ static int32_t test_basic(void);
+ static int32_t test_tree_traversal(void);
++static int32_t test_max_nodes(void);
++static int32_t test_nodes_on_demand(void);
+ 
+ #define MAX_DEPTH 128
+ #define MAX_RULES (1 << 22)
+@@ -52,13 +60,20 @@ test_create_invalid(void)
+ 	RTE_TEST_ASSERT(rib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+ 
+-	/* rte_rib6_create: max_nodes = 0 */
+-	config.max_nodes = 0;
++	/* rte_rib6_create: max_nodes < 0 */
++	config.max_nodes = -1;
+ 	rib = rte_rib6_create(__func__, SOCKET_ID_ANY, &config);
+ 	RTE_TEST_ASSERT(rib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+ 	config.max_nodes = MAX_RULES;
+ 
++	/* rte_rib6_create: a node larger than a chunk */
++	config.ext_sz = 1 << 16;
++	rib = rte_rib6_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib == NULL,
++		"Call succeeded with invalid parameters\n");
++	config.ext_sz = 0;
++
+ 	return TEST_SUCCESS;
+ }
+ 
+@@ -322,6 +337,113 @@ test_tree_traversal(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/* Memory taken from the heaps of all the sockets. */
++static size_t
++heap_used(void)
++{
++	struct rte_malloc_socket_stats stats;
++	size_t used = 0;
++	unsigned int i;
++
++	for (i = 0; i < rte_socket_count(); i++)
++		if (rte_malloc_get_socket_stats(rte_socket_id_by_idx(i), &stats) == 0)
++			used += stats.heap_allocsz_bytes;
++	return used;
++}
++
++/* The address 2001:db8:i::, with the bits of i spread out. */
++static struct rte_ipv6_addr
++addr_of(uint32_t i)
++{
++	struct rte_ipv6_addr ip = RTE_IPV6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0);
++	rte_be32_t v = rte_cpu_to_be_32(i * 2654435761u);
++
++	memcpy(&ip.a[4], &v, sizeof(v));
++	return ip;
++}
++
++/*
++ * A RIB with a limit takes its memory when it is created, and refuses the
++ * routes that need more nodes.
++ */
++int32_t
++test_max_nodes(void)
++{
++	struct rte_rib6_conf config = { .ext_sz = 0, .max_nodes = 3 };
++	const struct rte_ipv6_addr ip1 = RTE_IPV6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
++	const struct rte_ipv6_addr ip2 = RTE_IPV6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
++	const struct rte_ipv6_addr ip3 = RTE_IPV6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3);
++	struct rte_rib6 *rib;
++	size_t used;
++
++	rib = rte_rib6_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib != NULL, "Failed to create RIB\n");
++	used = heap_used();
++
++	/* the second route takes one node more where the two split */
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &ip1, 128) != NULL,
++		"Failed to insert rule\n");
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &ip2, 128) != NULL,
++		"Failed to insert rule\n");
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &ip3, 128) == NULL &&
++		rte_errno == ENOMEM, "Rule inserted beyond the limit\n");
++	rte_rib6_remove(rib, &ip2, 128);
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &ip3, 128) != NULL,
++		"Failed to insert rule\n");
++	RTE_TEST_ASSERT(heap_used() == used, "Memory taken after the creation\n");
++
++	rte_rib6_free(rib);
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * A RIB without limit takes its nodes when they are needed, and gives their
++ * memory back once they are free.
++ */
++int32_t
++test_nodes_on_demand(void)
++{
++	struct rte_rib6_conf config = { .ext_sz = 0, .max_nodes = 0 };
++	const uint32_t n = 100000;
++	struct rte_ipv6_addr ip;
++	struct rte_rib6 *rib;
++	size_t base, full;
++	uint32_t i;
++
++	base = heap_used();
++	rib = rte_rib6_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib != NULL, "Failed to create RIB\n");
++
++	for (i = 0; i < n; i++) {
++		ip = addr_of(i);
++		RTE_TEST_ASSERT(rte_rib6_insert(rib, &ip, 128) != NULL,
++			"Failed to insert rule\n");
++	}
++	full = heap_used();
++	for (i = 0; i < n; i++) {
++		ip = addr_of(i);
++		RTE_TEST_ASSERT(rte_rib6_lookup_exact(rib, &ip, 128) != NULL,
++			"Failed to find rule\n");
++	}
++	for (i = 0; i < n; i++) {
++		ip = addr_of(i);
++		rte_rib6_remove(rib, &ip, 128);
++	}
++	RTE_TEST_ASSERT((heap_used() - base) * 10 < full - base,
++		"Memory of the free nodes kept\n");
++	for (i = 0; i < n; i++) {
++		ip = addr_of(i);
++		RTE_TEST_ASSERT(rte_rib6_insert(rib, &ip, 128) != NULL,
++			"Failed to insert rule\n");
++	}
++
++	rte_rib6_free(rib);
++	RTE_TEST_ASSERT(heap_used() == base, "Memory kept by a freed RIB\n");
++
++	return TEST_SUCCESS;
++}
++
+ static struct unit_test_suite rib6_tests = {
+ 	.suite_name = "rib6 autotest",
+ 	.setup = NULL,
+@@ -333,6 +455,8 @@ static struct unit_test_suite rib6_tests = {
+ 		TEST_CASE(test_get_fn),
+ 		TEST_CASE(test_basic),
+ 		TEST_CASE(test_tree_traversal),
++		TEST_CASE(test_max_nodes),
++		TEST_CASE(test_nodes_on_demand),
+ 		TEST_CASES_END()
+ 	}
+ };
+diff --git a/doc/guides/prog_guide/rib_lib.rst b/doc/guides/prog_guide/rib_lib.rst
+index 24993fc397..2888e071e3 100644
+--- a/doc/guides/prog_guide/rib_lib.rst
++++ b/doc/guides/prog_guide/rib_lib.rst
+@@ -47,7 +47,10 @@ RIB API Overview
+ 
+ RIB has two configuration parameters:
+ 
+-* The maximum number of nodes.
++* The maximum number of nodes, or 0 for no limit.
++  A RIB with a limit takes the memory of all its nodes when it is created.
++  A RIB without limit takes memory by chunks of 64 KB when nodes are needed,
++  and gives a chunk back once its nodes are all free.
+ 
+ * The size of the extension block within each node. This space is used to store
+   additional user defined data.
+diff --git a/lib/fib/rte_fib.h b/lib/fib/rte_fib.h
+index a79389cd40..884339b531 100644
+--- a/lib/fib/rte_fib.h
++++ b/lib/fib/rte_fib.h
+@@ -100,6 +100,7 @@ struct rte_fib_conf {
+ 	enum rte_fib_type type; /**< Type of FIB struct */
+ 	/** Default value returned on lookup if there is no route */
+ 	uint64_t default_nh;
++	/** Most routes, or 0 for no limit: it sizes the RIB of the FIB. */
+ 	int	max_routes;
+ 	/** Size of the node extension in the internal RIB struct */
+ 	unsigned int rib_ext_sz;
+diff --git a/lib/fib/rte_fib6.h b/lib/fib/rte_fib6.h
+index 5ac6f59cca..a8b40d46a8 100644
+--- a/lib/fib/rte_fib6.h
++++ b/lib/fib/rte_fib6.h
+@@ -83,6 +83,7 @@ struct rte_fib6_conf {
+ 	enum rte_fib6_type type; /**< Type of FIB struct */
+ 	/** Default value returned on lookup if there is no route */
+ 	uint64_t default_nh;
++	/** Most routes, or 0 for no limit: it sizes the RIB of the FIB. */
+ 	int	max_routes;
+ 	/** Size of the node extension in the internal RIB struct */
+ 	unsigned int rib_ext_sz;
+diff --git a/lib/rib/meson.build b/lib/rib/meson.build
+index e98f708481..ce0fbb9542 100644
+--- a/lib/rib/meson.build
++++ b/lib/rib/meson.build
+@@ -2,6 +2,6 @@
+ # Copyright(c) 2018 Vladimir Medvedkin <medvedkinv@gmail.com>
+ # Copyright(c) 2019 Intel Corporation
+ 
+-sources = files('rte_rib.c', 'rte_rib6.c')
++sources = files('rib_chunks.c', 'rte_rib.c', 'rte_rib6.c')
+ headers = files('rte_rib.h', 'rte_rib6.h')
+-deps += ['net', 'mempool']
++deps += ['net']
+diff --git a/lib/rib/rib_chunks.c b/lib/rib/rib_chunks.c
+new file mode 100644
+index 0000000000..2369ab2352
+--- /dev/null
++++ b/lib/rib/rib_chunks.c
+@@ -0,0 +1,250 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <rte_bitops.h>
++#include <rte_common.h>
++#include <rte_debug.h>
++#include <rte_malloc.h>
++
++#include "rib_chunks.h"
++
++/* The start of a free object. */
++struct free_obj {
++	struct free_obj *next;
++};
++
++/* Words of free_map for cap chunks, a multiple of 64. */
++static inline size_t
++map_words(uint32_t cap)
++{
++	return (size_t)(cap / 64) * RTE_RIB_CHUNK_CLASSES;
++}
++
++/* The word of free_map holding the bit of chunk i for class cls. */
++static inline uint64_t *
++map_word(const struct rte_rib_chunks *a, unsigned int cls, uint32_t i)
++{
++	return &a->free_map[(size_t)(i / 64) * RTE_RIB_CHUNK_CLASSES + cls];
++}
++
++/* The lowest chunk with free objects of class cls from index i on. */
++static uint32_t
++next_free(const struct rte_rib_chunks *a, unsigned int cls, uint32_t i)
++{
++	uint64_t bits;
++
++	if (i >= a->nb_chunks)
++		return UINT32_MAX;
++	bits = *map_word(a, cls, i) & (UINT64_MAX << (i % 64));
++	while (bits == 0) {
++		i = RTE_ALIGN_FLOOR(i, 64) + 64;
++		if (i >= a->nb_chunks)
++			return UINT32_MAX;
++		bits = *map_word(a, cls, i);
++	}
++	return RTE_ALIGN_FLOOR(i, 64) + rte_ctz64(bits);
++}
++
++static void
++put(struct rte_rib_chunks *a, void *obj, uint32_t i)
++{
++	struct rte_rib_chunk *c = &a->chunks[i];
++	struct rte_rib_chunk_class *k = &a->cls[c->cls];
++	struct free_obj *o = obj;
++
++	o->next = c->free;
++	c->free = o;
++	if (c->n_free++ == 0)
++		*map_word(a, c->cls, i) |= RTE_BIT64(i % 64);
++	if (c->n_free == k->per_chunk)
++		k->n_empty++;
++	if (i < k->first_free)
++		k->first_free = i;
++	k->n_free++;
++}
++
++void
++rte_rib_chunks_init(struct rte_rib_chunks *a, int socket_id,
++	uint32_t max_chunks, bool give_back, unsigned int nb_classes,
++	const uint32_t *sizes)
++{
++	unsigned int k;
++
++	RTE_VERIFY(nb_classes >= 1 && nb_classes <= RTE_RIB_CHUNK_CLASSES);
++	memset(a, 0, sizeof(*a));
++	a->socket_id = socket_id;
++	a->max_chunks = max_chunks;
++	a->give_back = give_back;
++	a->nb_classes = nb_classes;
++	for (k = 0; k < nb_classes; k++) {
++		struct rte_rib_chunk_class *c = &a->cls[k];
++
++		c->size = RTE_ALIGN_CEIL(RTE_MAX(sizes[k],
++			(uint32_t)sizeof(struct free_obj)), sizeof(uint64_t));
++		RTE_VERIFY(c->size <= RTE_RIB_CHUNK_SIZE);
++		c->per_chunk = RTE_RIB_CHUNK_SIZE / c->size;
++		c->first_free = UINT32_MAX;
++	}
++}
++
++void
++rte_rib_chunks_fini(struct rte_rib_chunks *a)
++{
++	while (a->nb_chunks > 0)
++		rte_free(a->chunks[--a->nb_chunks].mem);
++	rte_free(a->chunks);
++	rte_free(a->free_map);
++}
++
++/*
++ * Take a chunk from the system, not cut yet. Returns its index, or
++ * UINT32_MAX at the limit of chunks or without memory.
++ */
++static uint32_t
++new_chunk(struct rte_rib_chunks *a, int *err)
++{
++	uint8_t *mem;
++	uint32_t i;
++
++	if (a->max_chunks != 0 && a->live_chunks == a->max_chunks) {
++		*err = -ENOSPC;
++		return UINT32_MAX;
++	}
++	*err = -ENOMEM;
++	/* the entry of a chunk given back, when there is one, or a new one */
++	i = a->nb_chunks;
++	if (a->live_chunks < a->nb_chunks) {
++		for (i = 0; i < a->nb_chunks; i++)
++			if (a->chunks[i].mem == NULL)
++				break;
++	}
++	if (i == a->chunks_cap) {
++		uint32_t cap = RTE_MAX(64u, 2 * a->chunks_cap);
++		struct rte_rib_chunk *chunks;
++		uint64_t *map;
++
++		chunks = rte_realloc_socket(a->chunks, cap * sizeof(*chunks), 0,
++					    a->socket_id);
++		if (chunks == NULL)
++			return UINT32_MAX;
++		a->chunks = chunks;
++		map = rte_realloc_socket(a->free_map,
++			map_words(cap) * sizeof(*map), 0, a->socket_id);
++		if (map == NULL)
++			return UINT32_MAX;
++		memset(map + map_words(a->chunks_cap), 0,
++		       (map_words(cap) - map_words(a->chunks_cap)) * sizeof(*map));
++		a->free_map = map;
++		a->chunks_cap = cap;
++	}
++	mem = rte_malloc_socket(NULL, RTE_RIB_CHUNK_SIZE, RTE_CACHE_LINE_SIZE,
++				a->socket_id);
++	if (mem == NULL)
++		return UINT32_MAX;
++	if (i == a->nb_chunks)
++		a->nb_chunks++;
++	a->live_chunks++;
++	a->chunks[i] = (struct rte_rib_chunk){
++		.mem = mem,
++		.cls = RTE_RIB_CHUNK_SPARE,
++	};
++	return i;
++}
++
++int
++rte_rib_chunks_reserve(struct rte_rib_chunks *a, uint32_t n)
++{
++	int err;
++
++	for (; n > 0; n--) {
++		if (new_chunk(a, &err) == UINT32_MAX)
++			return err;
++		a->n_spare++;
++	}
++	return 0;
++}
++
++int
++rte_rib_chunks_carve(struct rte_rib_chunks *a, unsigned int cls)
++{
++	struct rte_rib_chunk_class *k = &a->cls[cls];
++	uint32_t i, x;
++	int err;
++
++	if (a->n_spare != 0) {
++		for (i = 0; a->chunks[i].mem == NULL ||
++				a->chunks[i].cls != RTE_RIB_CHUNK_SPARE; i++)
++			;
++		a->n_spare--;
++	} else {
++		i = new_chunk(a, &err);
++		if (i == UINT32_MAX)
++			return err;
++	}
++	a->chunks[i].cls = cls;
++	for (x = 0; x < k->per_chunk; x++)
++		put(a, a->chunks[i].mem + (size_t)x * k->size, i);
++	k->total += k->per_chunk;
++	return 0;
++}
++
++void *
++rte_rib_chunks_take(struct rte_rib_chunks *a, unsigned int cls,
++	uint32_t *chunk)
++{
++	struct rte_rib_chunk_class *k = &a->cls[cls];
++	struct rte_rib_chunk *c;
++	struct free_obj *o;
++
++	if (k->n_free == 0)
++		return NULL;
++	*chunk = k->first_free;
++	c = &a->chunks[*chunk];
++	if (c->n_free == k->per_chunk)
++		k->n_empty--;
++	o = c->free;
++	c->free = o->next;
++	if (--c->n_free == 0) {
++		*map_word(a, cls, *chunk) &= ~RTE_BIT64(*chunk % 64);
++		k->first_free = next_free(a, cls, *chunk + 1);
++	}
++	k->n_free--;
++	return o;
++}
++
++void
++rte_rib_chunks_put(struct rte_rib_chunks *a, void *obj, uint32_t chunk)
++{
++	const struct rte_rib_chunk *c = &a->chunks[chunk];
++	const struct rte_rib_chunk_class *k = &a->cls[c->cls];
++
++	put(a, obj, chunk);
++	if (a->give_back && c->n_free == k->per_chunk && k->n_empty > 1)
++		rte_rib_chunks_give_back(a, chunk);
++}
++
++void
++rte_rib_chunks_give_back(struct rte_rib_chunks *a, uint32_t chunk)
++{
++	struct rte_rib_chunk *c = &a->chunks[chunk];
++	unsigned int cls = c->cls;
++	struct rte_rib_chunk_class *k = &a->cls[cls];
++
++	k->n_free -= c->n_free;
++	k->total -= k->per_chunk;
++	k->n_empty--;
++	a->live_chunks--;
++	*map_word(a, cls, chunk) &= ~RTE_BIT64(chunk % 64);
++	rte_free(c->mem);
++	*c = (struct rte_rib_chunk){ .mem = NULL };
++	if (k->first_free == chunk)
++		k->first_free = next_free(a, cls, chunk + 1);
++	while (a->nb_chunks > 0 && a->chunks[a->nb_chunks - 1].mem == NULL)
++		a->nb_chunks--;
++}
+diff --git a/lib/rib/rib_chunks.h b/lib/rib/rib_chunks.h
+new file mode 100644
+index 0000000000..4497f430e1
+--- /dev/null
++++ b/lib/rib/rib_chunks.h
+@@ -0,0 +1,107 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#ifndef RIB_CHUNKS_H
++#define RIB_CHUNKS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/*
++ * Objects of a few fixed sizes, cut from chunks of memory taken from the
++ * system when objects are needed. A chunk holds objects of one size, its
++ * class, and keeps its own free ones. Objects are taken from the lowest chunk
++ * that has free ones, so that the highest chunks empty first and can be given
++ * back.
++ *
++ * The caller keeps the index of the chunk of each object it takes, and
++ * serializes the calls on an allocator.
++ */
++
++#define RTE_RIB_CHUNK_SIZE	(64 * 1024)
++#define RTE_RIB_CHUNK_CLASSES	2
++/* Class of a chunk taken from the system but not cut yet. */
++#define RTE_RIB_CHUNK_SPARE	UINT8_MAX
++
++struct rte_rib_chunk {
++	uint8_t *mem;		/* NULL: given back to the system */
++	void *free;		/* free objects, chained through their first bytes */
++	uint32_t n_free;
++	uint8_t cls;
++};
++
++/* Objects of one size. */
++struct rte_rib_chunk_class {
++	uint32_t size;
++	uint32_t per_chunk;	/* objects in a chunk */
++	uint32_t first_free;	/* lowest chunk with free objects, UINT32_MAX: none */
++	uint32_t n_empty;	/* chunks whose objects are all free */
++	uint64_t n_free;
++	uint64_t total;		/* objects of the chunks */
++};
++
++struct rte_rib_chunks {
++	struct rte_rib_chunk *chunks;
++	/*
++	 * For every 64 chunks, one word per class: bit i % 64 of the word of
++	 * chunk i is set when the chunk has free objects of that class.
++	 */
++	uint64_t *free_map;
++	uint32_t nb_chunks;	/* entries of chunks in use, given back or not */
++	uint32_t chunks_cap;	/* entries of chunks and bits of free_map */
++	uint32_t live_chunks;	/* chunks not given back */
++	uint32_t n_spare;	/* chunks not cut yet */
++	uint32_t max_chunks;	/* 0: no limit */
++	int socket_id;
++	/* a chunk whose objects are all free is given back, but one per class */
++	bool give_back;
++	uint8_t nb_classes;
++	struct rte_rib_chunk_class cls[RTE_RIB_CHUNK_CLASSES];
++};
++
++/*
++ * Prepare an allocator of objects of nb_classes sizes, up to
++ * RTE_RIB_CHUNK_CLASSES, of at least a pointer each. It takes no memory yet.
++ */
++void
++rte_rib_chunks_init(struct rte_rib_chunks *a, int socket_id,
++	uint32_t max_chunks, bool give_back, unsigned int nb_classes,
++	const uint32_t *sizes);
++
++/* Give back the memory of all the chunks, whatever their objects. */
++void
++rte_rib_chunks_fini(struct rte_rib_chunks *a);
++
++/*
++ * Take n chunks from the system now, to be cut when objects are needed.
++ * Returns -ENOSPC at the limit of chunks, -ENOMEM without memory.
++ */
++int
++rte_rib_chunks_reserve(struct rte_rib_chunks *a, uint32_t n);
++
++/*
++ * Cut a chunk into free objects of class cls: the lowest one not cut yet,
++ * or else a chunk taken from the system. Returns -ENOSPC at the limit of
++ * chunks, -ENOMEM without memory.
++ */
++int
++rte_rib_chunks_carve(struct rte_rib_chunks *a, unsigned int cls);
++
++/*
++ * Take a free object of class cls and the index of its chunk, or NULL if
++ * there is none: no chunk is taken.
++ */
++void *
++rte_rib_chunks_take(struct rte_rib_chunks *a, unsigned int cls,
++	uint32_t *chunk);
++
++/* An object taken from chunk is free again. */
++void
++rte_rib_chunks_put(struct rte_rib_chunks *a, void *obj, uint32_t chunk);
++
++/* Give a chunk whose objects are all free back to the system. */
++void
++rte_rib_chunks_give_back(struct rte_rib_chunks *a, uint32_t chunk);
++
++#endif /* RIB_CHUNKS_H */
+diff --git a/lib/rib/rte_rib.c b/lib/rib/rte_rib.c
+index 34cfbd1ed4..5d1df2bc0d 100644
+--- a/lib/rib/rte_rib.c
++++ b/lib/rib/rte_rib.c
+@@ -11,12 +11,12 @@
+ #include <rte_eal_memconfig.h>
+ #include <rte_errno.h>
+ #include <rte_malloc.h>
+-#include <rte_mempool.h>
+ #include <rte_string_fns.h>
+ #include <rte_tailq.h>
+ 
+ #include <rte_rib.h>
+ 
++#include "rib_chunks.h"
+ #include "rib_log.h"
+ 
+ RTE_LOG_REGISTER_DEFAULT(rib_logtype, INFO);
+@@ -40,6 +40,7 @@ struct rte_rib_node {
+ 	uint32_t	ip;
+ 	uint8_t		depth;
+ 	uint8_t		flag;
++	uint32_t	chunk;
+ 	uint64_t	nh;
+ 	uint64_t ext[];
+ };
+@@ -47,7 +48,7 @@ struct rte_rib_node {
+ struct rte_rib {
+ 	char		name[RTE_RIB_NAMESIZE];
+ 	struct rte_rib_node	*tree;
+-	struct rte_mempool	*node_pool;
++	struct rte_rib_chunks	nodes;
+ 	uint32_t		cur_nodes;
+ 	uint32_t		cur_routes;
+ 	uint32_t		max_nodes;
+@@ -86,11 +87,15 @@ static struct rte_rib_node *
+ node_alloc(struct rte_rib *rib)
+ {
+ 	struct rte_rib_node *ent;
+-	int ret;
++	uint32_t chunk;
+ 
+-	ret = rte_mempool_get(rib->node_pool, (void *)&ent);
+-	if (unlikely(ret != 0))
++	if (rib->max_nodes != 0 && rib->cur_nodes == rib->max_nodes)
+ 		return NULL;
++	if (rib->nodes.cls[0].n_free == 0 &&
++			rte_rib_chunks_carve(&rib->nodes, 0) != 0)
++		return NULL;
++	ent = rte_rib_chunks_take(&rib->nodes, 0, &chunk);
++	ent->chunk = chunk;
+ 	++rib->cur_nodes;
+ 	return ent;
+ }
+@@ -99,7 +104,7 @@ static void
+ node_free(struct rte_rib *rib, struct rte_rib_node *ent)
+ {
+ 	--rib->cur_nodes;
+-	rte_mempool_put(rib->node_pool, ent);
++	rte_rib_chunks_put(&rib->nodes, ent, ent->chunk);
+ }
+ 
+ RTE_EXPORT_SYMBOL(rte_rib_lookup)
+@@ -416,30 +421,27 @@ rte_rib_create(const char *name, int socket_id, const struct rte_rib_conf *conf)
+ 	struct rte_rib *rib = NULL;
+ 	struct rte_tailq_entry *te;
+ 	struct rte_rib_list *rib_list;
+-	struct rte_mempool *node_pool;
++	struct rte_rib_chunks nodes;
++	uint32_t node_size;
+ 
+ 	/* Check user arguments. */
+-	if (unlikely(name == NULL || conf == NULL || conf->max_nodes <= 0)) {
++	if (unlikely(name == NULL || conf == NULL || socket_id < SOCKET_ID_ANY ||
++			conf->max_nodes < 0 ||
++			conf->ext_sz > RTE_RIB_CHUNK_SIZE -
++			sizeof(struct rte_rib_node))) {
+ 		rte_errno = EINVAL;
+ 		return NULL;
+ 	}
+-
+-	snprintf(mem_name, sizeof(mem_name), "MP_%s", name);
+-	/*
+-	 * Nodes are small, CPU-only objects: skip cache-line alignment and
+-	 * memory-channel spreading, which otherwise grow each object well
+-	 * beyond sizeof(struct rte_rib_node), and IOVA contiguity, which
+-	 * only matters for device access.
+-	 */
+-	node_pool = rte_mempool_create(mem_name, conf->max_nodes,
+-		sizeof(struct rte_rib_node) + conf->ext_sz, 0, 0,
+-		NULL, NULL, NULL, NULL, socket_id,
+-		RTE_MEMPOOL_F_NO_SPREAD | RTE_MEMPOOL_F_NO_CACHE_ALIGN |
+-		RTE_MEMPOOL_F_NO_IOVA_CONTIG);
+-
+-	if (node_pool == NULL) {
+-		RIB_LOG(ERR,
+-			"Can not allocate mempool for RIB %s", name);
++	node_size = sizeof(struct rte_rib_node) + conf->ext_sz;
++
++	/* without limit, the nodes are taken when needed and given back */
++	rte_rib_chunks_init(&nodes, socket_id, 0, conf->max_nodes == 0, 1,
++		&node_size);
++	if (rte_rib_chunks_reserve(&nodes, ((uint64_t)conf->max_nodes +
++			nodes.cls[0].per_chunk - 1) / nodes.cls[0].per_chunk) != 0) {
++		RIB_LOG(ERR, "Can not allocate nodes for RIB %s", name);
++		rte_rib_chunks_fini(&nodes);
++		rte_errno = ENOMEM;
+ 		return NULL;
+ 	}
+ 
+@@ -481,7 +483,7 @@ rte_rib_create(const char *name, int socket_id, const struct rte_rib_conf *conf)
+ 	rte_strlcpy(rib->name, name, sizeof(rib->name));
+ 	rib->tree = NULL;
+ 	rib->max_nodes = conf->max_nodes;
+-	rib->node_pool = node_pool;
++	rib->nodes = nodes;
+ 	te->data = (void *)rib;
+ 	TAILQ_INSERT_TAIL(rib_list, te, next);
+ 
+@@ -493,7 +495,7 @@ rte_rib_create(const char *name, int socket_id, const struct rte_rib_conf *conf)
+ 	rte_free(te);
+ exit:
+ 	rte_mcfg_tailq_write_unlock();
+-	rte_mempool_free(node_pool);
++	rte_rib_chunks_fini(&nodes);
+ 
+ 	return NULL;
+ }
+@@ -530,7 +532,6 @@ rte_rib_free(struct rte_rib *rib)
+ {
+ 	struct rte_tailq_entry *te;
+ 	struct rte_rib_list *rib_list;
+-	struct rte_rib_node *tmp = NULL;
+ 
+ 	if (rib == NULL)
+ 		return;
+@@ -549,11 +550,7 @@ rte_rib_free(struct rte_rib *rib)
+ 
+ 	rte_mcfg_tailq_write_unlock();
+ 
+-	while ((tmp = rte_rib_get_nxt(rib, 0, 0, tmp,
+-			RTE_RIB_GET_NXT_ALL)) != NULL)
+-		rte_rib_remove(rib, tmp->ip, tmp->depth);
+-
+-	rte_mempool_free(rib->node_pool);
++	rte_rib_chunks_fini(&rib->nodes);
+ 	rte_free(rib);
+ 	rte_free(te);
+ }
+diff --git a/lib/rib/rte_rib.h b/lib/rib/rte_rib.h
+index c325b3e361..92c6e46ab7 100644
+--- a/lib/rib/rte_rib.h
++++ b/lib/rib/rte_rib.h
+@@ -41,10 +41,15 @@ struct rte_rib_conf {
+ 	/**
+ 	 * Size of extension block inside rte_rib_node.
+ 	 * This space could be used to store additional user
+-	 * defined data.
++	 * defined data. A node with its extension takes at most 64 KB.
+ 	 */
+ 	size_t	ext_sz;
+-	/* size of rte_rib_node's pool */
++	/**
++	 * Most nodes of the RIB, whose memory is taken when the RIB is
++	 * created, or 0 for no limit: the memory is then taken by chunks
++	 * when nodes are needed, and a chunk is given back once its nodes
++	 * are all free.
++	 */
+ 	int	max_nodes;
+ };
+ 
+diff --git a/lib/rib/rte_rib6.c b/lib/rib/rte_rib6.c
+index 808aac79ce..8dda24201a 100644
+--- a/lib/rib/rte_rib6.c
++++ b/lib/rib/rte_rib6.c
+@@ -12,12 +12,12 @@
+ #include <rte_errno.h>
+ #include <rte_log.h>
+ #include <rte_malloc.h>
+-#include <rte_mempool.h>
+ #include <rte_string_fns.h>
+ #include <rte_tailq.h>
+ 
+ #include <rte_rib6.h>
+ 
++#include "rib_chunks.h"
+ #include "rib_log.h"
+ #include "rib6_internal.h"
+ 
+@@ -39,13 +39,14 @@ struct rte_rib6_node {
+ 	struct rte_ipv6_addr	ip;
+ 	uint8_t			depth;
+ 	uint8_t			flag;
++	uint32_t		chunk;
+ 	uint64_t ext[];
+ };
+ 
+ struct rte_rib6 {
+ 	char		name[RTE_RIB6_NAMESIZE];
+ 	struct rte_rib6_node	*tree;
+-	struct rte_mempool	*node_pool;
++	struct rte_rib_chunks	nodes;
+ 	uint32_t		cur_nodes;
+ 	uint32_t		cur_routes;
+ 	int			max_nodes;
+@@ -100,11 +101,15 @@ static struct rte_rib6_node *
+ node_alloc(struct rte_rib6 *rib)
+ {
+ 	struct rte_rib6_node *ent;
+-	int ret;
++	uint32_t chunk;
+ 
+-	ret = rte_mempool_get(rib->node_pool, (void *)&ent);
+-	if (unlikely(ret != 0))
++	if (rib->max_nodes != 0 && rib->cur_nodes == (uint32_t)rib->max_nodes)
+ 		return NULL;
++	if (rib->nodes.cls[0].n_free == 0 &&
++			rte_rib_chunks_carve(&rib->nodes, 0) != 0)
++		return NULL;
++	ent = rte_rib_chunks_take(&rib->nodes, 0, &chunk);
++	ent->chunk = chunk;
+ 	++rib->cur_nodes;
+ 	return ent;
+ }
+@@ -113,7 +118,7 @@ static void
+ node_free(struct rte_rib6 *rib, struct rte_rib6_node *ent)
+ {
+ 	--rib->cur_nodes;
+-	rte_mempool_put(rib->node_pool, ent);
++	rte_rib_chunks_put(&rib->nodes, ent, ent->chunk);
+ }
+ 
+ RTE_EXPORT_SYMBOL(rte_rib6_lookup)
+@@ -479,30 +484,27 @@ rte_rib6_create(const char *name, int socket_id,
+ 	struct rte_rib6 *rib = NULL;
+ 	struct rte_tailq_entry *te;
+ 	struct rte_rib6_list *rib6_list;
+-	struct rte_mempool *node_pool;
++	struct rte_rib_chunks nodes;
++	uint32_t node_size;
+ 
+ 	/* Check user arguments. */
+-	if (unlikely(name == NULL || conf == NULL || conf->max_nodes <= 0)) {
++	if (unlikely(name == NULL || conf == NULL || socket_id < SOCKET_ID_ANY ||
++			conf->max_nodes < 0 ||
++			conf->ext_sz > RTE_RIB_CHUNK_SIZE -
++			sizeof(struct rte_rib6_node))) {
+ 		rte_errno = EINVAL;
+ 		return NULL;
+ 	}
+-
+-	snprintf(mem_name, sizeof(mem_name), "MP_%s", name);
+-	/*
+-	 * Nodes are small, CPU-only objects: skip cache-line alignment and
+-	 * memory-channel spreading, which otherwise grow each object well
+-	 * beyond sizeof(struct rte_rib6_node), and IOVA contiguity, which
+-	 * only matters for device access.
+-	 */
+-	node_pool = rte_mempool_create(mem_name, conf->max_nodes,
+-		sizeof(struct rte_rib6_node) + conf->ext_sz, 0, 0,
+-		NULL, NULL, NULL, NULL, socket_id,
+-		RTE_MEMPOOL_F_NO_SPREAD | RTE_MEMPOOL_F_NO_CACHE_ALIGN |
+-		RTE_MEMPOOL_F_NO_IOVA_CONTIG);
+-
+-	if (node_pool == NULL) {
+-		RIB_LOG(ERR,
+-			"Can not allocate mempool for RIB6 %s", name);
++	node_size = sizeof(struct rte_rib6_node) + conf->ext_sz;
++
++	/* without limit, the nodes are taken when needed and given back */
++	rte_rib_chunks_init(&nodes, socket_id, 0, conf->max_nodes == 0, 1,
++		&node_size);
++	if (rte_rib_chunks_reserve(&nodes, ((uint64_t)conf->max_nodes +
++			nodes.cls[0].per_chunk - 1) / nodes.cls[0].per_chunk) != 0) {
++		RIB_LOG(ERR, "Can not allocate nodes for RIB6 %s", name);
++		rte_rib_chunks_fini(&nodes);
++		rte_errno = ENOMEM;
+ 		return NULL;
+ 	}
+ 
+@@ -544,7 +546,7 @@ rte_rib6_create(const char *name, int socket_id,
+ 	rte_strlcpy(rib->name, name, sizeof(rib->name));
+ 	rib->tree = NULL;
+ 	rib->max_nodes = conf->max_nodes;
+-	rib->node_pool = node_pool;
++	rib->nodes = nodes;
+ 
+ 	te->data = (void *)rib;
+ 	TAILQ_INSERT_TAIL(rib6_list, te, next);
+@@ -557,7 +559,7 @@ rte_rib6_create(const char *name, int socket_id,
+ 	rte_free(te);
+ exit:
+ 	rte_mcfg_tailq_write_unlock();
+-	rte_mempool_free(node_pool);
++	rte_rib_chunks_fini(&nodes);
+ 
+ 	return NULL;
+ }
+@@ -599,7 +601,6 @@ rte_rib6_free(struct rte_rib6 *rib)
+ {
+ 	struct rte_tailq_entry *te;
+ 	struct rte_rib6_list *rib6_list;
+-	struct rte_rib6_node *tmp = NULL;
+ 
+ 	if (unlikely(rib == NULL)) {
+ 		rte_errno = EINVAL;
+@@ -620,11 +621,7 @@ rte_rib6_free(struct rte_rib6 *rib)
+ 
+ 	rte_mcfg_tailq_write_unlock();
+ 
+-	while ((tmp = rte_rib6_get_nxt(rib, 0, 0, tmp,
+-			RTE_RIB6_GET_NXT_ALL)) != NULL)
+-		rte_rib6_remove(rib, &tmp->ip, tmp->depth);
+-
+-	rte_mempool_free(rib->node_pool);
++	rte_rib_chunks_fini(&rib->nodes);
+ 
+ 	rte_free(rib);
+ 	rte_free(te);
+diff --git a/lib/rib/rte_rib6.h b/lib/rib/rte_rib6.h
+index e3fb464ae6..2d51bab835 100644
+--- a/lib/rib/rte_rib6.h
++++ b/lib/rib/rte_rib6.h
+@@ -39,10 +39,15 @@ struct rte_rib6_conf {
+ 	/**
+ 	 * Size of extension block inside rte_rib6_node.
+ 	 * This space could be used to store additional user
+-	 * defined data.
++	 * defined data. A node with its extension takes at most 64 KB.
+ 	 */
+ 	size_t	ext_sz;
+-	/* size of rte_rib6_node's pool */
++	/**
++	 * Most nodes of the RIB, whose memory is taken when the RIB is
++	 * created, or 0 for no limit: the memory is then taken by chunks
++	 * when nodes are needed, and a chunk is given back once its nodes
++	 * are all free.
++	 */
+ 	int	max_nodes;
+ };
+ 
+-- 
+2.43.0
+

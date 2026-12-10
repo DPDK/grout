@@ -40,3 +40,11 @@ struct vrf_fib_ops {
 };
 
 void vrf_fib_ops_register(addr_family_t af, const struct vrf_fib_ops *);
+
+#ifdef HAVE_RTE_FIB_PCTRIE
+struct rte_fib_pool;
+
+// Pool of the nodes of the PCTRIE FIBs of all the VRFs, IPv4 and IPv6, created
+// on first use. Returns NULL and sets rte_errno if it cannot be created.
+struct rte_fib_pool *vrf_fib_pool(void);
+#endif

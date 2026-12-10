@@ -82,10 +82,10 @@ GROUT_OVERRIDE_RP_FILTER=true
 # Per-interface control plane/loopback mbuf pool size (default: 256).
 #GROUT_CP_MEMPOOL_SIZE=256
 
-# IPv4 FIB algorithm: DIR24_8 or DUMMY. Only use DUMMY for testing
+# IPv4 FIB algorithm: DIR24_8, PCTRIE or DUMMY. Only use DUMMY for testing
 # (default: DIR24_8).
 #GROUT_FIB4_ALGORITHM=DIR24_8
 
-# IPv6 FIB algorithm: TRIE or DUMMY. Only use DUMMY for testing
+# IPv6 FIB algorithm: TRIE, PCTRIE or DUMMY. Only use DUMMY for testing
 # (default: TRIE).
 #GROUT_FIB6_ALGORITHM=TRIE

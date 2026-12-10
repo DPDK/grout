@@ -19,6 +19,10 @@
 #include <event2/event.h>
 #include <rte_errno.h>
 #include <rte_fib6.h>
+#ifdef HAVE_RTE_FIB_PCTRIE
+#include <rte_fib_pctrie.h>
+#endif
+#include <rte_malloc.h>
 #include <rte_rib6.h>
 
 #include <errno.h>
@@ -47,6 +51,11 @@ static inline uint32_t fib6_get_max_routes(const struct iface *vrf) {
 	return iface_info_vrf(vrf)->ipv6.max_routes;
 }
 
+// A PCTRIE FIB has no tbl8 and takes its RIB nodes when routes need them.
+static inline bool fib6_has_limit(void) {
+	return strcmp(gr_config.fib6_algorithm, "PCTRIE") != 0;
+}
+
 static inline uint32_t fib6_get_num_tbl8(const struct iface *vrf) {
 	return iface_info_vrf(vrf)->ipv6.num_tbl8;
 }
@@ -63,14 +72,45 @@ static struct rte_fib6 *get_fib6(uint16_t vrf_id) {
 	return fib;
 }
 
+#ifdef HAVE_RTE_FIB_PCTRIE
+// The PCTRIE FIBs of all the VRFs, for the lookups across them.
+static struct rte_fib6_group *fib6_group;
+
+static struct rte_fib6_group *get_fib6_group(void) {
+	if (fib6_group == NULL) {
+		struct rte_fib6_group_conf conf = {.type = RTE_FIB6_PCTRIE};
+
+		fib6_group = rte_fib6_group_create(&conf);
+	}
+	return fib6_group;
+}
+#endif
+
+// The dataplane structures of the FIBs, by VRF ID.
+static void **fib6_dps;
+
 static struct rte_fib6 *create_fib6(const struct iface *vrf) {
 	struct rte_fib6_conf conf = {
 		.default_nh = 0,
 		.max_routes = fib6_get_max_routes(vrf),
 		.rib_ext_sz = sizeof(gr_nh_origin_t),
 	};
+#ifdef HAVE_RTE_FIB_PCTRIE
+	struct rte_fib_pctrie_conf pctrie = {0};
+#endif
 	if (strcmp(gr_config.fib6_algorithm, "DUMMY") == 0) {
 		conf.type = RTE_FIB6_DUMMY;
+	} else if (strcmp(gr_config.fib6_algorithm, "PCTRIE") == 0) {
+#ifdef HAVE_RTE_FIB_PCTRIE
+		pctrie.pool = vrf_fib_pool();
+		pctrie.group6 = get_fib6_group();
+		if (pctrie.pool == NULL || pctrie.group6 == NULL)
+			return errno_set_null(rte_errno);
+		conf.type = RTE_FIB6_PCTRIE;
+		conf.pctrie.conf = &pctrie;
+#else
+		return errno_set_null(ENOTSUP);
+#endif
 	} else {
 		conf.type = RTE_FIB6_TRIE;
 		conf.trie.nh_sz = RTE_FIB6_TRIE_8B;
@@ -104,15 +144,20 @@ static int fib6_init(struct iface *vrf) {
 	struct gr_iface_info_vrf_fib *conf = &iface_info_vrf(vrf)->ipv6;
 	struct rte_fib6 *fib;
 
-	if (!conf->max_routes)
-		conf->max_routes = max_routes_default;
-	if (!conf->num_tbl8)
-		conf->num_tbl8 = fib6_auto_tbl8(conf->max_routes);
+	if (fib6_has_limit()) {
+		if (!conf->max_routes)
+			conf->max_routes = max_routes_default;
+		if (!conf->num_tbl8)
+			conf->num_tbl8 = fib6_auto_tbl8(conf->max_routes);
+	} else if (conf->max_routes || conf->num_tbl8) {
+		return errno_set(ENOTSUP);
+	}
 
 	LOG(INFO,
-	    "creating IPv6 FIB for VRF %s(%u) max_routes=%u num_tbl8=%u",
+	    "creating IPv6 FIB for VRF %s(%u) algorithm=%s max_routes=%u num_tbl8=%u",
 	    vrf->name,
 	    vrf->id,
+	    gr_config.fib6_algorithm,
 	    conf->max_routes,
 	    conf->num_tbl8);
 
@@ -121,6 +166,7 @@ static int fib6_init(struct iface *vrf) {
 		return errno_log(errno, "create_fib6");
 
 	iface_info_vrf(vrf)->fib6 = fib;
+	fib6_dps[vrf->id] = rte_fib6_get_dp(fib);
 	return 0;
 }
 
@@ -147,6 +193,21 @@ static inline struct nexthop *nh_id_to_ptr(uintptr_t id) {
 	return (struct nexthop *)id;
 }
 
+// The nexthop of a FIB entry, resolved with the flow ID for a nexthop group.
+static inline const struct nexthop *fib6_nh(uintptr_t nh_id, uint32_t flow_id) {
+	if (nh_id == 0)
+		return errno_set_null(EHOSTUNREACH);
+
+	const struct nexthop *nh = nh_id_to_ptr(nh_id);
+	if (nh->type == GR_NH_T_GROUP) {
+		nh = nexthop_group_get_nh(nexthop_info_group(nh), flow_id);
+		if (unlikely(nh == NULL))
+			return errno_set_null(ENONET);
+	}
+
+	return nh;
+}
+
 const struct nexthop *
 fib6_lookup(uint16_t vrf_id, uint16_t iface_id, const struct rte_ipv6_addr *ip, uint32_t flow_id) {
 	struct rte_fib6 *fib6 = get_fib6(vrf_id);
@@ -159,17 +220,45 @@ fib6_lookup(uint16_t vrf_id, uint16_t iface_id, const struct rte_ipv6_addr *ip, 
 
 	scoped_ip = addr6_linklocal_scope(ip, &tmp, iface_id);
 	rte_fib6_lookup_bulk(fib6, scoped_ip, &nh_id, 1);
-	if (nh_id == 0)
-		return errno_set_null(EHOSTUNREACH);
+	return fib6_nh(nh_id, flow_id);
+}
 
-	const struct nexthop *nh = nh_id_to_ptr(nh_id);
-	if (nh->type == GR_NH_T_GROUP) {
-		nh = nexthop_group_get_nh(nexthop_info_group(nh), flow_id);
-		if (unlikely(nh == NULL))
-			return errno_set_null(ENONET);
+void fib6_lookup_bulk(
+	unsigned n,
+	const uint16_t *vrf_ids,
+	const uint16_t *iface_ids,
+	const struct rte_ipv6_addr *const *ips,
+	const uint32_t *flow_ids,
+	const struct nexthop **nhs
+) {
+	if (n == 0)
+		return;
+#ifdef HAVE_RTE_FIB_PCTRIE
+	// all the FIBs are in the group with the PCTRIE algorithm
+	if (fib6_group != NULL) {
+		struct rte_ipv6_addr scoped_ips[RTE_GRAPH_BURST_SIZE];
+		uint64_t nh_ids[RTE_GRAPH_BURST_SIZE];
+		void *dps[RTE_GRAPH_BURST_SIZE];
+		struct rte_ipv6_addr tmp;
+		bool no_fib = false;
+
+		RTE_ASSERT(n <= RTE_GRAPH_BURST_SIZE);
+		for (unsigned i = 0; i < n; i++) {
+			dps[i] = fib6_dps[vrf_ids[i]];
+			no_fib |= dps[i] == NULL;
+			scoped_ips[i] = *addr6_linklocal_scope(ips[i], &tmp, iface_ids[i]);
+		}
+		// an interface leaving its VRF has vrf_id 0 while its packets are in flight
+		if (likely(!no_fib)) {
+			rte_fib6_group_lookup_bulk(fib6_group, dps, scoped_ips, nh_ids, n);
+			for (unsigned i = 0; i < n; i++)
+				nhs[i] = fib6_nh(nh_ids[i], flow_ids[i]);
+			return;
+		}
 	}
-
-	return nh;
+#endif
+	for (unsigned i = 0; i < n; i++)
+		nhs[i] = fib6_lookup(vrf_ids[i], iface_ids[i], ips[i], flow_ids[i]);
 }
 
 struct nexthop *rib6_lookup(uint16_t vrf_id, uint16_t iface_id, const struct rte_ipv6_addr *ip) {
@@ -746,8 +835,8 @@ static void rib6_metrics_collect(struct metrics_writer *w) {
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		uint32_t used_tbl8, total_tbl8;
 		struct rte_fib6 *fib = iface_info_vrf(vrf_iface)->fib6;
-		if (fib != NULL) {
-			rte_fib6_tbl8_get_stats(fib, &used_tbl8, &total_tbl8);
+		// a FIB without tbl8 (PCTRIE) has none to report
+		if (fib != NULL && rte_fib6_tbl8_get_stats(fib, &used_tbl8, &total_tbl8) == 0) {
 			metric_emit(&ctx, &m_max_tbl8, total_tbl8);
 			metric_emit(&ctx, &m_used_tbl8, used_tbl8);
 		}
@@ -868,6 +957,8 @@ static int fib6_reconfig(struct iface *vrf) {
 	struct gr_iface_info_vrf_fib *conf = &iface_info_vrf(vrf)->ipv6;
 	struct rte_fib6 *old_fib, *new_fib;
 
+	if (!fib6_has_limit())
+		return errno_set(ENOTSUP);
 	if (!conf->max_routes)
 		conf->max_routes = max_routes_default;
 	if (!conf->num_tbl8)
@@ -888,6 +979,7 @@ static int fib6_reconfig(struct iface *vrf) {
 	rib6_iter_vrf(rte_fib6_get_rib(old_fib), vrf->id, &iter);
 
 	iface_info_vrf(vrf)->fib6 = new_fib;
+	fib6_dps[vrf->id] = rte_fib6_get_dp(new_fib);
 	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
 	rte_fib6_free(old_fib);
 
@@ -903,9 +995,9 @@ static struct api_out fib6_info_list(const void *request, struct api_ctx *ctx) {
 
 	if (req->vrf_id == GR_VRF_ID_UNDEF) {
 		info.vrf_id = GR_VRF_ID_UNDEF;
-		info.max_routes = max_routes_default;
+		info.max_routes = fib6_has_limit() ? max_routes_default : 0;
 		info.used_routes = 0;
-		info.num_tbl8 = fib6_auto_tbl8(max_routes_default);
+		info.num_tbl8 = fib6_has_limit() ? fib6_auto_tbl8(max_routes_default) : 0;
 		info.used_tbl8 = 0;
 		api_send(ctx, sizeof(info), &info);
 	}
@@ -921,6 +1013,9 @@ static struct api_out fib6_info_list(const void *request, struct api_ctx *ctx) {
 		info.used_routes = fib6_total_routes(v);
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		struct rte_fib6 *fib = iface_info_vrf(vrf)->fib6;
+		// a FIB without tbl8 (PCTRIE) leaves them unchanged
+		info.num_tbl8 = 0;
+		info.used_tbl8 = 0;
 		if (fib != NULL)
 			rte_fib6_tbl8_get_stats(fib, &info.used_tbl8, &info.num_tbl8);
 #else
@@ -934,10 +1029,17 @@ static struct api_out fib6_info_list(const void *request, struct api_ctx *ctx) {
 }
 
 static void route6_fini(struct event_base *) {
+#ifdef HAVE_RTE_FIB_PCTRIE
+	// the group is freed with its last FIB
+	rte_fib6_group_free(fib6_group);
+	fib6_group = NULL;
+#endif
 	free(route_counts);
 	route_counts = NULL;
 	free(route_prefixlens);
 	route_prefixlens = NULL;
+	rte_free(fib6_dps);
+	fib6_dps = NULL;
 }
 
 static void route6_init(struct event_base *) {
@@ -948,6 +1050,11 @@ static void route6_init(struct event_base *) {
 	route_prefixlens = calloc(gr_config.max_ifaces, sizeof(*route_prefixlens));
 	if (route_prefixlens == NULL)
 		ABORT("calloc(route_prefixlens)");
+	fib6_dps = rte_calloc(
+		__func__, gr_config.max_ifaces, sizeof(*fib6_dps), RTE_CACHE_LINE_SIZE
+	);
+	if (fib6_dps == NULL)
+		ABORT("rte_calloc(fib6_dps)");
 }
 
 static struct module route6_module = {
@@ -978,6 +1085,7 @@ static void fib6_fini(struct iface *vrf) {
 		vec_free(ctx.entries);
 
 		iface_info_vrf(vrf)->fib6 = NULL;
+		fib6_dps[vrf->id] = NULL;
 
 		rte_fib6_free(fib);
 	}
@@ -990,6 +1098,8 @@ static struct api_out fib6_default_set(const void *request, struct api_ctx *) {
 
 	if (req->max_routes == 0)
 		return api_out(0, 0, NULL);
+	if (!fib6_has_limit())
+		return api_out(ENOTSUP, 0, NULL);
 
 	if (req->max_routes != max_routes_default) {
 		LOG(INFO, "IPv6 default max_routes %u -> %u", max_routes_default, req->max_routes);

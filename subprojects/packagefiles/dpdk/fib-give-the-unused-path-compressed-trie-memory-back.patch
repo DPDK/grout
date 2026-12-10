@@ -1,0 +1,385 @@
+From ec93ec3b1d75cb60d324bedcc80c753e3b49c74d Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Wed, 2 Dec 2026 12:51:14 +0100
+Subject: [PATCH dpdk 07/10] fib: give the unused path-compressed trie memory
+ back
+
+A pool kept every chunk it had taken: a FIB that once held a large
+routing table kept that memory once its routes were deleted, and a
+freed FIB left its memory to the pool.
+
+The chunk allocator takes nodes from the lowest chunk that has free
+ones, so that the highest chunks empty first. At the end of each update
+and when a FIB is freed, give back the chunks whose nodes are all free,
+but one of each kind for the next updates and those holding the skips
+the deletes may need, with half a chunk to spare: routes that come and
+go around the limit of a chunk do not take and give back a chunk at
+each update. The chunks are only walked when one of them can be given
+back. A chunk holding nodes that wait for the readers is kept until
+their grace period is over.
+
+Nodes are never moved: a chunk keeps its memory as long as one of its
+nodes is in use, so after random deletes the pool may hold much more
+than the nodes in use.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_fib_pctrie.c        | 200 +++++++++++++++++++++++++++++-
+ doc/guides/prog_guide/fib_lib.rst |   7 ++
+ lib/fib/pctrie.c                  |  63 ++++++++--
+ 3 files changed, 259 insertions(+), 11 deletions(-)
+
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+index 6ab00d50b3..bb285b452c 100644
+--- a/app/test/test_fib_pctrie.c
++++ b/app/test/test_fib_pctrie.c
+@@ -1462,7 +1462,8 @@ test_defaults(void)
+ 
+ /*
+  * A pool takes memory chunk by chunk when nodes are needed, and without a
+- * limit an add never runs out of nodes. Deletes keep the memory.
++ * limit an add never runs out of nodes. Once the routes are deleted, it only
++ * keeps one chunk of each kind of node.
+  */
+ static int
+ test_pool_grow(void)
+@@ -1512,10 +1513,200 @@ test_pool_grow(void)
+ 		TEST_ASSERT_SUCCESS(tfib_del(&f, k, 128), "delete failed");
+ 	}
+ 	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
+-	TEST_ASSERT(st.used == 0 && st.size == size, "%zu bytes used, pool of %zu",
+-		st.used, st.size);
++	TEST_ASSERT(st.used == 0 && st.size <= 2 * RTE_RIB_CHUNK_SIZE,
++		"%zu bytes used, pool of %zu", st.used, st.size);
++	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
++	tfib_free(&f);
++	rte_fib_pool_free(pool);
++	return TEST_SUCCESS;
++}
++
++static size_t
++pool_size(struct rte_fib_pool *pool)
++{
++	struct rte_fib_pool_stats st;
++
++	if (rte_fib_pool_get_stats(pool, &st) != 0)
++		return SIZE_MAX;
++	return st.size;
++}
++
++/* Add or delete lone /128 routes, one skip each, in distinct root slots. */
++static int
++lone_routes(struct tfib *f, unsigned int first, unsigned int n, bool add)
++{
++	uint8_t k[KEY_MAX];
++	unsigned int i;
++
++	key(k, "20010db8000000000000000000000001");
++	for (i = first; i < first + n; i++) {
++		k[0] = 0x20 + i / 256;
++		k[1] = i % 256;
++		if (add)
++			TEST_ASSERT_SUCCESS(tfib_add(f, k, 128, 1), "add %u failed", i);
++		else
++			TEST_ASSERT_SUCCESS(tfib_del(f, k, 128), "delete %u failed", i);
++	}
++	return TEST_SUCCESS;
++}
++
++/*
++ * The chunks whose nodes are all free are given back to the system, but one
++ * of each kind: a route added and deleted again and again does not take and
++ * give back a chunk each time. A freed FIB gives its memory back.
++ */
++static int
++test_pool_shrink(void)
++{
++	struct rte_fib_pool_conf pconf = { .type = RTE_FIB_POOL_PCTRIE };
++	struct rte_fib_pool *pool;
++	size_t size, spare;
++	unsigned int i;
++	struct tfib a, b;
++
++	pool = rte_fib_pool_create(__func__, SOCKET_ID_ANY, &pconf);
++	TEST_ASSERT_NOT_NULL(pool, "pool create failed");
++	TEST_ASSERT_SUCCESS(tfib_create_shared(&a, "pctrie_shrink_a", true, 16, pool),
++		"FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_create_shared(&b, "pctrie_shrink_b", true, 16, pool),
++		"FIB create failed");
++
++	TEST_ASSERT_SUCCESS(lone_routes(&a, 0, 20000, true), "add");
++	size = pool_size(pool);
++	TEST_ASSERT(size >= 20000 * sizeof(struct pctrie_skip), "pool of %zu bytes",
++		size);
++	TEST_ASSERT_SUCCESS(lone_routes(&a, 0, 20000, false), "delete");
++	spare = pool_size(pool);
++	TEST_ASSERT(spare <= 2 * RTE_RIB_CHUNK_SIZE, "%zu bytes kept", spare);
++	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(a.dp, NULL), "check failed");
++
++	for (i = 0; i < 10; i++) {
++		TEST_ASSERT_SUCCESS(lone_routes(&a, 0, 1, true), "add");
++		TEST_ASSERT_SUCCESS(lone_routes(&a, 0, 1, false), "delete");
++		TEST_ASSERT_EQUAL(pool_size(pool), spare,
++			"memory taken and given back by one route");
++	}
++
++	/* a freed FIB gives its memory back, the other one keeps its nodes */
++	TEST_ASSERT_SUCCESS(lone_routes(&a, 0, 20000, true), "add");
++	TEST_ASSERT_SUCCESS(lone_routes(&b, 30000, 10, true), "add");
++	tfib_free(&a);
++	TEST_ASSERT(pool_size(pool) <= 3 * RTE_RIB_CHUNK_SIZE, "%zu bytes kept",
++		pool_size(pool));
++	TEST_ASSERT_SUCCESS(tfib_expect(&b, 0, 10), "the other FIB");
++	TEST_ASSERT_SUCCESS(lone_routes(&b, 30000, 10, false), "delete");
++	tfib_free(&b);
++	rte_fib_pool_free(pool);
++	return TEST_SUCCESS;
++}
++
++/* The key of lone route i, or of the route that makes a group with it. */
++static void
++pair_key(uint8_t *k, unsigned int i, unsigned int which)
++{
++	key(k, "20010db8000000000000000000000001");
++	k[0] = 0x20 + i / 256;
++	k[1] = i % 256;
++	k[2] ^= which * 0x80;
++}
++
++/*
++ * Routes added and deleted again and again do not make the pool take and give
++ * back a chunk at each update, wherever the counts of nodes stand against the
++ * size of a chunk.
++ */
++static int
++test_pool_shrink_flap(void)
++{
++	struct rte_fib_pool_conf pconf = { .type = RTE_FIB_POOL_PCTRIE };
++	unsigned int i, j, step, cyc, changes;
++	struct rte_fib_pool *pool;
++	uint8_t k[KEY_MAX];
++	struct tfib f;
++	size_t size;
++
++	pool = rte_fib_pool_create(__func__, SOCKET_ID_ANY, &pconf);
++	TEST_ASSERT_NOT_NULL(pool, "pool create failed");
++	TEST_ASSERT_SUCCESS(tfib_create_shared(&f, "pctrie_flap", true, 16, pool),
++		"FIB create failed");
++	for (i = 0; i < 2 * 2000; i++) {
++		pair_key(k, i / 2, i % 2);
++		TEST_ASSERT_SUCCESS(tfib_add(&f, k, 128, 1), "add failed");
++	}
++	/* each step adds a pair of routes: a group and two skips more */
++	for (step = 0; step < 400; step++) {
++		changes = 0;
++		size = pool_size(pool);
++		for (cyc = 0; cyc < 10; cyc++) {
++			for (j = 0; j < 4; j++) {
++				pair_key(k, 3000, j % 2);
++				if (j < 2)
++					TEST_ASSERT_SUCCESS(tfib_add(&f, k, 128, 2),
++						"add failed");
++				else
++					TEST_ASSERT_SUCCESS(tfib_del(&f, k, 128),
++						"delete failed");
++				changes += pool_size(pool) != size;
++				size = pool_size(pool);
++			}
++		}
++		TEST_ASSERT(changes <= 2,
++			"step %u: %u chunks taken or given back in 40 updates",
++			step, changes);
++		for (j = 0; j < 2; j++) {
++			pair_key(k, 4000 + step, j);
++			TEST_ASSERT_SUCCESS(tfib_add(&f, k, 128, 3), "add failed");
++		}
++	}
++	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
++	tfib_free(&f);
++	rte_fib_pool_free(pool);
++	return TEST_SUCCESS;
++}
++
++/*
++ * The nodes waiting for a reader keep their chunk, given back once the reader
++ * has reported a quiescent state, at the next update.
++ */
++static int
++test_pool_shrink_rcu(void)
++{
++	struct rte_fib_pool_conf pconf = { .type = RTE_FIB_POOL_PCTRIE };
++	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
++	struct rte_fib_pool_stats st;
++	struct rte_fib_pool *pool;
++	struct tfib f;
++
++	rcu.v = qs_create();
++	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
++	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_thread_register(rcu.v, 0), "register failed");
++	rte_rcu_qsbr_thread_online(rcu.v, 0);
++	pool = rte_fib_pool_create(__func__, SOCKET_ID_ANY, &pconf);
++	TEST_ASSERT_NOT_NULL(pool, "pool create failed");
++	TEST_ASSERT_SUCCESS(tfib_create_shared(&f, __func__, true, 16, pool),
++		"FIB create failed");
++	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
++
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 5000, true), "add");
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 5000, false), "delete");
++	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
++	TEST_ASSERT_EQUAL(st.waiting, 5000 * sizeof(struct pctrie_skip),
++		"%zu bytes waiting", st.waiting);
++	TEST_ASSERT(st.size >= st.waiting, "chunks of waiting nodes given back");
++	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
++
++	/* left: the chunk of the new route, and one empty chunk of each kind */
++	rte_rcu_qsbr_quiescent(rcu.v, 0);
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 1, true), "add");
++	TEST_ASSERT(pool_size(pool) <= 3 * RTE_RIB_CHUNK_SIZE,
++		"%zu bytes kept after the grace period", pool_size(pool));
++	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
++
++	rte_rcu_qsbr_thread_offline(rcu.v, 0);
++	rte_rcu_qsbr_thread_unregister(rcu.v, 0);
+ 	tfib_free(&f);
+ 	rte_fib_pool_free(pool);
++	rte_free(rcu.v);
+ 	return TEST_SUCCESS;
+ }
+ 
+@@ -1990,6 +2181,9 @@ static struct unit_test_suite fib_pctrie_tests = {
+ 		TEST_CASE(test_defaults),
+ 		TEST_CASE(test_pool_invalid),
+ 		TEST_CASE(test_pool_grow),
++		TEST_CASE(test_pool_shrink),
++		TEST_CASE(test_pool_shrink_flap),
++		TEST_CASE(test_pool_shrink_rcu),
+ 		TEST_CASE(test_shared_pool),
+ 		TEST_CASE(test_shared_pool_full),
+ 		TEST_CASE(test_shared_pool_rcu),
+diff --git a/doc/guides/prog_guide/fib_lib.rst b/doc/guides/prog_guide/fib_lib.rst
+index 6f2dd6dcd3..5c0ab88ee9 100644
+--- a/doc/guides/prog_guide/fib_lib.rst
++++ b/doc/guides/prog_guide/fib_lib.rst
+@@ -177,6 +177,13 @@ or NULL for the defaults:
+    or NULL for a private pool.
+ 
+ A pool takes memory by chunks when nodes are needed, up to its limit if any.
++It gives back the chunks whose nodes are all free,
++but one of each kind and those holding the nodes the deletes may need,
++with half a chunk to spare, so that routes that come and go
++do not take and give back a chunk at each update.
++Nodes are never moved: a chunk keeps its memory while one of its nodes is in use.
++Nodes removed while lookups may still read them
++keep their chunk until the readers have reported a quiescent state.
+ A pool of type ``RTE_FIB_POOL_PCTRIE`` created by ``rte_fib_pool_create()``
+ can be shared by any number of IPv4 and IPv6 FIBs.
+ It lives until it is released by ``rte_fib_pool_free()``
+diff --git a/lib/fib/pctrie.c b/lib/fib/pctrie.c
+index ec268b851a..f3f57d2686 100644
+--- a/lib/fib/pctrie.c
++++ b/lib/fib/pctrie.c
+@@ -189,13 +189,22 @@ pool_reserve(struct pctrie_tbl *t, const uint32_t need[PCTRIE_KINDS],
+ 	return pool_has(p, need, skips_kept) ? 0 : ret;
+ }
+ 
++/*
++ * A delete must never fail, yet it takes skips: a group left with one branch
++ * becomes a skip, two skips in a row become one. The pool therefore keeps,
++ * free or waiting for the lookups, 2 skips for each group and 1 for each skip
++ * of its tables, counting the nodes an add may take.
++ */
++static uint64_t
++skips_kept(const struct rte_fib_pool *p)
++{
++	return ADD_SKIPS + 2 * (p->kind[PCTRIE_K_GROUP].used + ADD_GROUPS) +
++		p->kind[PCTRIE_K_SKIP].used + ADD_SKIPS;
++}
++
+ /*
+  * Secure the nodes of an add before the table changes, so that a refused add
+  * leaves it untouched.
+- *
+- * A delete must never fail, yet it takes skips: a group left with one branch
+- * becomes a skip, two skips in a row become one. An add therefore also keeps
+- * 2 skips for each group and 1 for each skip of the tables of the pool.
+  */
+ static int
+ add_reserve(struct pctrie_tbl *t)
+@@ -204,11 +213,43 @@ add_reserve(struct pctrie_tbl *t)
+ 		[PCTRIE_K_GROUP] = ADD_GROUPS,
+ 		[PCTRIE_K_SKIP] = ADD_SKIPS,
+ 	};
+-	const struct pctrie_nodes *n = t->pool->kind;
+ 
+-	return pool_reserve(t, need, ADD_SKIPS +
+-		2 * (n[PCTRIE_K_GROUP].used + ADD_GROUPS) +
+-		n[PCTRIE_K_SKIP].used + ADD_SKIPS);
++	return pool_reserve(t, need, skips_kept(t->pool));
++}
++
++/*
++ * An empty chunk of nodes of kind k can be given back: another one stays for
++ * the next updates, and the skips the deletes may need stay free or waiting
++ * with half a chunk to spare, so that the next updates do not take a chunk
++ * again.
++ */
++static bool
++pool_can_give(const struct rte_fib_pool *p, unsigned int k)
++{
++	const struct rte_rib_chunk_class *c = &p->chunks.cls[k];
++
++	if (c->n_empty <= 1)
++		return false;
++	return k != PCTRIE_K_SKIP || pool_free(p, k) + p->kind[k].waiting >=
++		c->per_chunk + c->per_chunk / 2 + skips_kept(p);
++}
++
++/* Give back the chunks whose nodes are all free, as pool_can_give() allows. */
++static void
++pool_shrink(struct rte_fib_pool *p)
++{
++	uint32_t i = p->chunks.nb_chunks;
++
++	/* the chunks are only walked when one of them can be given back */
++	while (i-- > 0 && (pool_can_give(p, PCTRIE_K_GROUP) ||
++			pool_can_give(p, PCTRIE_K_SKIP))) {
++		const struct rte_rib_chunk *c = &p->chunks.chunks[i];
++
++		if (c->mem != NULL &&
++				c->n_free == p->chunks.cls[c->cls].per_chunk &&
++				pool_can_give(p, c->cls))
++			rte_rib_chunks_give_back(&p->chunks, i);
++	}
+ }
+ 
+ /* add_reserve() has kept the skips of every possible delete. */
+@@ -857,6 +898,10 @@ rte_fib_pctrie_check(void *dp, struct pctrie_check *res)
+ 		"skips lost: %" PRIu64 " used, %" PRIu64 " free, %" PRIu64
+ 		" waiting, %" PRIu64 " in the pool",
+ 		s->used, cs->n_free, s->waiting, cs->total);
++	CHECK(&all, cs->n_free + s->waiting >= 2 * g->used + s->used,
++		"%" PRIu64 " free and %" PRIu64 " waiting skips: deletes may fail "
++		"with %" PRIu64 " groups and %" PRIu64 " skips",
++		cs->n_free, s->waiting, g->used, s->used);
+ 	CHECK(&all, rte_rib_chunks_check(&p->chunks) == 0, "chunks of the pool");
+ 	ctx.res.waiting = all.res.waiting;
+ 	ctx.res.free_groups = cg->n_free;
+@@ -1008,6 +1053,7 @@ pctrie_free(void *dp)
+ 		rte_rcu_qsbr_list_init(&p->wait, NULL, wait_done, p);
+ 		p->v = NULL;
+ 	}
++	pool_shrink(p);
+ 	pctrie_pool_release(p);
+ 	rte_free(t);
+ }
+@@ -1479,6 +1525,7 @@ update(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+ 		rte_rcu_qsbr_list_flush(&t->pool->wait);
+ 	else
+ 		rte_rcu_qsbr_list_seal(&t->pool->wait);
++	pool_shrink(t->pool);
+ 	return ret;
+ }
+ 
+-- 
+2.43.0
+
