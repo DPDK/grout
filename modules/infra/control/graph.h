@@ -17,8 +17,12 @@
 // The function is defined as static inline in the original code, so it cannot be wrapped directly
 // using CMocka's function wrapping mechanism.
 #define rte_node_enqueue_x1 rte_node_enqueue_x1_real // Rename before including
+#define rte_node_xstat_increment rte_node_xstat_increment_real
 #include <rte_graph_worker.h>
 #undef rte_node_enqueue_x1
+#undef rte_node_xstat_increment
+
+static inline void rte_node_xstat_increment(struct rte_node *, uint16_t, uint64_t) { }
 
 static inline void
 rte_node_enqueue_x1(struct rte_graph *, struct rte_node *, rte_edge_t next, void *) {

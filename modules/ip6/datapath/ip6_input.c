@@ -41,10 +41,26 @@ void ip6_input_register_nexthop_type(gr_nh_type_t type, const char *next_node) {
 	nh_type_edges[type] = gr_node_attach_parent("ip6_input", next_node);
 }
 
+enum xstats {
+	FIB6_MEMO_HIT,
+	FIB6_MEMO_MISS,
+	XSTATS_COUNT
+};
+
+static struct rte_node_xstats ip6_input_xstats = {
+	.nb_xstats = XSTATS_COUNT,
+	.xstat_desc = {
+		[FIB6_MEMO_HIT] = "fib6_memo_hit",
+		[FIB6_MEMO_MISS] = "fib6_memo_miss",
+	},
+};
+
 static uint16_t
 ip6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const struct nexthop_info_l3 *l3;
 	struct eth_input_mbuf_data *e;
+	// Route resolutions are memoized for the duration of the burst.
+	struct fib6_memo memo = {0};
 	const struct iface *iface;
 	const struct nexthop *nh;
 	struct rte_ipv6_hdr *ip;
@@ -122,7 +138,9 @@ ip6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 		// A pre-resolved nexthop means the packet was handed over by a node
 		// that already picked an adjacency, skip the route lookup.
 		if (likely(e->nh == NULL))
-			nh = fib6_lookup(iface->vrf_id, iface->id, &ip->dst_addr, mbuf->hash.rss);
+			nh = fib6_lookup_memo(
+				&memo, iface->vrf_id, iface->id, &ip->dst_addr, mbuf->hash.rss
+			);
 		else
 			nh = e->nh;
 		if (nh == NULL) {
@@ -154,6 +172,9 @@ next:
 		rte_node_enqueue_x1(graph, node, edge, mbuf);
 	}
 
+	rte_node_xstat_increment(node, FIB6_MEMO_HIT, memo.hits);
+	rte_node_xstat_increment(node, FIB6_MEMO_MISS, memo.misses);
+
 	return nb_objs;
 }
 
@@ -168,6 +189,7 @@ static struct rte_node_register input_node = {
 	.name = "ip6_input",
 
 	.process = ip6_input_process,
+	.xstats = &ip6_input_xstats,
 
 	.nb_edges = EDGE_COUNT,
 	.next_nodes = {
@@ -207,10 +229,7 @@ struct log_types log_types = STAILQ_HEAD_INITIALIZER(log_types);
 struct node_infos node_infos = STAILQ_HEAD_INITIALIZER(node_infos);
 
 mock_func(rte_edge_t, gr_node_attach_parent(const char *, const char *));
-mock_func(
-	const struct nexthop *,
-	fib6_lookup(uint16_t, uint16_t, const struct rte_ipv6_addr *, uint32_t)
-);
+mock_func(const struct nexthop *, fib6_lookup_nh(uint16_t, uint16_t, const struct rte_ipv6_addr *));
 mock_func(void *, gr_mbuf_trace_add(struct rte_mbuf *, struct rte_node *, size_t));
 mock_func(uint16_t, drop_packets(struct rte_graph *, struct rte_node *, void **, uint16_t));
 mock_func(int, drop_format(char *, size_t, const void *, size_t));

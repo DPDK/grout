@@ -33,6 +33,24 @@ static inline rte_be16_t vxlan_src_port(uint32_t hash) {
 	return rte_cpu_to_be_16(EPHEMERAL_PORT_START + (hash & EPHEMERAL_PORT_MASK));
 }
 
+enum xstats {
+	FIB4_MEMO_HIT,
+	FIB4_MEMO_MISS,
+	FIB6_MEMO_HIT,
+	FIB6_MEMO_MISS,
+	XSTATS_COUNT
+};
+
+static struct rte_node_xstats vxlan_output_xstats = {
+	.nb_xstats = XSTATS_COUNT,
+	.xstat_desc = {
+		[FIB4_MEMO_HIT] = "fib4_memo_hit",
+		[FIB4_MEMO_MISS] = "fib4_memo_miss",
+		[FIB6_MEMO_HIT] = "fib6_memo_hit",
+		[FIB6_MEMO_MISS] = "fib6_memo_miss",
+	},
+};
+
 static uint16_t vxlan_output_process(
 	struct rte_graph *graph,
 	struct rte_node *node,
@@ -42,6 +60,9 @@ static uint16_t vxlan_output_process(
 	const struct iface_info_vxlan *vxlan;
 	struct vxlan_template_ipv4 *vh4;
 	struct vxlan_template_ipv6 *vh6;
+	// Underlay route resolutions are memoized for the duration of the burst.
+	struct fib6_memo memo6 = {0};
+	struct fib4_memo memo4 = {0};
 	struct iface_mbuf_data *d;
 	const struct nexthop *nh;
 	struct rte_mbuf *m;
@@ -75,7 +96,9 @@ static uint16_t vxlan_output_process(
 
 		switch (d->vtep.af) {
 		case GR_AF_IP4:
-			nh = fib4_lookup(vxlan->encap_vrf_id, d->vtep.ipv4, m->hash.rss);
+			nh = fib4_lookup_memo(
+				&memo4, vxlan->encap_vrf_id, d->vtep.ipv4, m->hash.rss
+			);
 			if (nh == NULL) {
 				edge = NO_ROUTE;
 				goto next;
@@ -100,8 +123,12 @@ static uint16_t vxlan_output_process(
 			edge = IP_OUTPUT;
 			break;
 		case GR_AF_IP6:
-			nh = fib6_lookup(
-				vxlan->encap_vrf_id, d->iface->id, &d->vtep.ipv6, m->hash.rss
+			nh = fib6_lookup_memo(
+				&memo6,
+				vxlan->encap_vrf_id,
+				d->iface->id,
+				&d->vtep.ipv6,
+				m->hash.rss
 			);
 			if (nh == NULL) {
 				edge = NO_ROUTE;
@@ -134,6 +161,11 @@ next:
 		rte_node_enqueue_x1(graph, node, edge, m);
 	}
 
+	rte_node_xstat_increment(node, FIB4_MEMO_HIT, memo4.hits);
+	rte_node_xstat_increment(node, FIB4_MEMO_MISS, memo4.misses);
+	rte_node_xstat_increment(node, FIB6_MEMO_HIT, memo6.hits);
+	rte_node_xstat_increment(node, FIB6_MEMO_MISS, memo6.misses);
+
 	return nb_objs;
 }
 
@@ -145,6 +177,7 @@ static struct rte_node_register vxlan_output_node = {
 	.name = "vxlan_output",
 
 	.process = vxlan_output_process,
+	.xstats = &vxlan_output_xstats,
 
 	.nb_edges = EDGE_COUNT,
 	.next_nodes = {

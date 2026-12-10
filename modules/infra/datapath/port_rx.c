@@ -63,6 +63,17 @@ static inline void rx_burst_histogram_inc(uint16_t port_id, uint16_t n_pkts) {
 	histogram->lcores[rte_lcore_id()].ports[port_id].bursts[n_pkts]++;
 }
 
+static inline void rx_prefetch_hdr(struct rte_mbuf *m) {
+	const void *hdr = rte_pktmbuf_mtod(m, const char *);
+
+	rte_prefetch0(hdr);
+	// the first 64B includes eth/ip(6)/udp but the next bytes
+	// are needed for srv6/vxlan and the inner data.
+#if RTE_CACHE_LINE_SIZE < 128
+	rte_prefetch0(RTE_PTR_ADD(hdr, RTE_CACHE_LINE_SIZE));
+#endif
+}
+
 // Copy flags into buf stripping the "RTE_MBUF_F_" prefixes from flag names.
 static ssize_t strip_rte_mbuf_prefixes(char *buf, size_t len, char *flags) {
 	static const char prefix[] = "RTE_MBUF_F_";
@@ -232,6 +243,8 @@ uint16_t rx_virtio_process(struct rte_graph *graph, struct rte_node *node, void 
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 		d->iface = ctx->iface;
 
@@ -273,6 +286,8 @@ uint16_t rx_offload_process(struct rte_graph *graph, struct rte_node *node, void
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 		d->iface = ctx->iface;
 
@@ -310,6 +325,8 @@ uint16_t rx_process(struct rte_graph *graph, struct rte_node *node, void **, uin
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 		d->iface = ctx->iface;
 
@@ -349,6 +366,8 @@ uint16_t rx_soft_rss_process(struct rte_graph *graph, struct rte_node *node, voi
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 		d->iface = ctx->iface;
 
@@ -397,6 +416,8 @@ uint16_t rx_bond_virtio_process(struct rte_graph *graph, struct rte_node *node, 
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 
 		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
@@ -453,6 +474,8 @@ rx_bond_offload_process(struct rte_graph *graph, struct rte_node *node, void **,
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 
 		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
@@ -500,6 +523,8 @@ uint16_t rx_bond_process(struct rte_graph *graph, struct rte_node *node, void **
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 		eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
 
@@ -550,6 +575,8 @@ rx_bond_soft_rss_process(struct rte_graph *graph, struct rte_node *node, void **
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rx_prefetch_hdr(m);
+
 		d = iface_mbuf_data(m);
 
 		if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
