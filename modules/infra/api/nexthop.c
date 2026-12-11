@@ -60,12 +60,9 @@ static struct api_out nh_del(const void *request, struct api_ctx *) {
 		return api_out(ENOENT, 0, NULL);
 	}
 
-	if (nh->type == GR_NH_T_L3) {
-		struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
-		if ((l3->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS
-		    || nh->origin == GR_NH_ORIGIN_LINK)
-			return api_out(EBUSY, 0, NULL);
-	}
+	if (nh->type == GR_NH_T_L3
+	    && (nexthop_is_iface_addr(nh) || nh->origin == GR_NH_ORIGIN_LINK))
+		return api_out(EBUSY, 0, NULL);
 
 	nexthop_routes_cleanup(nh, true);
 	// The nexthop *may* still have one ref_count when it has been created
@@ -136,11 +133,8 @@ static struct api_out nh_flush(const void *request, struct api_ctx *) {
 			break;
 		if (nh->origin != req->origin)
 			continue;
-		if (nh->type == GR_NH_T_L3) {
-			struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
-			if ((l3->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS)
-				continue;
-		}
+		if (nexthop_is_iface_addr(nh))
+			continue;
 		nexthop_routes_cleanup(nh, true);
 		nexthop_force_destroy(nh);
 	}
