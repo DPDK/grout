@@ -183,14 +183,22 @@ static struct api_out dnat44_add(const void *request, struct api_ctx *) {
 static struct api_out dnat44_del(const void *request, struct api_ctx *) {
 	const struct gr_dnat44_del_req *req = request;
 	struct iface *iface;
+	struct nexthop *nh;
 	int ret;
 
 	iface = iface_from_id(req->iface_id);
 	if (iface == NULL)
 		return api_out(ENODEV, 0, NULL);
 
+	nh = rib4_lookup_exact(iface->vrf_id, req->match, 32);
+
 	ret = rib4_delete(iface->vrf_id, req->match, 32, GR_NH_T_DNAT, true);
-	if (ret == -ENOENT && req->missing_ok)
+	if (ret == 0)
+		// The route held the only other reference on the rule nexthop.
+		// Destroy it, otherwise the rule would still be listed and its
+		// static SNAT policy would remain.
+		nexthop_force_destroy(nh);
+	else if (ret == -ENOENT && req->missing_ok)
 		ret = 0;
 
 	return api_out(-ret, 0, NULL);
