@@ -54,17 +54,19 @@ static cmd_status_t mac_list(struct gr_api_client *c, const struct ec_pnode *p) 
 	}
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "IFACE", GR_DISP_LEFT);
-	gr_table_column(table, "MAC", GR_DISP_LEFT);
-	gr_table_column(table, "REFCNT", GR_DISP_RIGHT | GR_DISP_INT);
+
+	unsigned iface_col, mac_col, refcnt_col;
+	iface_col = gr_table_column(table, "IFACE", GR_DISP_LEFT);
+	mac_col = gr_table_column(table, "MAC", GR_DISP_LEFT);
+	refcnt_col = gr_table_column(table, "REFCNT", GR_DISP_RIGHT | GR_DISP_INT);
 
 	gr_api_client_stream_foreach (mac, ret, c, GR_IFACE_MAC_LIST, sizeof(req), &req) {
-		gr_table_cell(table, 0, "%s", iface_name_from_id(c, mac->iface_id));
-		gr_table_cell(table, 1, ETH_F, &mac->mac);
+		gr_table_cell(table, iface_col, "%s", iface_name_from_id(c, mac->iface_id));
+		gr_table_cell(table, mac_col, ETH_F, &mac->mac);
 		if (mac->primary)
-			gr_table_cell(table, 2, "-");
+			gr_table_cell(table, refcnt_col, "-");
 		else
-			gr_table_cell(table, 2, "%u", mac->refcnt);
+			gr_table_cell(table, refcnt_col, "%u", mac->refcnt);
 		if (gr_table_print_row(table) < 0)
 			break;
 	}

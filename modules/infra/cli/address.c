@@ -113,15 +113,17 @@ static cmd_status_t addr_list(struct gr_api_client *c, const struct ec_pnode *p)
 		return CMD_ERROR;
 
 	struct gr_table *table = gr_table_new();
-	gr_table_column(table, "IFACE", GR_DISP_LEFT); // 0
-	gr_table_column(table, "FAMILY", GR_DISP_LEFT); // 1
-	gr_table_column(table, "ADDRESS", GR_DISP_LEFT); // 2
-	gr_table_column(table, "EXPOSED", GR_DISP_LEFT); // 3
+	unsigned cols[ADDR_COL_COUNT];
+
+	cols[ADDR_COL_IFACE] = gr_table_column(table, "IFACE", GR_DISP_LEFT);
+	cols[ADDR_COL_FAMILY] = gr_table_column(table, "FAMILY", GR_DISP_LEFT);
+	cols[ADDR_COL_ADDR] = gr_table_column(table, "ADDRESS", GR_DISP_LEFT);
+	cols[ADDR_COL_EXPOSED] = gr_table_column(table, "EXPOSED", GR_DISP_LEFT);
 
 	STAILQ_FOREACH (ops, &addr_ops, next) {
 		if (af != GR_AF_UNSPEC && ops->af != af)
 			continue;
-		if ((ret = ops->list(c, iface_id, table)) < 0)
+		if ((ret = ops->list(c, iface_id, table, cols)) < 0)
 			break;
 	}
 
