@@ -3,6 +3,7 @@
 
 #include "graph.h"
 #include "mbuf.h"
+#include "port.h"
 
 #include <rte_cycles.h>
 #include <rte_ip_frag.h>
@@ -193,6 +194,10 @@ static struct gr_node_info info = {
 };
 
 GR_NODE_REGISTER(info);
+
+RTE_INIT(ip_reassemble_reserve) {
+	port_rxq_mbufs_reserve(IP_REASSEMBLE_FLOWS * RTE_LIBRTE_IP_FRAG_MAX_FRAG);
+}
 
 GR_DROP_REGISTER(ip_input_local_reassemble_bad_length);
 GR_DROP_REGISTER(ip_input_local_reassemble_too_big);
