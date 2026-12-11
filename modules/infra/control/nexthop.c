@@ -548,9 +548,12 @@ void nexthop_force_destroy(struct nexthop *nh) {
 	// Other nexthops may hold references on this one. Clear them so that
 	// the loop below can bring the refcount down to zero without leaving
 	// dangling pointers behind.
-	nexthop_type_ops_foreach (t, ops) {
-		if (ops->remove_referrers != NULL)
-			ops->remove_referrers(nh);
+	if (nh->nh_count > 0) {
+		nexthop_type_ops_foreach (t, ops) {
+			if (ops->remove_referrers != NULL)
+				ops->remove_referrers(nh);
+		}
+		nh->nh_count = 0;
 	}
 	while (nh->ref_count > 0)
 		nexthop_decref(nh);

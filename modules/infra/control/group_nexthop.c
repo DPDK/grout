@@ -139,7 +139,7 @@ static void group_free(struct nexthop *nh) {
 	struct nexthop_info_group *pvt = nexthop_info_group(nh);
 
 	for (uint32_t i = 0; i < pvt->n_members; i++)
-		nexthop_decref(pvt->members[i].nh);
+		nexthop_nh_decref(pvt->members[i].nh);
 	rte_free(pvt->members);
 	rte_free(pvt->reta);
 }
@@ -185,7 +185,7 @@ static int group_import_info(struct nexthop *nh, const void *info) {
 		reta_size = 0;
 		reta = NULL;
 		one = members[0].nh;
-		nexthop_incref(one);
+		nexthop_nh_incref(one);
 	} else if (group->n_members > 1) {
 		// Order by desc weight: if we have too many nh in the nhg, the ones with
 		// a higher weight will be included.
@@ -212,7 +212,7 @@ static int group_import_info(struct nexthop *nh, const void *info) {
 		}
 
 		for (uint16_t i = 0; i < group->n_members; i++)
-			nexthop_incref(members[i].nh);
+			nexthop_nh_incref(members[i].nh);
 
 		group_reta_distribute(group->n_members, reta_size, members, reta);
 	}
@@ -229,7 +229,7 @@ static int group_import_info(struct nexthop *nh, const void *info) {
 	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
 
 	for (uint32_t i = 0; i < n_tmp; i++)
-		nexthop_decref(tmp[i].nh);
+		nexthop_nh_decref(tmp[i].nh);
 
 	rte_free(old_reta);
 	rte_free(tmp);
