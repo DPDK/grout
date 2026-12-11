@@ -277,3 +277,10 @@ static inline bool nexthop_is_iface_addr(const struct nexthop *nh) {
 		return false;
 	return (nexthop_info_l3(nh)->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS;
 }
+
+// Determine whether a nexthop is a multicast group joined by interfaces.
+static inline bool nexthop_is_mcast_addr(const struct nexthop *nh) {
+	if (nh->type != GR_NH_T_L3)
+		return false;
+	return (nexthop_info_l3(nh)->flags & GR_NH_F_MCAST) != 0;
+}

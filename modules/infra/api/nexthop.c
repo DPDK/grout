@@ -60,8 +60,12 @@ static struct api_out nh_del(const void *request, struct api_ctx *) {
 		return api_out(ENOENT, 0, NULL);
 	}
 
+	// Interface addresses and multicast groups are referenced by per
+	// interface lists that nexthop_force_destroy() cannot clear. They are
+	// only deleted via the address API.
 	if (nh->type == GR_NH_T_L3
-	    && (nexthop_is_iface_addr(nh) || nh->origin == GR_NH_ORIGIN_LINK))
+	    && (nexthop_is_iface_addr(nh) || nexthop_is_mcast_addr(nh)
+		|| nh->origin == GR_NH_ORIGIN_LINK))
 		return api_out(EBUSY, 0, NULL);
 
 	nexthop_routes_cleanup(nh, true);
@@ -133,7 +137,7 @@ static struct api_out nh_flush(const void *request, struct api_ctx *) {
 			break;
 		if (nh->origin != req->origin)
 			continue;
-		if (nexthop_is_iface_addr(nh))
+		if (nexthop_is_iface_addr(nh) || nexthop_is_mcast_addr(nh))
 			continue;
 		nexthop_routes_cleanup(nh, true);
 		nexthop_force_destroy(nh);
