@@ -35,6 +35,8 @@ GR_IFACE_INFO(GR_IFACE_TYPE_PORT, iface_info_port, {
 });
 
 const struct iface *port_get_iface(uint16_t port_id);
+// Size the pool of each port for the mbufs that a node may keep, per RX queue.
+void port_rxq_mbufs_reserve(uint32_t count);
 int port_allmulticast_enable(struct iface *iface);
 
 // Pairs with port_set_started() to publish/observe everything rte_eth_dev_start()
