@@ -7,6 +7,8 @@
 #include "mbuf.h"
 #include "nexthop.h"
 
+#include <gr_assert.h>
+
 enum {
 	CONTROL = 0,
 	QUEUE_FULL,
@@ -33,7 +35,7 @@ ip_hold_process(struct rte_graph *graph, struct rte_node *node, void **objs, uin
 		ops = nexthop_af_ops_from_nh(nh);
 		if (ops == NULL)
 			ops = nexthop_af_ops_from_mbuf(mbuf);
-		assert(ops != NULL);
+		gr_hot_assert(ops != NULL);
 		control_output_set_cb(mbuf, ops->resolve, 0);
 		edge = CONTROL;
 next:

@@ -7,6 +7,7 @@
 #include "display.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_macro.h>
 #include <gr_net_types.h>
@@ -22,9 +23,9 @@
 static STAILQ_HEAD(, cli_iface_type) types = STAILQ_HEAD_INITIALIZER(types);
 
 void register_iface_type(struct cli_iface_type *type) {
-	assert(type != NULL);
-	assert(type->list_info != NULL);
-	assert(type->show != NULL);
+	gr_assert(type != NULL);
+	gr_assert(type->list_info != NULL);
+	gr_assert(type->show != NULL);
 	STAILQ_INSERT_TAIL(&types, type, next);
 }
 
@@ -173,7 +174,7 @@ static void cache_reset(struct gr_api_client *c) {
 	if (name_cache_len != gr_api_client_info(c)->max_ifaces || name_cache == NULL) {
 		name_cache_len = gr_api_client_info(c)->max_ifaces;
 		name_cache = calloc(name_cache_len, sizeof(*name_cache));
-		assert(name_cache != NULL);
+		gr_assert(name_cache != NULL);
 	}
 	// flush the cache before every command to ensure the names are consistent
 	memset(name_cache, 0, name_cache_len * sizeof(*name_cache));
@@ -397,7 +398,7 @@ static cmd_status_t iface_list(struct gr_api_client *c, const struct ec_pnode *p
 		gr_table_cell(table, 5, "%s", gr_iface_type_name(iface->type));
 
 		// info
-		assert(type != NULL);
+		gr_assert(type != NULL);
 		buf[0] = 0;
 		type->list_info(c, iface, buf, sizeof(buf));
 		n = strlen(buf);
@@ -573,7 +574,7 @@ static cmd_status_t iface_show(struct gr_api_client *c, const struct ec_pnode *p
 		gr_object_field(o, "speed", GR_DISP_INT, "%u", iface->speed);
 
 	type = type_from_id(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	type->show(c, iface, o);
 
 	gr_object_free(o);

@@ -6,6 +6,7 @@
 #include "metrics.h"
 #include "vec.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 
 #include <stddef.h>
@@ -36,7 +37,7 @@ struct __rte_cache_aligned iface {
 #define GR_IFACE_INFO(type_id, type_name, fields)                                                  \
 	struct type_name fields __attribute__((__may_alias__, aligned(alignof(void *))));          \
 	static inline struct type_name *type_name(const struct iface *iface) {                     \
-		assert(iface->type == type_id);                                                    \
+		gr_hot_assert(iface->type == type_id);                                             \
 		return (struct type_name *)iface->info;                                            \
 	}
 

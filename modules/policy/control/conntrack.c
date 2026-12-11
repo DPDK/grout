@@ -8,6 +8,7 @@
 #include "module.h"
 #include "rcu.h"
 
+#include <gr_assert.h>
 #include <gr_net_types.h>
 
 #include <rte_hash.h>
@@ -18,7 +19,6 @@
 #include <rte_tcp.h>
 #include <rte_udp.h>
 
-#include <assert.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
@@ -89,7 +89,7 @@ static inline tcp_flagstate_t tcp_flagstate(uint8_t tcp_flags) {
 		| ((tcp_flags & RTE_TCP_ACK_FLAG /*0x10*/) >> 2);
 	s = (0x02430140 >> (tcp_flags << 2)) & 0xF;
 
-	assert(s < TCP_FS_COUNT);
+	gr_hot_assert(s < TCP_FS_COUNT);
 
 	return s;
 }

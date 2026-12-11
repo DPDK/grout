@@ -8,13 +8,14 @@
 #include "module.h"
 #include "vrf.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_net_types.h>
 #include <gr_string.h>
 
 static struct gr_iface *iface_to_api(const struct iface *priv) {
 	const struct iface_type *type = iface_type_get(priv->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	struct gr_iface *pub = malloc(sizeof(*pub) + type->pub_size);
 	if (pub == NULL)
 		return errno_set_null(ENOMEM);
@@ -84,7 +85,7 @@ static struct api_out iface_get(const void *request, struct api_ctx *) {
 	}
 
 	type = iface_type_get(priv->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 
 	pub = iface_to_api(priv);
 	if (pub == NULL)
@@ -101,7 +102,7 @@ static struct api_out iface_list(const void *request, struct api_ctx *ctx) {
 	while ((iface = iface_next(req->type, iface)) != NULL) {
 		const struct iface_type *type = iface_type_get(iface->type);
 		struct gr_iface *pub = iface_to_api(iface);
-		assert(type != NULL);
+		gr_assert(type != NULL);
 		if (pub == NULL) {
 			ret = errno;
 			goto out;
@@ -214,7 +215,7 @@ static int iface_event_serialize(const void *obj, void **buf) {
 	*buf = api_iface;
 
 	const struct iface_type *type = iface_type_get(api_iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 
 	return sizeof(*api_iface) + type->pub_size;
 }

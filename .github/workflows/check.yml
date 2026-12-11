@@ -111,6 +111,7 @@ jobs:
       FRR: ${{ matrix.conf.frr }}
       DPDK: ${{ matrix.conf.dpdk }}
       DPDK_CPU: generic
+      HOT_ASSERTS: true
       ADAPTIVE_IRQ: ${{ matrix.conf.adaptive_irq && 'true' || '' }}
     steps:
       - name: install system dependencies

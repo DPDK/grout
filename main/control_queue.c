@@ -6,6 +6,7 @@
 #include "metrics.h"
 #include "module.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 
 #include <event2/event.h>
@@ -34,8 +35,8 @@ int control_queue_push(control_queue_cb_t cb, void *obj, uintptr_t priv) {
 	};
 	int ret;
 
-	assert(cb != NULL);
-	assert(obj != NULL);
+	gr_hot_assert(cb != NULL);
+	gr_hot_assert(obj != NULL);
 
 	ret = rte_ring_enqueue_elem(ctrlq_ring, &item, sizeof(item));
 	if (ret == 0)

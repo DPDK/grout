@@ -6,10 +6,10 @@
 #include "sort.h"
 #include "vec.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 #include <gr_string.h>
 
-#include <assert.h>
 #include <fnmatch.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,8 +33,8 @@ void __api_handler(
 	uint16_t req = request_type & 0xffff;
 	struct module_handlers *mh;
 
-	assert(callback != NULL);
-	assert(name != NULL);
+	gr_assert(callback != NULL);
+	gr_assert(name != NULL);
 
 	mh = mod_handlers[mod];
 	if (mh == NULL) {

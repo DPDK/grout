@@ -12,6 +12,8 @@
 #include "rxtx.h"
 #include "trace.h"
 
+#include <gr_assert.h>
+
 #include <rte_malloc.h>
 #include <rte_net.h>
 
@@ -47,8 +49,8 @@ void rx_burst_histogram_get(uint16_t port_id, uint64_t *buckets, unsigned n_buck
 		.buckets = buckets,
 		.n_buckets = n_buckets,
 	};
-	assert(n_buckets <= RTE_GRAPH_BURST_SIZE + 1);
-	assert(port_id < RTE_MAX_ETHPORTS);
+	gr_assert(n_buckets <= RTE_GRAPH_BURST_SIZE + 1);
+	gr_assert(port_id < RTE_MAX_ETHPORTS);
 	memset(buckets, 0, n_buckets * sizeof(*buckets));
 	rte_lcore_iterate(histogram_iter_cb, &ctx);
 }
@@ -58,8 +60,8 @@ void rx_burst_histogram_reset(void) {
 }
 
 static inline void rx_burst_histogram_inc(uint16_t port_id, uint16_t n_pkts) {
-	assert(port_id < RTE_MAX_ETHPORTS);
-	assert(n_pkts <= RTE_GRAPH_BURST_SIZE);
+	gr_hot_assert(port_id < RTE_MAX_ETHPORTS);
+	gr_hot_assert(n_pkts <= RTE_GRAPH_BURST_SIZE);
 	histogram->lcores[rte_lcore_id()].ports[port_id].bursts[n_pkts]++;
 }
 

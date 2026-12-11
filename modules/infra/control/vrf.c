@@ -7,13 +7,13 @@
 #include "netlink.h"
 #include "vrf.h"
 
+#include <gr_assert.h>
 #include <gr_errno.h>
 #include <gr_infra.h>
 #include <gr_net_types.h>
 
 #include <rte_ethdev.h>
 
-#include <assert.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 
@@ -324,7 +324,7 @@ static int iface_vrf_reconfig(
 			if (api->max_routes == 0 && api->num_tbl8 == 0)
 				continue;
 
-			assert(fib_ops[af] != NULL);
+			gr_assert(fib_ops[af] != NULL);
 
 			fib_conf = vrf_fib_conf(vrf, af);
 			old = *fib_conf;

@@ -8,12 +8,12 @@
 #include "display.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 #include <gr_net_types.h>
 #include <gr_nexthop.h>
 
 #include <ecoli.h>
 
-#include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,10 +21,10 @@
 static STAILQ_HEAD(, cli_nexthop_formatter) formatters = STAILQ_HEAD_INITIALIZER(formatters);
 
 void cli_nexthop_formatter_register(struct cli_nexthop_formatter *f) {
-	assert(f->name != NULL);
-	assert(f->type != GR_NH_T_ALL);
-	assert((f->add_columns != NULL) == (f->fill_table != NULL));
-	assert((f->add_columns != NULL) == (f->fill_object != NULL));
+	gr_assert(f->name != NULL);
+	gr_assert(f->type != GR_NH_T_ALL);
+	gr_assert((f->add_columns != NULL) == (f->fill_table != NULL));
+	gr_assert((f->add_columns != NULL) == (f->fill_object != NULL));
 	STAILQ_INSERT_TAIL(&formatters, f, next);
 }
 

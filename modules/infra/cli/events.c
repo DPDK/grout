@@ -6,6 +6,7 @@
 #include "cli_iface.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_net_types.h>
 
@@ -57,8 +58,8 @@ static cmd_status_t events_show(struct gr_api_client *c, const struct ec_pnode *
 		const struct ec_pnode *t = NULL;
 		while ((t = ec_pnode_find_next(p, t, "TYPE", false)) != NULL) {
 			const struct ec_strvec *v = ec_pnode_get_strvec(t);
-			assert(v != NULL);
-			assert(ec_strvec_len(v) == 1);
+			gr_assert(v != NULL);
+			gr_assert(ec_strvec_len(v) == 1);
 			const char *type = ec_strvec_val(v, 0);
 
 			STAILQ_FOREACH (printer, &printers, next)

@@ -8,6 +8,7 @@ COVERAGE ?= false
 FRR ?= $(shell sed -En "s/.*'frr_version'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
 DPDK ?= $(shell sed -En "s/.*'dpdk_version'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
 DPDK_CPU ?= $(shell sed -En "s/.*'dpdk_cpu'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
+HOT_ASSERTS ?= $(shell sed -En "s/.*'hot_asserts'.*value: (true|false).*/\\1/p" meson_options.txt)
 V ?= 0
 ifeq ($V,1)
 ninja_opts = --verbose
@@ -136,6 +137,7 @@ meson_opts += -Db_sanitize=$(SANITIZE) -Db_coverage=$(COVERAGE)
 meson_opts += -Dfrr_version=$(FRR)
 meson_opts += -Ddpdk_version=$(DPDK)
 meson_opts += -Ddpdk_cpu=$(DPDK_CPU)
+meson_opts += -Dhot_asserts=$(HOT_ASSERTS)
 meson_opts += $(MESON_EXTRA_OPTS)
 
 $(BUILDDIR)/build.ninja:

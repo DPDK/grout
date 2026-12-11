@@ -10,6 +10,7 @@
 #include "rcu.h"
 #include "vlan.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 
 #include <rte_ether.h>
@@ -157,7 +158,7 @@ static int iface_vlan_up_down(struct iface *iface, bool up) {
 
 	if (up) {
 		const struct iface *parent = iface_from_id(v->parent_id);
-		assert(parent != NULL);
+		gr_assert(parent != NULL);
 		iface->flags |= GR_IFACE_F_UP;
 		if (parent->state & GR_IFACE_S_RUNNING) {
 			iface->state |= GR_IFACE_S_RUNNING;

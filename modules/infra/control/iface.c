@@ -11,6 +11,7 @@
 #include "vec.h"
 #include "vrf.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 
 #include <rte_ethdev.h>
@@ -164,7 +165,7 @@ uint16_t vrf_default_get_or_create(void) {
 	if (vrf == NULL)
 		return 0;
 
-	assert(vrf->id == GR_VRF_DEFAULT_ID);
+	gr_assert(vrf->id == GR_VRF_DEFAULT_ID);
 	return vrf->id;
 }
 
@@ -246,7 +247,7 @@ struct iface *iface_create(const struct gr_iface *conf, const void *api_info) {
 			goto fail;
 
 		t = iface_type_get(domain->type);
-		assert(t != NULL);
+		gr_assert(t != NULL);
 
 		if (t->attach_domain == NULL) {
 			errno = EMEDIUMTYPE;
@@ -255,8 +256,8 @@ struct iface *iface_create(const struct gr_iface *conf, const void *api_info) {
 		if (t->attach_domain(domain, iface) < 0)
 			goto fail;
 
-		assert(iface->domain_id != GR_IFACE_ID_UNDEF);
-		assert(iface->mode != GR_IFACE_MODE_VRF);
+		gr_assert(iface->domain_id != GR_IFACE_ID_UNDEF);
+		gr_assert(iface->mode != GR_IFACE_MODE_VRF);
 	}
 
 	ifaces[ifid] = iface;
@@ -314,7 +315,7 @@ static void detach_domain(struct iface *iface) {
 		return;
 
 	type = iface_type_get(domain->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 
 	if (type->detach_domain == NULL)
 		iface->domain_id = GR_IFACE_ID_UNDEF;
@@ -364,7 +365,7 @@ int iface_reconfig(
 	}
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 
 	if (set_attrs & GR_IFACE_SET_VRF) {
 		if (vrf_incref(conf->vrf_id) < 0)
@@ -406,7 +407,7 @@ int iface_reconfig(
 
 	if (set_attrs & GR_IFACE_SET_VRF) {
 		detach_domain(iface);
-		assert(iface->domain_id == GR_IFACE_ID_UNDEF);
+		gr_assert(iface->domain_id == GR_IFACE_ID_UNDEF);
 		iface->vrf_id = conf->vrf_id;
 		iface->mode = GR_IFACE_MODE_VRF;
 	} else if (set_attrs & GR_IFACE_SET_DOMAIN) {
@@ -415,7 +416,7 @@ int iface_reconfig(
 			goto err;
 
 		type = iface_type_get(domain->type);
-		assert(type != NULL);
+		gr_assert(type != NULL);
 
 		if (type->attach_domain == NULL) {
 			errno = EMEDIUMTYPE;
@@ -427,8 +428,8 @@ int iface_reconfig(
 		if ((ret = type->attach_domain(domain, iface)) < 0)
 			goto err;
 
-		assert(iface->domain_id != GR_IFACE_ID_UNDEF);
-		assert(iface->mode != GR_IFACE_MODE_VRF);
+		gr_assert(iface->domain_id != GR_IFACE_ID_UNDEF);
+		gr_assert(iface->mode != GR_IFACE_MODE_VRF);
 	}
 
 	event_push(GR_EVENT_IFACE_POST_RECONFIG, iface);
@@ -493,7 +494,7 @@ int iface_get_eth_addr(const struct iface *iface, struct rte_ether_addr *mac) {
 		return errno_set(EINVAL);
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_hot_assert(type != NULL);
 	if (type->get_eth_addr == NULL)
 		return errno_set(EOPNOTSUPP);
 
@@ -525,7 +526,7 @@ int iface_set_eth_addr(struct iface *iface, const struct rte_ether_addr *mac) {
 		return errno_set(EINVAL);
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	if (type->set_eth_addr == NULL)
 		return errno_set(EOPNOTSUPP);
 
@@ -570,7 +571,7 @@ int iface_add_eth_addr(struct iface *iface, const struct rte_ether_addr *mac) {
 		return 0;
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	if (type->add_eth_addr == NULL)
 		return errno_set(EOPNOTSUPP);
 
@@ -610,7 +611,7 @@ int iface_del_eth_addr(struct iface *iface, const struct rte_ether_addr *mac) {
 		return 0;
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	if (type->del_eth_addr == NULL)
 		return errno_set(EOPNOTSUPP);
 
@@ -654,7 +655,7 @@ int iface_set_mtu(struct iface *iface, uint16_t mtu) {
 		return errno_set(ERANGE);
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	if (type->set_mtu != NULL)
 		return type->set_mtu(iface, mtu);
 
@@ -669,7 +670,7 @@ int iface_set_up_down(struct iface *iface, bool up) {
 		return errno_set(EINVAL);
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	if (type->set_up_down != NULL)
 		return type->set_up_down(iface, up);
 
@@ -694,7 +695,7 @@ int iface_set_promisc(struct iface *iface, bool enabled) {
 		return errno_set(EINVAL);
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	if (type->set_promisc == NULL) {
 		if (enabled)
 			return errno_set(EOPNOTSUPP);
@@ -752,7 +753,7 @@ int iface_destroy(struct iface *iface) {
 	event_push(GR_EVENT_IFACE_REMOVE, iface);
 
 	type = iface_type_get(iface->type);
-	assert(type != NULL);
+	gr_assert(type != NULL);
 	ret = type->fini(iface);
 	free(iface->name);
 	free(iface->description);
