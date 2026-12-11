@@ -91,6 +91,8 @@ router bgp 65000
 exit
 EOF
 
+mark_events
+
 # BGP EVPN on grout.
 vtysh <<-EOF
 configure terminal
@@ -134,7 +136,6 @@ while ! vtysh -c "show evpn vni 100" | grep -q "VNI: 100"; do
 	attempts=$((attempts + 1))
 done
 
-mark_events
 create_interface p1 domain br100
 
 netns_add host-b
