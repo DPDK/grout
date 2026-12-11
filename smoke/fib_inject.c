@@ -5,6 +5,8 @@
 #include <gr_api_client_impl.h>
 // clang-format on
 
+#include <gr_string.h>
+
 #include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,7 +87,19 @@ static struct prefix_dist *pick_prefix(addr_family_t af, uint32_t index) {
 // 2048 is enough to defeat the optimization without being excessive.
 #define NUM_NEXTHOPS 2048
 
-static int create_nexthops(struct gr_api_client *c) {
+// Nexthops that no route references. Deleting one of them used to walk
+// the routing table of every VRF, for both address families, looking for
+// routes that cannot exist.
+#define NUM_UNUSED 1000
+#define UNUSED_NH_ID (NUM_NEXTHOPS + 1)
+
+// Neighbors, each one owning the host route of its own address like the
+// ones installed by ARP/NDP learning. Deleting one of them only needs to
+// delete that single route.
+#define NUM_NEIGH 1000
+#define NEIGH_NH_ID (UNUSED_NH_ID + NUM_UNUSED)
+
+static int add_blackhole_nexthops(struct gr_api_client *c, uint32_t first_id, unsigned count) {
 	struct gr_nh_add_req req = {
 		.exist_ok = false,
 		.nh.type = GR_NH_T_BLACKHOLE,
@@ -93,10 +107,24 @@ static int create_nexthops(struct gr_api_client *c) {
 		.nh.vrf_id = GR_VRF_DEFAULT_ID,
 	};
 
-	for (unsigned id = 1; id < NUM_NEXTHOPS + 1; id++) {
-		req.nh.nh_id = id;
+	for (unsigned i = 0; i < count; i++) {
+		req.nh.nh_id = first_id + i;
 		if (gr_api_client_send_recv(c, GR_NH_ADD, sizeof(req), &req, NULL) < 0) {
 			perror("GR_NH_ADD");
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+static int del_nexthops(struct gr_api_client *c, uint32_t first_id, unsigned count) {
+	struct gr_nh_del_req req = {.missing_ok = false};
+
+	for (unsigned i = 0; i < count; i++) {
+		req.nh.nh_id = first_id + i;
+		if (gr_api_client_send_recv(c, GR_NH_DEL, sizeof(req), &req, NULL) < 0) {
+			perror("GR_NH_DEL");
 			return -1;
 		}
 	}
@@ -179,27 +207,209 @@ static int inject_ipv6(struct gr_api_client *c, uint32_t count) {
 	return 0;
 }
 
+// Addresses of the simulated neighbors. They are taken from 100.64.0.0/10
+// and fd00::/8, which the injected prefixes never use.
+static ip4_addr_t neigh_ip4(unsigned n) {
+	return htonl(0x64400000 + n);
+}
+
+static struct rte_ipv6_addr neigh_ip6(unsigned n) {
+	struct rte_ipv6_addr ip = {.a = {[0] = 0xfd}};
+
+	ip.a[12] = (n >> 24) & 0xff;
+	ip.a[13] = (n >> 16) & 0xff;
+	ip.a[14] = (n >> 8) & 0xff;
+	ip.a[15] = n & 0xff;
+
+	return ip;
+}
+
+static int add_neigh_route(struct gr_api_client *c, bool ipv6, unsigned n, uint32_t nh_id) {
+	if (ipv6) {
+		struct gr_ip6_route_add_req req = {
+			.vrf_id = GR_VRF_DEFAULT_ID,
+			.dest = {.ip = neigh_ip6(n), .prefixlen = 128},
+			.nh_id = nh_id,
+			.origin = GR_NH_ORIGIN_STATIC,
+		};
+		if (gr_api_client_send_recv(c, GR_IP6_ROUTE_ADD, sizeof(req), &req, NULL) < 0) {
+			perror("GR_IP6_ROUTE_ADD");
+			return -1;
+		}
+	} else {
+		struct gr_ip4_route_add_req req = {
+			.vrf_id = GR_VRF_DEFAULT_ID,
+			.dest = {.ip = neigh_ip4(n), .prefixlen = 32},
+			.nh_id = nh_id,
+			.origin = GR_NH_ORIGIN_STATIC,
+		};
+		if (gr_api_client_send_recv(c, GR_IP4_ROUTE_ADD, sizeof(req), &req, NULL) < 0) {
+			perror("GR_IP4_ROUTE_ADD");
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+// Create resolved L3 nexthops on an interface, each one with the host
+// route of its own address, as ARP/NDP learning does for every neighbor.
+static int add_neighbors(struct gr_api_client *c, bool ipv6, uint16_t iface_id, unsigned count) {
+	struct gr_nexthop_info_l3 *l3;
+	struct gr_nh_add_req *req;
+	int ret = -1;
+	size_t len;
+
+	len = sizeof(*req) + sizeof(*l3);
+	req = calloc(1, len);
+	if (req == NULL) {
+		perror("calloc");
+		return -1;
+	}
+	req->nh.type = GR_NH_T_L3;
+	req->nh.origin = GR_NH_ORIGIN_STATIC;
+	req->nh.iface_id = iface_id;
+	l3 = (struct gr_nexthop_info_l3 *)req->nh.info;
+	l3->af = ipv6 ? GR_AF_IP6 : GR_AF_IP4;
+	l3->mac.addr_bytes[0] = 0x02;
+
+	for (unsigned n = 0; n < count; n++) {
+		req->nh.nh_id = NEIGH_NH_ID + n;
+		if (ipv6)
+			l3->ipv6 = neigh_ip6(n);
+		else
+			l3->ipv4 = neigh_ip4(n);
+		l3->mac.addr_bytes[2] = (n >> 24) & 0xff;
+		l3->mac.addr_bytes[3] = (n >> 16) & 0xff;
+		l3->mac.addr_bytes[4] = (n >> 8) & 0xff;
+		l3->mac.addr_bytes[5] = n & 0xff;
+
+		if (gr_api_client_send_recv(c, GR_NH_ADD, len, req, NULL) < 0) {
+			perror("GR_NH_ADD");
+			goto out;
+		}
+		if (add_neigh_route(c, ipv6, n, req->nh.nh_id) < 0)
+			goto out;
+	}
+
+	ret = 0;
+out:
+	free(req);
+	return ret;
+}
+
+static int get_iface_id(struct gr_api_client *c, const char *name, uint16_t *iface_id) {
+	struct gr_iface_get_req req = {.iface_id = GR_IFACE_ID_UNDEF};
+	const struct gr_iface_get_resp *resp;
+	void *resp_ptr = NULL;
+
+	if (gr_strcpy(req.name, sizeof(req.name), name) < 0) {
+		perror(name);
+		return -1;
+	}
+	if (gr_api_client_send_recv(c, GR_IFACE_GET, sizeof(req), &req, &resp_ptr) < 0) {
+		perror("GR_IFACE_GET");
+		return -1;
+	}
+
+	resp = resp_ptr;
+	*iface_id = resp->iface.id;
+	free(resp_ptr);
+
+	return 0;
+}
+
+static int del_iface(struct gr_api_client *c, uint16_t iface_id) {
+	struct gr_iface_del_req req = {.iface_id = iface_id};
+
+	if (gr_api_client_send_recv(c, GR_IFACE_DEL, sizeof(req), &req, NULL) < 0) {
+		perror("GR_IFACE_DEL");
+		return -1;
+	}
+
+	return 0;
+}
+
+static int flush_nexthops(struct gr_api_client *c) {
+	struct gr_nh_flush_req req = {.origin = GR_NH_ORIGIN_STATIC};
+
+	if (gr_api_client_send_recv(c, GR_NH_FLUSH, sizeof(req), &req, NULL) < 0) {
+		perror("GR_NH_FLUSH");
+		return -1;
+	}
+
+	return 0;
+}
+
+// Number of routes installed in the default VRF.
+static int get_used_routes(struct gr_api_client *c, bool ipv6, uint32_t *used) {
+	int ret;
+
+	*used = 0;
+
+	if (ipv6) {
+		struct gr_ip6_fib_info_list_req req = {GR_VRF_DEFAULT_ID};
+		const struct gr_fib6_info *info;
+
+		gr_api_client_stream_foreach (info, ret, c, GR_IP6_FIB_INFO_LIST, sizeof(req), &req)
+			*used = info->used_routes;
+		if (ret < 0) {
+			perror("GR_IP6_FIB_INFO_LIST");
+			return -1;
+		}
+	} else {
+		struct gr_ip4_fib_info_list_req req = {GR_VRF_DEFAULT_ID};
+		const struct gr_fib4_info *info;
+
+		gr_api_client_stream_foreach (info, ret, c, GR_IP4_FIB_INFO_LIST, sizeof(req), &req)
+			*used = info->used_routes;
+		if (ret < 0) {
+			perror("GR_IP4_FIB_INFO_LIST");
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+// Print how long a phase took, and its rate when it is a batch of
+// individual API calls.
+static void report(const char *phase, unsigned ops, gr_clock_ns_t start) {
+	float duration = (float)(gr_clock_ns() - start) / (float)GR_NS_PER_S;
+
+	printf("%-40s %8.3fs", phase, duration);
+	if (ops > 1)
+		printf("  %12.1f op/s", (float)ops / duration);
+	printf("\n");
+}
+
 static void usage(const char *prog) {
-	fprintf(stderr, "Usage: %s [-46] [-s SOCK] [-n COUNT]\n", prog);
+	fprintf(stderr, "Usage: %s [-46f] [-s SOCK] [-n COUNT] [-i IFACE]\n", prog);
 	fprintf(stderr, "  -4         Inject IPv4 routes (default)\n");
 	fprintf(stderr, "  -6         Inject IPv6 routes\n");
 	fprintf(stderr, "  -s SOCK    API socket path (default: $GROUT_SOCK_PATH)\n");
 	fprintf(stderr, "  -n COUNT   Number of routes to inject (default: 10000)\n");
+	fprintf(stderr, "  -i IFACE   Run the neighbor phases on IFACE and delete it\n");
+	fprintf(stderr, "  -f         Flush all static nexthops at the end. This still\n");
+	fprintf(stderr, "             walks the whole RIB once per nexthop that has\n");
+	fprintf(stderr, "             routes, so it takes forever on a full view\n");
 }
 
 int main(int argc, char **argv) {
+	const char *iface_name = NULL;
 	const char *sock_path = NULL;
 	struct gr_api_client *c;
 	unsigned count = 10000;
 	uint32_t installed = 0;
+	uint16_t iface_id = 0;
 	unsigned dist_count;
+	bool flush = false;
 	gr_clock_ns_t time;
 	bool ipv6 = false;
-	float duration;
 	int ret;
 	int o;
 
-	while ((o = getopt(argc, argv, "46s:n:h")) != -1) {
+	while ((o = getopt(argc, argv, "46s:n:i:fh")) != -1) {
 		switch (o) {
 		case '4':
 			break;
@@ -211,6 +421,12 @@ int main(int argc, char **argv) {
 			break;
 		case 'n':
 			count = strtoul(optarg, NULL, 10);
+			break;
+		case 'i':
+			iface_name = optarg;
+			break;
+		case 'f':
+			flush = true;
 			break;
 		case 'h':
 		default:
@@ -238,45 +454,70 @@ int main(int argc, char **argv) {
 		       (float)p->weight / 10.0);
 	}
 
-	if (create_nexthops(c) < 0)
-		return EXIT_FAILURE;
+	if (add_blackhole_nexthops(c, 1, NUM_NEXTHOPS) < 0)
+		goto err;
 
 	time = gr_clock_ns();
-
 	if (ipv6)
 		ret = inject_ipv6(c, count);
 	else
 		ret = inject_ipv4(c, count);
+	if (ret < 0)
+		goto err;
+	report("inject routes", count, time);
 
-	duration = (float)(gr_clock_ns() - time) / (float)GR_NS_PER_S;
+	if (get_used_routes(c, ipv6, &installed) < 0)
+		goto err;
+	if (installed < count) {
+		fprintf(stderr, "error: only %u routes where configured\n", installed);
+		goto err;
+	}
 
-	printf("total time: %.1fs (%.1f routes/s)\n", duration, (float)count / duration);
+	// The routes above never point to these, their deletion has nothing
+	// to look for in the RIB.
+	if (add_blackhole_nexthops(c, UNUSED_NH_ID, NUM_UNUSED) < 0)
+		goto err;
+	time = gr_clock_ns();
+	if (del_nexthops(c, UNUSED_NH_ID, NUM_UNUSED) < 0)
+		goto err;
+	report("delete unused nexthops", NUM_UNUSED, time);
 
-	if (ret == 0 && ipv6) {
-		struct gr_ip6_fib_info_list_req r = {GR_VRF_DEFAULT_ID};
-		const struct gr_fib6_info *info;
-		int ret;
+	if (iface_name == NULL)
+		goto done;
 
-		gr_api_client_stream_foreach (info, ret, c, GR_IP6_FIB_INFO_LIST, sizeof(r), &r)
-			installed = info->used_routes;
-		if (ret < 0)
-			perror("GR_IP6_FIB_INFO_LIST");
-	} else if (ret == 0) {
-		struct gr_ip4_fib_info_list_req r = {GR_VRF_DEFAULT_ID};
-		const struct gr_fib4_info *info;
+	if (get_iface_id(c, iface_name, &iface_id) < 0)
+		goto err;
 
-		gr_api_client_stream_foreach (info, ret, c, GR_IP4_FIB_INFO_LIST, sizeof(r), &r)
-			installed = info->used_routes;
-		if (ret < 0)
-			perror("GR_IP4_FIB_INFO_LIST");
+	time = gr_clock_ns();
+	if (add_neighbors(c, ipv6, iface_id, NUM_NEIGH) < 0)
+		goto err;
+	report("add neighbors with host routes", NUM_NEIGH, time);
+
+	// Each deletion only has its own host route to remove.
+	time = gr_clock_ns();
+	if (del_nexthops(c, NEIGH_NH_ID, NUM_NEIGH) < 0)
+		goto err;
+	report("delete neighbors", NUM_NEIGH, time);
+
+	// Removing the interface deletes the routes of all its nexthops.
+	if (add_neighbors(c, ipv6, iface_id, NUM_NEIGH) < 0)
+		goto err;
+	time = gr_clock_ns();
+	if (del_iface(c, iface_id) < 0)
+		goto err;
+	report("delete interface and its neighbors", 0, time);
+
+done:
+	if (flush) {
+		time = gr_clock_ns();
+		if (flush_nexthops(c) < 0)
+			goto err;
+		report("flush static nexthops", NUM_NEXTHOPS, time);
 	}
 
 	gr_api_client_disconnect(c);
-
-	if (installed < count) {
-		fprintf(stderr, "error: only %u routes where configured\n", installed);
-		ret = -1;
-	}
-
-	return ret < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+	return EXIT_SUCCESS;
+err:
+	gr_api_client_disconnect(c);
+	return EXIT_FAILURE;
 }
