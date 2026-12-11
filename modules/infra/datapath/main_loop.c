@@ -507,7 +507,9 @@ reconfig:
 				max_sleep_us = atomic_load(&w->max_sleep_us);
 				if (ctx.last_count == 0 && max_sleep_us > 0) {
 					sleep = sleep >= max_sleep_us ? max_sleep_us : (sleep + 1);
+					rte_rcu_qsbr_thread_offline(rcu, rte_lcore_id());
 					usleep(sleep);
+					rte_rcu_qsbr_thread_online(rcu, rte_lcore_id());
 					ctx.w_stats->sleep_cycles += rte_rdtsc() - timestamp_tmp;
 					ctx.w_stats->n_sleeps += 1;
 				} else {
