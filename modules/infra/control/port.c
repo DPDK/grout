@@ -58,6 +58,12 @@ static int queue_buffer_us(uint32_t link_speed, uint16_t queue_size) {
 	return queue_size / pkts_per_us;
 }
 
+static uint32_t rxq_reserved_mbufs;
+
+void port_rxq_mbufs_reserve(uint32_t count) {
+	rxq_reserved_mbufs += count;
+}
+
 static uint16_t get_rxq_size(struct iface_info_port *p, const struct rte_eth_dev_info *info) {
 	if (p->rxq_size == 0)
 		p->rxq_size = gr_config.port_queue_size;
@@ -139,10 +145,11 @@ int port_configure(struct iface_info_port *p, uint16_t n_txq_min) {
 
 	// Account for every place where mbufs allocated from this pool can be
 	// held: the RX/TX descriptor rings, the per-queue burst in flight in the
-	// graph, and the control plane punt queue.
+	// graph, what the nodes keep per queue, and the control plane punt queue.
 	mbuf_count = rxq_size * p->n_rxq;
 	mbuf_count += txq_size * p->n_txq;
 	mbuf_count += p->n_rxq * RTE_GRAPH_BURST_SIZE;
+	mbuf_count += p->n_rxq * rxq_reserved_mbufs;
 	mbuf_count += CONTROL_QUEUE_SIZE;
 	if (mbuf_count != p->pool_size) {
 		p->pool = gr_pktmbuf_pool_resize(p->pool, socket_id, p->pool_size, mbuf_count);

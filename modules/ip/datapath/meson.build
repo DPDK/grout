@@ -17,6 +17,7 @@ src += files(
   'ip_input.c',
   'ip_local.c',
   'ip_output.c',
+  'ip_reassemble.c',
 )
 inc += include_directories('.')
 

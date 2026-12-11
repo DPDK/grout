@@ -13,6 +13,7 @@ LOG_TYPE("graph");
 enum {
 	UNKNOWN_PROTO = 0,
 	BAD_LENGTH,
+	REASSEMBLE,
 	EDGE_COUNT,
 };
 static rte_edge_t edges[UINT_NUM_VALUES(uint8_t)] = {UNKNOWN_PROTO};
@@ -43,7 +44,10 @@ static uint16_t ip_input_local_process(
 			gr_mbuf_trace_add(mbuf, node, 0);
 
 		edge = edges[ip->next_proto_id];
-		if (edge != UNKNOWN_PROTO) {
+		if (ip->fragment_offset
+		    & RTE_BE16(RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK)) {
+			edge = REASSEMBLE;
+		} else if (edge != UNKNOWN_PROTO) {
 			struct ip_local_mbuf_data *data = ip_local_mbuf_data(mbuf);
 			const struct iface *iface = l3_mbuf_data(mbuf)->iface;
 
@@ -76,6 +80,7 @@ static struct rte_node_register input_node = {
 	.next_nodes = {
 		[UNKNOWN_PROTO] = "ip_input_local_unknown_proto",
 		[BAD_LENGTH] = "ip_input_local_bad_length",
+		[REASSEMBLE] = "ip_input_local_reassemble",
 	},
 };
 
@@ -208,6 +213,26 @@ static void ip_local_valid_length(void **) {
 	assert_int_equal(ip_local_mbuf_data(&fm.mbuf)->len, TEST_PAYLOAD_LEN);
 }
 
+static void ip_local_fragment(void **) {
+	struct fake_mbuf fm;
+	void *obj = &fm.mbuf;
+
+	fake_mbuf_init(&fm);
+	fm.ipv4_hdr.fragment_offset = RTE_BE16(RTE_IPV4_HDR_MF_FLAG);
+	expect_uint_value(rte_node_enqueue_x1, next, REASSEMBLE);
+	ip_input_local_process(NULL, NULL, &obj, 1);
+
+	fake_mbuf_init(&fm);
+	fm.ipv4_hdr.fragment_offset = RTE_BE16(TEST_PAYLOAD_LEN / RTE_IPV4_HDR_OFFSET_UNITS);
+	expect_uint_value(rte_node_enqueue_x1, next, REASSEMBLE);
+	ip_input_local_process(NULL, NULL, &obj, 1);
+
+	fake_mbuf_init(&fm);
+	fm.ipv4_hdr.fragment_offset = RTE_BE16(RTE_IPV4_HDR_DF_FLAG);
+	expect_uint_value(rte_node_enqueue_x1, next, TEST_EDGE);
+	ip_input_local_process(NULL, NULL, &obj, 1);
+}
+
 int main(void) {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test_setup(ip_local_total_length_below_ihl, setup),
@@ -215,6 +240,7 @@ int main(void) {
 		cmocka_unit_test_setup(ip_local_total_length_beyond_first_segment, setup),
 		cmocka_unit_test_setup(ip_local_total_length_below_mbuf, setup),
 		cmocka_unit_test_setup(ip_local_valid_length, setup),
+		cmocka_unit_test_setup(ip_local_fragment, setup),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
