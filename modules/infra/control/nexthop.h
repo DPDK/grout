@@ -23,11 +23,16 @@ unsigned nexthop_used_count(void);
 struct __rte_cache_aligned nexthop {
 	BASE(gr_nexthop_base);
 
-	uint32_t ref_count; // number of routes referencing this nexthop
+	uint32_t ref_count;
+	uint32_t route_count; // number of routes referencing this nexthop
+	uint32_t nh_count; // number of references held by other nexthops
 
 	uint8_t info
-		[RTE_CACHE_LINE_MIN_SIZE * 2 - sizeof(struct gr_nexthop_base)
-		 - sizeof(uint32_t)] __rte_aligned(alignof(void *));
+		[RTE_CACHE_LINE_MIN_SIZE * 2
+		 - RTE_ALIGN_CEIL(
+			 sizeof(struct gr_nexthop_base) + 3 * sizeof(uint32_t),
+			 alignof(void *)
+		 )] __rte_aligned(alignof(void *));
 };
 static_assert(sizeof(struct nexthop) <= (RTE_CACHE_LINE_MIN_SIZE * 2));
 
@@ -166,6 +171,9 @@ int nexthop_serialize(const void *obj, void **buf);
 // Clean all routes that reference a given nexthop.
 void nexthop_routes_cleanup(struct nexthop *, bool notify);
 
+// Clean all routes that reference the nexthops of an interface.
+void nexthop_routes_cleanup_iface(uint16_t iface_id, bool notify);
+
 // Increment the reference counter of a nexthop.
 void nexthop_incref(struct nexthop *);
 
@@ -173,8 +181,38 @@ void nexthop_incref(struct nexthop *);
 // When the counter drops to 0, the nexthop is destroyed and returned to the global pool.
 void nexthop_decref(struct nexthop *);
 
+// Take the reference that a route holds on its nexthop.
+static inline void nexthop_route_incref(struct nexthop *nh) {
+	nh->route_count++;
+	nexthop_incref(nh);
+}
+
+// Drop the reference that a route holds on its nexthop.
+static inline void nexthop_route_decref(struct nexthop *nh) {
+	assert(nh->route_count > 0);
+	nh->route_count--;
+	nexthop_decref(nh);
+}
+
+// Take the reference that a nexthop holds on another one.
+static inline void nexthop_nh_incref(struct nexthop *nh) {
+	nh->nh_count++;
+	nexthop_incref(nh);
+}
+
+// Drop the reference that a nexthop holds on another one.
+static inline void nexthop_nh_decref(struct nexthop *nh) {
+	assert(nh->nh_count > 0);
+	nh->nh_count--;
+	nexthop_decref(nh);
+}
+
 // Return the nexthop to the global pool regardless of its refcount.
 void nexthop_destroy(struct nexthop *);
+
+// Destroy a nexthop even though it may still be referenced: clear the
+// references held by other nexthops, then release all the remaining ones.
+void nexthop_force_destroy(struct nexthop *);
 
 // Callback for nh_iter().
 typedef void (*nh_iter_cb_t)(struct nexthop *nh, void *priv);
@@ -193,6 +231,8 @@ struct nexthop_af_ops {
 	int (*solicit)(struct nexthop *);
 	// Callback that will be invoked to delete all routes which reference a given nexthop.
 	void (*cleanup_routes)(struct nexthop *, bool notify);
+	// Same for all the nexthops of an interface, except those of its addresses.
+	void (*cleanup_routes_iface)(uint16_t iface_id, bool notify);
 	// Delete only automatically learned host routes for this nexthop.
 	void (*cleanup_learned)(struct nexthop *);
 	// Callback invoked by resolve() to flush held packets when the nexthop becomes
@@ -208,7 +248,13 @@ struct nexthop_type_ops {
 	int (*reconfig)(const struct gr_nexthop_config *);
 	struct nexthop *(*lookup)(const struct gr_nexthop_base *, const void *info);
 	// Callback that will be invoked the nexthop refcount reaches zero.
-	void (*remove_references)(struct nexthop *);
+	// Must remove the nexthop from the type specific lookup structures.
+	void (*unindex)(struct nexthop *);
+	// Callback invoked by nexthop_force_destroy(). Must clear the references
+	// that other nexthops of this type hold on this one. Such references are
+	// counted in ref_count: a referenced nexthop can never reach a zero
+	// refcount by itself, only a forced destroy can get rid of it.
+	void (*remove_referrers)(struct nexthop *);
 	void (*free)(struct nexthop *);
 	bool (*equal)(const struct nexthop *, const struct nexthop *);
 	// Copy public info structure to internal info structure.
@@ -221,3 +267,10 @@ void nexthop_type_ops_register(gr_nh_type_t type, const struct nexthop_type_ops 
 
 // Local IP address nexthops will have these flags set.
 #define NH_LOCAL_ADDR_FLAGS (GR_NH_F_LOCAL | GR_NH_F_LINK)
+
+// Determine whether a nexthop is a local address of its interface.
+static inline bool nexthop_is_iface_addr(const struct nexthop *nh) {
+	if (nh->type != GR_NH_T_L3)
+		return false;
+	return (nexthop_info_l3(nh)->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS;
+}

@@ -484,19 +484,32 @@ struct nexthop *nexthop_lookup_id(uint32_t nh_id) {
 
 static void nh_cleanup_interface_cb(struct nexthop *nh, void *priv) {
 	if (nh->iface_id == (uintptr_t)priv) {
-		if (nh->type == GR_NH_T_L3) {
-			struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
-			if ((l3->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS)
-				return; // addresses are cleaned per address family
-		}
+		if (nexthop_is_iface_addr(nh))
+			return; // addresses are cleaned per address family
 		nexthop_routes_cleanup(nh, !gr_config.skip_route_events_on_iface_down);
-		while (nh->ref_count)
-			nexthop_decref(nh);
+		nexthop_force_destroy(nh);
 	}
+}
+
+static bool iface_nexthops_have_routes(uint16_t iface_id) {
+	struct nexthop *nh = NULL;
+
+	while ((nh = nexthop_next(nh)) != NULL) {
+		if (nh->iface_id != iface_id || nh->route_count == 0)
+			continue;
+		if (nexthop_is_iface_addr(nh))
+			continue;
+		return true;
+	}
+
+	return false;
 }
 
 static void nexthop_iface_cleanup(uint32_t /*ev_type*/, const void *data) {
 	const struct iface *iface = data;
+
+	if (iface_nexthops_have_routes(iface->id))
+		nexthop_routes_cleanup_iface(iface->id, !gr_config.skip_route_events_on_iface_down);
 	nexthop_iter(nh_cleanup_interface_cb, (void *)(uintptr_t)iface->id);
 }
 
@@ -507,8 +520,8 @@ void nexthop_destroy(struct nexthop *nh) {
 
 	gr_nh_type_t t;
 	nexthop_type_ops_foreach (t, ops) {
-		if (ops->remove_references != NULL)
-			ops->remove_references(nh);
+		if (ops->unindex != NULL)
+			ops->unindex(nh);
 	}
 	nexthop_id_put(nh);
 
@@ -526,6 +539,24 @@ void nexthop_destroy(struct nexthop *nh) {
 	if (ops != NULL && ops->free != NULL)
 		ops->free(nh);
 	rte_mempool_put(pool, nh);
+}
+
+void nexthop_force_destroy(struct nexthop *nh) {
+	const struct nexthop_type_ops *ops;
+	gr_nh_type_t t;
+
+	// Other nexthops may hold references on this one. Clear them so that
+	// the loop below can bring the refcount down to zero without leaving
+	// dangling pointers behind.
+	if (nh->nh_count > 0) {
+		nexthop_type_ops_foreach (t, ops) {
+			if (ops->remove_referrers != NULL)
+				ops->remove_referrers(nh);
+		}
+		nh->nh_count = 0;
+	}
+	while (nh->ref_count > 0)
+		nexthop_decref(nh);
 }
 
 void nexthop_decref(struct nexthop *nh) {
