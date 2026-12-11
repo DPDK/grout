@@ -28,6 +28,11 @@ ip netns exec n0 ping -i0.01 -c3 -n 172.16.0.99
 grcli dnat44 show
 grcli nexthop show type dnat
 
+# deleting the rule must delete its nexthops, the same rule can be re-created
+grcli dnat44 del interface p0 destination 172.16.0.99
+grcli -j dnat44 show | jq -e 'length == 0' || fail "dnat44 rule still present"
+grcli dnat44 add interface p0 destination 172.16.0.99 replace 10.99.0.99
+
 # both the rule nexthop and the internal nexthop that answers ARP requests for
 # the matched address must be deleted along with the interface
 grcli interface del p0
