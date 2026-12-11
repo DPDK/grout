@@ -204,10 +204,8 @@ struct nexthop *rib4_lookup_exact(uint16_t vrf_id, ip4_addr_t ip, uint8_t prefix
 
 static bool is_addr_owned_route(uint16_t vrf_id, ip4_addr_t ip, uint8_t prefixlen) {
 	struct rte_fib *fib = get_fib(vrf_id);
-	struct nexthop_info_l3 *l3;
 	struct rte_rib_node *rn;
 	struct rte_rib *rib;
-	struct nexthop *nh;
 	gr_nh_origin_t *o;
 	uintptr_t nh_id;
 
@@ -224,12 +222,7 @@ static bool is_addr_owned_route(uint16_t vrf_id, ip4_addr_t ip, uint8_t prefixle
 		return false;
 
 	rte_rib_get_nh(rn, &nh_id);
-	nh = nh_id_to_ptr(nh_id);
-	if (nh->type != GR_NH_T_L3)
-		return false;
-
-	l3 = nexthop_info_l3(nh);
-	return (l3->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS;
+	return nexthop_is_iface_addr(nh_id_to_ptr(nh_id));
 }
 
 static int
@@ -634,10 +627,7 @@ static int rib4_cleanup_cb(
 	bool match;
 
 	if (ctx->iface_removed) {
-		match = nh->iface_id == ctx->iface_id
-			&& !(nh->type == GR_NH_T_L3
-			     && (nexthop_info_l3(nh)->flags & NH_LOCAL_ADDR_FLAGS)
-				     == NH_LOCAL_ADDR_FLAGS);
+		match = nh->iface_id == ctx->iface_id && !nexthop_is_iface_addr(nh);
 	} else if (ctx->iface_id != GR_IFACE_ID_UNDEF) {
 		// Routes installed by a routing daemon are left to their owner.
 		match = nh->iface_id == ctx->iface_id && origin <= GR_NH_ORIGIN_STATIC;
