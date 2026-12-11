@@ -227,11 +227,9 @@ static bool is_addr_owned_route(
 ) {
 	struct rte_fib6 *fib6 = get_fib6(vrf_id);
 	const struct rte_ipv6_addr *scoped_ip;
-	struct nexthop_info_l3 *l3;
 	struct rte_rib6_node *rn;
 	struct rte_ipv6_addr tmp;
 	struct rte_rib6 *rib;
-	struct nexthop *nh;
 	gr_nh_origin_t *o;
 	uintptr_t nh_id;
 
@@ -249,12 +247,7 @@ static bool is_addr_owned_route(
 		return false;
 
 	rte_rib6_get_nh(rn, &nh_id);
-	nh = nh_id_to_ptr(nh_id);
-	if (nh->type != GR_NH_T_L3)
-		return false;
-
-	l3 = nexthop_info_l3(nh);
-	return (l3->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS;
+	return nexthop_is_iface_addr(nh_id_to_ptr(nh_id));
 }
 
 static int rib6_check_origin(
@@ -692,10 +685,7 @@ static int rib6_cleanup_cb(
 	bool match;
 
 	if (ctx->iface_removed) {
-		match = nh->iface_id == ctx->iface_id
-			&& !(nh->type == GR_NH_T_L3
-			     && (nexthop_info_l3(nh)->flags & NH_LOCAL_ADDR_FLAGS)
-				     == NH_LOCAL_ADDR_FLAGS);
+		match = nh->iface_id == ctx->iface_id && !nexthop_is_iface_addr(nh);
 	} else if (ctx->iface_id != GR_IFACE_ID_UNDEF) {
 		// Routes installed by a routing daemon are left to their owner.
 		match = nh->iface_id == ctx->iface_id && origin <= GR_NH_ORIGIN_STATIC;

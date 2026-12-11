@@ -484,28 +484,21 @@ struct nexthop *nexthop_lookup_id(uint32_t nh_id) {
 
 static void nh_cleanup_interface_cb(struct nexthop *nh, void *priv) {
 	if (nh->iface_id == (uintptr_t)priv) {
-		if (nh->type == GR_NH_T_L3) {
-			struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
-			if ((l3->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS)
-				return; // addresses are cleaned per address family
-		}
+		if (nexthop_is_iface_addr(nh))
+			return; // addresses are cleaned per address family
 		nexthop_routes_cleanup(nh, !gr_config.skip_route_events_on_iface_down);
 		nexthop_force_destroy(nh);
 	}
 }
 
 static bool iface_nexthops_have_routes(uint16_t iface_id) {
-	const struct nexthop_info_l3 *l3;
 	struct nexthop *nh = NULL;
 
 	while ((nh = nexthop_next(nh)) != NULL) {
 		if (nh->iface_id != iface_id || nh->route_count == 0)
 			continue;
-		if (nh->type == GR_NH_T_L3) {
-			l3 = nexthop_info_l3(nh);
-			if ((l3->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS)
-				continue;
-		}
+		if (nexthop_is_iface_addr(nh))
+			continue;
 		return true;
 	}
 

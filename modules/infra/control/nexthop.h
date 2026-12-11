@@ -253,3 +253,10 @@ void nexthop_type_ops_register(gr_nh_type_t type, const struct nexthop_type_ops 
 
 // Local IP address nexthops will have these flags set.
 #define NH_LOCAL_ADDR_FLAGS (GR_NH_F_LOCAL | GR_NH_F_LINK)
+
+// Determine whether a nexthop is a local address of its interface.
+static inline bool nexthop_is_iface_addr(const struct nexthop *nh) {
+	if (nh->type != GR_NH_T_L3)
+		return false;
+	return (nexthop_info_l3(nh)->flags & NH_LOCAL_ADDR_FLAGS) == NH_LOCAL_ADDR_FLAGS;
+}
