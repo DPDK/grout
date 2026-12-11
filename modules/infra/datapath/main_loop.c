@@ -469,12 +469,9 @@ reconfig:
 		clock_update();
 		rte_graph_walk(graph);
 		clock_set_trusted(false);
+		rte_rcu_qsbr_quiescent(rcu, rte_lcore_id());
 
 		if (++loop == HOUSEKEEPING_INTERVAL) {
-			// When RCU reclamation will be done in datapath workers,
-			// this will probably need to be called for every loop.
-			rte_rcu_qsbr_quiescent(rcu, rte_lcore_id());
-
 			if (atomic_load(&w->shutdown) || atomic_load(&w->next_config) != cur) {
 				worker_active_dec();
 				rte_rcu_qsbr_thread_offline(rcu, rte_lcore_id());
