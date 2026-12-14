@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024 Robin Jarry
+// Copyright (c) 2026 SmartShare Systems
 
 #include "eth.h"
 #include "graph.h"
@@ -18,6 +19,8 @@ enum {
 	UNKNOWN_ETHER_TYPE = 0,
 	INVALID_IFACE,
 	SNAP,
+	IP_INPUT,
+	IP6_INPUT,
 	NB_EDGES,
 };
 
@@ -33,10 +36,17 @@ void gr_eth_input_add_type(rte_be16_t eth_type, const char *next_node) {
 
 static uint16_t
 eth_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	void **ip6_input = rte_node_next_stream_get(graph, node, IP6_INPUT, nb_objs);
+	void **ip_input = rte_node_next_stream_get(graph, node, IP_INPUT, nb_objs);
+	void **const ip6_input_start = ip6_input;
+	void **const ip_input_start = ip_input;
+	rte_edge_t other_edges[UINT16_MAX];
 	struct rte_ether_addr iface_mac;
 	struct eth_input_mbuf_data *d;
+	void *other_objs[UINT16_MAX];
 	struct rte_ether_hdr *eth;
 	uint16_t last_iface_id;
+	uint16_t nb_other = 0;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 
@@ -78,11 +88,31 @@ eth_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 				d->domain = ETH_DOMAIN_OTHER;
 			}
 			rte_pktmbuf_adj(m, sizeof(*eth));
-			edge = l2l3_edges[eth->ether_type];
+			if (eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_IPV4))
+				edge = IP_INPUT;
+			else if (eth->ether_type == RTE_BE16(RTE_ETHER_TYPE_IPV6))
+				edge = IP6_INPUT;
+			else
+				edge = l2l3_edges[eth->ether_type];
 		}
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		/* Note: The optimizer merges the code in the IP(6)_INPUT branches below into the
+		 * switch cases above, eliminating these extra comparisons from the code path.
+		 */
+		if (edge == IP_INPUT)
+			*ip_input++ = m;
+		else if (edge == IP6_INPUT)
+			*ip6_input++ = m;
+		else {
+			other_edges[nb_other] = edge;
+			other_objs[nb_other] = m;
+			nb_other++;
+		}
 	}
+
+	rte_node_next_stream_put(graph, node, IP_INPUT, ip_input - ip_input_start);
+	rte_node_next_stream_put(graph, node, IP6_INPUT, ip6_input - ip6_input_start);
+	rte_node_enqueue_next(graph, node, other_edges, other_objs, nb_other);
 
 	return nb_objs;
 }
@@ -107,6 +137,8 @@ static struct rte_node_register node = {
 		[UNKNOWN_ETHER_TYPE] = "eth_input_unknown_type",
 		[INVALID_IFACE] = "eth_input_invalid_iface",
 		[SNAP] = "snap_input",
+		[IP_INPUT] = "ip_input",
+		[IP6_INPUT] = "ip6_input",
 		// other edges are updated dynamically with gr_eth_input_add_type
 	},
 };
