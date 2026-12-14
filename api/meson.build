@@ -29,22 +29,4 @@ grout_header = custom_target(
   install_tag: 'man',
 )
 
-api_src = files(
-  'printf.c',
-  'string.c',
-)
-src += api_src
-cli_src += api_src
-
 api_inc += include_directories('.')
-
-tests += [
-  {
-    'sources': files('printf_test.c', 'printf.c'),
-    'link_args': [],
-  },
-  {
-    'sources': files('string_test.c', 'string.c'),
-    'link_args': [],
-  },
-]

@@ -174,12 +174,15 @@ inc = []
 api_inc = []
 api_headers = []
 
+common_inc = []
+
 cli_src = []
 cli_inc = []
 cli_cflags = []
 
 tests = []
 
+subdir('common')
 subdir('main')
 subdir('modules')
 subdir('cli')
@@ -224,7 +227,7 @@ grcli_exe = executable(
 
 executable(
   'fib_inject', files('smoke/fib_inject.c') + grout_header,
-  include_directories: api_inc,
+  include_directories: api_inc + common_inc,
   install: false,
 )
 
@@ -251,7 +254,7 @@ if cmocka_dep.found()
   foreach t : tests
     name = fs.replace_suffix(t['sources'].get(0), '').underscorify()
     t += {
-      'sources': t['sources'] + files('api/string.c'),
+      'sources': t['sources'] + files('common/string.c'),
       'include_directories': inc + api_inc,
       'c_args': ['-D__GROUT_MAIN__', '-D__GROUT_UNIT_TEST__'],
       'link_args': t['link_args'],
