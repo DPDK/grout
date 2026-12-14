@@ -9,6 +9,7 @@
 #include <gr_infra.h>
 #include <gr_net_types.h>
 
+#include <assert.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/queue.h>

@@ -132,7 +132,6 @@
 #include <gr_clock.h>
 #include <gr_infra.h>
 
-#include <assert.h>
 #include <net/if.h>
 #include <stdalign.h>
 #include <stdatomic.h>
