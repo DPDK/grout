@@ -25,3 +25,12 @@ void gr_assert_fail(const char *expr, const char *file, unsigned line, const cha
 #else
 #define gr_assert(expr) __gr_assert_nop(expr)
 #endif
+
+// Same as gr_assert() but for hot paths (e.g. per-packet datapath code) where
+// the check itself is too expensive to always pay for. Only compiled in when
+// built with -Dasserts=debug, which is the default for local builds only.
+#if GROUT_DEBUG_ASSERTS
+#define gr_debug_assert(expr) __gr_assert(expr, #expr)
+#else
+#define gr_debug_assert(expr) __gr_assert_nop(expr)
+#endif

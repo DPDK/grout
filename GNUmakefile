@@ -5,7 +5,10 @@ BUILDDIR ?= build
 BUILDTYPE ?= debugoptimized
 SANITIZE ?= none
 COVERAGE ?= false
-ASSERTS ?= enabled
+# Local builds get every assertion, including the costly datapath ones. This
+# deliberately differs from the meson default (enabled), which is meant for
+# distro packages and leaves gr_debug_assert() out.
+ASSERTS ?= debug
 FRR ?= $(shell sed -En "s/.*'frr_version'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
 DPDK ?= $(shell sed -En "s/.*'dpdk_version'.*value: '([^']+)'.*/\\1/p" meson_options.txt)
 DPDK_CPU ?= $(shell sed -En "s/.*'dpdk_cpu'.*value: '([^']+)'.*/\\1/p" meson_options.txt)

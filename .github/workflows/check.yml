@@ -111,7 +111,7 @@ jobs:
       FRR: ${{ matrix.conf.frr }}
       DPDK: ${{ matrix.conf.dpdk }}
       DPDK_CPU: generic
-      ASSERTS: ${{ matrix.conf.asserts || 'enabled' }}
+      ASSERTS: ${{ matrix.conf.asserts || 'debug' }}
       ADAPTIVE_IRQ: ${{ matrix.conf.adaptive_irq && 'true' || '' }}
     steps:
       - name: install system dependencies

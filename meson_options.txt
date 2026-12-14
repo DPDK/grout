@@ -37,7 +37,8 @@ option(
 )
 
 option(
-  'asserts', type: 'combo', choices: ['disabled', 'enabled'], value: 'enabled',
-  description: 'Assertion level compiled in: disabled = none, enabled = gr_assert(). ' +
-    'NDEBUG has no effect, release builds keep assertions unless disabled here.',
+  'asserts', type: 'combo', choices: ['disabled', 'enabled', 'debug'], value: 'enabled',
+  description: 'Assertion level compiled in: disabled = none, enabled = gr_assert(), ' +
+    'debug = also gr_debug_assert() in datapath hot paths. NDEBUG has no effect, ' +
+    'release builds keep assertions unless disabled here.',
 )

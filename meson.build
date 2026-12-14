@@ -39,6 +39,7 @@ add_project_arguments('-fstrict-aliasing', language: 'c')
 
 asserts = get_option('asserts')
 add_project_arguments('-DGROUT_ASSERTS=@0@'.format((asserts != 'disabled').to_int()), language: 'c')
+add_project_arguments('-DGROUT_DEBUG_ASSERTS=@0@'.format((asserts == 'debug').to_int()), language: 'c')
 
 # optional project C flags (keep alpha sorted)
 optional_c_args = [
