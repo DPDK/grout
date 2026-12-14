@@ -9,6 +9,8 @@
 #include "mbuf.h"
 #include "trace.h"
 
+#include <gr_assert.h>
+
 #include <rte_ip6.h>
 
 enum {
@@ -32,9 +34,9 @@ int nh6_advertise(
 	struct ndp_na_mbuf_data *d;
 	struct rte_mbuf *m;
 
-	assert(iface != NULL);
-	assert(local != NULL);
-	assert(local->type == GR_NH_T_L3);
+	gr_assert(iface != NULL);
+	gr_assert(local != NULL);
+	gr_assert(local->type == GR_NH_T_L3);
 
 	m = rte_pktmbuf_alloc(iface->pool);
 	if (m == NULL)

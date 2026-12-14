@@ -14,6 +14,7 @@
 #include "rcu.h"
 #include "vrf.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 
 #include <rte_ethdev.h>
@@ -163,7 +164,7 @@ static int iface_vxlan_reconfig(
 		struct iface *vrf = get_vrf_iface(cur->encap_vrf_id);
 		struct rte_ether_addr mac = next->mac;
 
-		assert(vrf != NULL);
+		gr_assert(vrf != NULL);
 
 		// Some devices assume a unique RMAC per VTEP.
 		// When no explicit MAC is given, inherit the VTEP VRF's MAC.

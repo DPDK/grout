@@ -11,6 +11,7 @@
 #include "vec.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 #include <gr_macro.h>
 #include <gr_version.h>
 
@@ -244,8 +245,8 @@ static struct api_out ping(const void *request, struct api_ctx *ctx) {
 }
 
 static void disconnect_client(struct api_ctx *ctx) {
-	assert(ctx != NULL);
-	assert(ctx->bev != NULL);
+	gr_assert(ctx != NULL);
+	gr_assert(ctx->bev != NULL);
 
 	LIST_REMOVE(ctx, next);
 
@@ -260,9 +261,9 @@ static void disconnect_client(struct api_ctx *ctx) {
 }
 
 void api_send(struct api_ctx *ctx, uint32_t len, const void *payload) {
-	assert(ctx != NULL);
-	assert(len != 0);
-	assert(payload != NULL);
+	gr_assert(ctx != NULL);
+	gr_assert(len != 0);
+	gr_assert(payload != NULL);
 
 	LOG(DEBUG, "pid=%d for_id=%u len=%u", ctx->pid, ctx->header.id, len);
 
@@ -355,7 +356,7 @@ static void read_cb(struct bufferevent *bev, void *priv) {
 	struct api_ctx *ctx = priv;
 	void *req_payload = NULL;
 
-	assert(ctx != NULL);
+	gr_assert(ctx != NULL);
 
 	// Read header if we haven't already
 	if (!ctx->header_complete) {
@@ -440,7 +441,7 @@ send:
 		if (bufferevent_write(bev, &resp, sizeof(resp)) < 0)
 			LOG(ERR, "failed to write header");
 		if (out.len > 0) {
-			assert(out.payload != NULL);
+			gr_assert(out.payload != NULL);
 			if (bufferevent_write(bev, out.payload, out.len) < 0)
 				LOG(ERR, "failed to write payload");
 		}
@@ -458,7 +459,7 @@ close:
 
 static void event_cb(struct bufferevent *, short events, void *priv) {
 	struct api_ctx *ctx = priv;
-	assert(ctx != NULL);
+	gr_assert(ctx != NULL);
 
 	if (events & BEV_EVENT_ERROR) {
 		if (errno == EPIPE)

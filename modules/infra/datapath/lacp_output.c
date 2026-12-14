@@ -8,6 +8,8 @@
 #include "lacp.h"
 #include "mbuf.h"
 
+#include <gr_assert.h>
+
 #include <rte_ether.h>
 
 enum {
@@ -21,8 +23,8 @@ int lacp_send_pdu(const struct iface *iface, const struct lacp_pdu *pdu) {
 	struct lacp_pdu *p;
 	struct rte_mbuf *m;
 
-	assert(iface != NULL);
-	assert(iface->type == GR_IFACE_TYPE_PORT);
+	gr_assert(iface != NULL);
+	gr_assert(iface->type == GR_IFACE_TYPE_PORT);
 
 	m = rte_pktmbuf_alloc(iface->pool);
 	if (m == NULL)

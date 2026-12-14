@@ -9,6 +9,8 @@
 #include "module.h"
 #include "sys_queue.h"
 
+#include <gr_assert.h>
+
 #include <event2/event.h>
 #include <numa.h>
 
@@ -193,7 +195,7 @@ void gr_pktmbuf_pool_release(struct rte_mempool *mp, uint32_t count) {
 		for (int i = 0; i < MAX_MEMPOOL_PER_NUMA; i++) {
 			struct mempool_tracker *mt = &trackers[s][i];
 			if (mt->mp == mp) {
-				assert(mt->reserved >= count);
+				gr_assert(mt->reserved >= count);
 				LOG(DEBUG,
 				    "release mempool %s reserved %u -> %u (size %u)",
 				    mt->mp->name,
@@ -231,7 +233,7 @@ struct rte_mempool *gr_pktmbuf_pool_resize(
 	uint32_t old_count,
 	uint32_t new_count
 ) {
-	assert(new_count > 0);
+	gr_assert(new_count > 0);
 
 	if (old_count == new_count)
 		return mp;
@@ -245,7 +247,7 @@ struct rte_mempool *gr_pktmbuf_pool_resize(
 			if (mt->mp != mp)
 				continue;
 
-			assert(mt->reserved >= old_count);
+			gr_assert(mt->reserved >= old_count);
 			if (mt->reserved - old_count + new_count <= mt->mp->size) {
 				// Pool has enough room, adjust reservation in place.
 				LOG(DEBUG,

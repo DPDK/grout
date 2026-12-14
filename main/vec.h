@@ -3,7 +3,8 @@
 
 #pragma once
 
-#include <assert.h>
+#include <gr_assert.h>
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,9 +16,9 @@
 
 // (internal) vector header
 struct __vec_hdr {
-#ifndef NDEBUG
+	// Present in all builds: making the layout depend on the assertion level
+	// would break any object file built with a different -Dasserts value.
 	uint64_t magic;
-#endif
 	uint32_t len;
 	uint32_t cap;
 };
@@ -28,9 +29,7 @@ static inline struct __vec_hdr *__vec_hdr(const void *v) {
 		return NULL;
 
 	struct __vec_hdr *hdr = ((struct __vec_hdr *)v) - 1;
-#ifndef NDEBUG
-	assert(hdr->magic == __VEC_MAGIC);
-#endif
+	gr_assert(hdr->magic == __VEC_MAGIC);
 	return hdr;
 }
 
@@ -66,11 +65,9 @@ __vec_grow(void *v, size_t item_size, uint32_t add_num, uint32_t min_cap) {
 		min_cap = 4;
 
 	hdr = realloc(__vec_hdr(v), sizeof(*hdr) + item_size * min_cap);
-	assert(hdr != NULL);
+	gr_assert(hdr != NULL);
 
-#ifndef NDEBUG
 	hdr->magic = __VEC_MAGIC;
-#endif
 	if (v == NULL)
 		hdr->len = 0;
 	hdr->cap = min_cap;
@@ -83,10 +80,10 @@ static inline void __vec_del_range(void *v, size_t item_size, uint32_t start, ui
 	struct __vec_hdr *hdr = __vec_hdr(v);
 	uint32_t end = start + len;
 
-	assert(hdr != NULL);
-	assert(start < hdr->len);
-	assert(len > 0);
-	assert(item_size > 0);
+	gr_assert(hdr != NULL);
+	gr_assert(start < hdr->len);
+	gr_assert(len > 0);
+	gr_assert(item_size > 0);
 
 	if (end >= hdr->len) {
 		hdr->len = start;
@@ -105,9 +102,9 @@ __attribute__((returns_nonnull)) static inline void *
 __vec_shift_range(void *v, size_t item_size, uint32_t start, uint32_t len) {
 	uint32_t end = start + len;
 
-	assert(len > 0);
-	assert(item_size > 0);
-	assert(start <= vec_len(v));
+	gr_assert(len > 0);
+	gr_assert(item_size > 0);
+	gr_assert(start <= vec_len(v));
 
 	v = __vec_grow(v, item_size, len, 0);
 
@@ -128,11 +125,9 @@ static inline void *__vec_clone(const void *v, size_t item_size) {
 		return NULL;
 
 	hdr = malloc(sizeof(*hdr) + (vec_len(v) * item_size));
-	assert(hdr != NULL);
+	gr_assert(hdr != NULL);
 
-#ifndef NDEBUG
 	hdr->magic = __VEC_MAGIC;
-#endif
 	hdr->len = hdr->cap = vec_len(v);
 	memcpy(hdr + 1, v, vec_len(v) * item_size);
 
@@ -186,10 +181,10 @@ static inline char **__strvec_free(vec char **v) {
 #define vec_insert(v, i, x) ((v) = __vec_shift_range(v, sizeof(*(v)), (i), 1), (v)[i] = (x))
 
 // remove the last item from a vector and return it
-#define vec_pop(v) (assert(vec_len(v) > 0), (v)[--__vec_hdr(v)->len])
+#define vec_pop(v) (gr_assert(vec_len(v) > 0), (v)[--__vec_hdr(v)->len])
 
 // get the last item from a vector
-#define vec_last(v) (assert(vec_len(v) > 0), (v)[__vec_hdr(v)->len - 1])
+#define vec_last(v) (gr_assert(vec_len(v) > 0), (v)[__vec_hdr(v)->len - 1])
 
 // delete an item at the specified index, shifting following items
 #define vec_del(v, i) __vec_del_range(v, sizeof(*(v)), (i), 1)

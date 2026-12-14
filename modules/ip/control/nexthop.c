@@ -10,6 +10,7 @@
 #include "log.h"
 #include "vec.h"
 
+#include <gr_assert.h>
 #include <gr_net_types.h>
 
 #include <rte_arp.h>
@@ -178,7 +179,7 @@ hold:
 		// The nexthop may have become reachable while the packet was
 		// passed from the datapath to here. Re-send it to datapath.
 		const struct nexthop_af_ops *ops = nexthop_af_ops_from_mbuf(m);
-		assert(ops != NULL);
+		gr_assert(ops != NULL);
 		if (ops->resubmit(m, nh) < 0) {
 			goto free;
 		}
@@ -336,7 +337,7 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			const struct nexthop_af_ops *ops;
 
 			ops = nexthop_af_ops_from_mbuf(held);
-			assert(ops != NULL);
+			gr_assert(ops != NULL);
 			if (ops->resubmit(held, nh) < 0)
 				rte_pktmbuf_free(held);
 		}

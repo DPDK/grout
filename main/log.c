@@ -7,13 +7,13 @@
 #include "module.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 #include <gr_string.h>
 
 #include <rte_common.h>
 #include <rte_lcore.h>
 #include <rte_log.h>
 
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,9 +30,9 @@ bool log_counter_rate_limited(struct log_counter *c, uint64_t *suppressed) {
 
 	// Rate limiting is only meant for control-plane (main thread) code. The
 	// datapath accounts for errors through drop nodes instead.
-	assert(rte_lcore_has_role(rte_lcore_id(), ROLE_RTE));
-	assert(c != NULL);
-	assert(suppressed != NULL);
+	gr_assert(rte_lcore_has_role(rte_lcore_id(), ROLE_RTE));
+	gr_assert(c != NULL);
+	gr_assert(suppressed != NULL);
 
 	*suppressed = 0;
 	if (gr_config.log_max_rate == 0)
