@@ -93,10 +93,12 @@ jobs:
           - compiler: clang-16
             dpdk: '26.11'
             frr: '10.7'
+            asserts: disabled
           - compiler: clang-18
             dpdk: '26.11'
             frr: '10.7'
-    name: build-and-tests (${{ matrix.conf.arch || 'x86_64' }}, ${{ matrix.conf.compiler }}, DPDK ${{ matrix.conf.dpdk }}, FRR ${{ matrix.conf.frr }}${{ matrix.conf.adaptive_irq && ', adaptive-irq' || '' }})
+            asserts: enabled
+    name: build-and-tests (${{ matrix.conf.arch || 'x86_64' }}, ${{ matrix.conf.compiler }}, DPDK ${{ matrix.conf.dpdk }}, FRR ${{ matrix.conf.frr }}, asserts ${{ matrix.conf.asserts || 'debug' }}${{ matrix.conf.debug && ', debug' || '' }}${{ matrix.conf.asan && ', asan' || '' }}${{ matrix.conf.adaptive_irq && ', adaptive-irq' || '' }})
     runs-on: ubuntu-24.04${{ matrix.conf.arch == 'aarch64' && '-arm' || '' }}
     continue-on-error: ${{ matrix.conf.allow_fail || false }}
     env:
@@ -147,7 +149,7 @@ jobs:
         id: cache
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ matrix.conf.arch || 'x86_64' }}-${{ matrix.conf.compiler }}-dpdk${{ matrix.conf.dpdk }}-frr${{ matrix.conf.frr }}-${{ env.BUILDTYPE }}-${{ env.SANITIZE }}
+          key: ccache-${{ matrix.conf.arch || 'x86_64' }}-${{ matrix.conf.compiler }}-dpdk${{ matrix.conf.dpdk }}-frr${{ matrix.conf.frr }}-${{ env.BUILDTYPE }}-${{ env.SANITIZE }}-asserts_${{ env.ASSERTS }}
           restore-keys: |
             ccache-${{ matrix.conf.arch || 'x86_64' }}-${{ matrix.conf.compiler }}-
       - run: ccache -z
