@@ -61,6 +61,8 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 
 	// packets waiting for address resolution
 	_Atomic(uint16_t) held_pkts;
+	// State for which the ageing timer is armed, GR_NH_S_NEW when not armed.
+	gr_nh_state_t ageing_state;
 	struct rte_mbuf *held_pkts_head;
 	struct rte_mbuf *held_pkts_tail;
 
@@ -71,13 +73,11 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 
 	// Ageing timer. Only allocated for dynamically learned nexthops.
 	struct event *ageing_ev;
-	// Absolute deadline of the armed ageing timer, 0 when not armed.
-	gr_clock_ns_t ageing_deadline;
 });
 
 // Arm, rearm or stop the ageing timer of an L3 nexthop according to its
-// origin and current state. The timer is only rearmed when the nexthop deadline
-// moves earlier; otherwise the pending timer reschedules it when it fires.
+// origin and current state. The timer is only rearmed when the nexthop state
+// changes; otherwise the pending timer reschedules it when it fires.
 void nexthop_l3_ageing_update(struct nexthop *);
 
 // Recompute the ageing timers of all learned L3 nexthops.
