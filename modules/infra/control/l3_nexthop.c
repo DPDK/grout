@@ -449,7 +449,7 @@ static void l3_ageing_cb(evutil_socket_t, short /*what*/, void *priv) {
 	struct nexthop *nh = priv;
 	struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
 
-	l3->ageing_deadline = 0;
+	l3->ageing_state = GR_NH_S_NEW;
 
 	if (l3_age(nh)) {
 		if (!l3->expired) {
@@ -480,22 +480,22 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 			event_free(l3->ageing_ev);
 			l3->ageing_ev = NULL;
 		}
-		l3->ageing_deadline = 0;
+		l3->ageing_state = GR_NH_S_NEW;
 		return;
 	}
 
 	deadline = l3_ageing_deadline(nh);
 	if (deadline == 0) {
-		if (l3->ageing_deadline != 0) {
+		if (l3->ageing_state != GR_NH_S_NEW) {
 			event_del(l3->ageing_ev);
-			l3->ageing_deadline = 0;
+			l3->ageing_state = GR_NH_S_NEW;
 		}
 		return;
 	}
 
-	if (!force && l3->ageing_deadline != 0 && l3->ageing_deadline <= deadline) {
-		// The pending timer fires before this deadline and computes the
-		// next one from the nexthop state when it does.
+	if (!force && l3->ageing_state == l3->state) {
+		// Within a state, the deadline never moves earlier: the pending
+		// timer fires first and computes the next one when it does.
 		return;
 	}
 
@@ -505,9 +505,9 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 			LOG_RATELIMIT(CRIT, ageing_timer_failed, "event_new() failed");
 			return;
 		}
-	} else if (l3->ageing_deadline != 0) {
+	} else if (l3->ageing_state != GR_NH_S_NEW) {
 		event_del(l3->ageing_ev);
-		l3->ageing_deadline = 0;
+		l3->ageing_state = GR_NH_S_NEW;
 	}
 
 	now = clock_ns();
@@ -528,7 +528,7 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 		LOG_RATELIMIT(CRIT, ageing_timer_failed, "event_add() failed");
 		return;
 	}
-	l3->ageing_deadline = deadline;
+	l3->ageing_state = l3->state;
 }
 
 void nexthop_l3_ageing_update(struct nexthop *nh) {
@@ -549,7 +549,7 @@ static void l3_ageing_stop_all(void) {
 		if (l3->ageing_ev != NULL) {
 			event_free(l3->ageing_ev);
 			l3->ageing_ev = NULL;
-			l3->ageing_deadline = 0;
+			l3->ageing_state = GR_NH_S_NEW;
 		}
 	}
 }
