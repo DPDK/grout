@@ -89,7 +89,6 @@ static void register_message(const struct api_message *m) {
 
 #include <grout.h>
 
-#include <assert.h>
 #include <getopt.h>
 #include <poll.h>
 #include <stddef.h>
@@ -421,7 +420,10 @@ out:
 		goto err;
 	}
 	if (payload != NULL) {
-		assert(rx_data != NULL);
+		if (rx_data == NULL) {
+			errno = EPROTO;
+			goto err;
+		}
 		*rx_data = payload;
 	}
 	if (fd != NULL)
@@ -431,9 +433,11 @@ out:
 
 	return resp.payload_len;
 err:
+	int errsave = errno;
 	if (recv_fd >= 0)
 		close(recv_fd);
 	free(payload);
+	errno = errsave;
 	return -errno;
 }
 
