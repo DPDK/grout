@@ -6,13 +6,13 @@
 #include "control_queue.h"
 #include "vec.h"
 
+#include <gr_assert.h>
 #include <gr_macro.h>
 #include <gr_net_types.h>
 #include <gr_nexthop.h>
 
 #include <rte_mbuf.h>
 
-#include <assert.h>
 #include <stdatomic.h>
 
 extern struct gr_nexthop_config nh_conf;
@@ -39,7 +39,7 @@ static_assert(sizeof(struct nexthop) <= (RTE_CACHE_LINE_MIN_SIZE * 2));
 #define GR_NH_TYPE_INFO(type_id, type_name, fields)                                                \
 	struct type_name fields __attribute__((__may_alias__, aligned(alignof(void *))));          \
 	static inline struct type_name *type_name(const struct nexthop *nh) {                      \
-		assert(nh->type == type_id);                                                       \
+		gr_assert(nh->type == type_id);                                                    \
 		return (struct type_name *)&nh->info;                                              \
 	}                                                                                          \
 	static_assert(sizeof(struct type_name) <= MEMBER_SIZE(struct nexthop, info))
@@ -189,7 +189,7 @@ static inline void nexthop_route_incref(struct nexthop *nh) {
 
 // Drop the reference that a route holds on its nexthop.
 static inline void nexthop_route_decref(struct nexthop *nh) {
-	assert(nh->route_count > 0);
+	gr_assert(nh->route_count > 0);
 	nh->route_count--;
 	nexthop_decref(nh);
 }
@@ -202,7 +202,7 @@ static inline void nexthop_nh_incref(struct nexthop *nh) {
 
 // Drop the reference that a nexthop holds on another one.
 static inline void nexthop_nh_decref(struct nexthop *nh) {
-	assert(nh->nh_count > 0);
+	gr_assert(nh->nh_count > 0);
 	nh->nh_count--;
 	nexthop_decref(nh);
 }

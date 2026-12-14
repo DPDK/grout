@@ -7,6 +7,8 @@
 #include "l4.h"
 #include "log.h"
 
+#include <gr_assert.h>
+
 #include <rte_tcp.h>
 #include <rte_udp.h>
 
@@ -39,7 +41,7 @@ void l4_input_register_port(uint8_t proto, rte_be16_t port, const char *next_nod
 }
 
 int l4_input_alias_port(uint8_t proto, rte_be16_t port, rte_be16_t alias) {
-	assert(proto == IPPROTO_UDP);
+	gr_assert(proto == IPPROTO_UDP);
 
 	if (udp_edges[port] == MANAGEMENT)
 		return errno_set(EADDRNOTAVAIL);
@@ -53,7 +55,7 @@ int l4_input_alias_port(uint8_t proto, rte_be16_t port, rte_be16_t alias) {
 }
 
 int l4_input_unalias_port(uint8_t proto, rte_be16_t alias) {
-	assert(proto == IPPROTO_UDP);
+	gr_assert(proto == IPPROTO_UDP);
 
 	if (udp_edges[alias] == MANAGEMENT || udp_refcounts[alias] == 0)
 		return errno_set(EADDRNOTAVAIL);

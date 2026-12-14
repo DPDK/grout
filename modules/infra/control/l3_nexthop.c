@@ -12,6 +12,8 @@
 #include "nexthop.h"
 #include "rcu.h"
 
+#include <gr_assert.h>
+
 #include <rte_hash.h>
 
 #include <stdint.h>
@@ -34,12 +36,12 @@ static const struct nexthop_af_ops *af_ops[256];
 static struct rte_mempool *held_pkts_pool;
 
 void nexthop_af_ops_register(addr_family_t af, const struct nexthop_af_ops *ops) {
-	assert(ops != NULL);
-	assert(ops->resolve != NULL);
-	assert(ops->solicit != NULL);
-	assert(ops->cleanup_routes != NULL);
-	assert(ops->cleanup_learned != NULL);
-	assert(ops->resubmit != NULL);
+	gr_assert(ops != NULL);
+	gr_assert(ops->resolve != NULL);
+	gr_assert(ops->solicit != NULL);
+	gr_assert(ops->cleanup_routes != NULL);
+	gr_assert(ops->cleanup_learned != NULL);
+	gr_assert(ops->resubmit != NULL);
 	if (!gr_af_valid(af))
 		ABORT("invalid af value %hhu", af);
 	if (af_ops[af] != NULL)

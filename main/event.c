@@ -9,6 +9,7 @@
 #include "vec.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 #include <gr_macro.h>
 
 #include <rte_lcore.h>
@@ -27,8 +28,8 @@ void event_subscribe(uint32_t ev_type, event_sub_cb_t callback) {
 	uint16_t ev = ev_type & 0xffff;
 	struct event_sub_callbacks *subs = mod_subs[mod];
 
-	assert(ev_type != GR_EVENT_ALL); // explicit events required
-	assert(callback != NULL);
+	gr_assert(ev_type != GR_EVENT_ALL); // explicit events required
+	gr_assert(callback != NULL);
 
 	if (subs == NULL) {
 		mod_subs[mod] = subs = calloc(1, sizeof(*subs));
@@ -105,7 +106,7 @@ int event_serialize(uint32_t ev_type, const void *obj, void **buf) {
 	struct module_serializers *sers = mod_serializers[mod];
 	struct event_serializer *s;
 
-	assert(sers != NULL);
+	gr_assert(sers != NULL);
 	if (obj == NULL)
 		return errno_set(EINVAL);
 
@@ -113,7 +114,7 @@ int event_serialize(uint32_t ev_type, const void *obj, void **buf) {
 	if (s->callback != NULL)
 		return s->callback(obj, buf);
 
-	assert(s->size != 0);
+	gr_assert(s->size != 0);
 
 	void *data = malloc(s->size);
 	if (data == NULL)

@@ -10,6 +10,7 @@
 #include "vec.h"
 #include "worker.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_string.h>
 
@@ -82,7 +83,7 @@ static struct iface_info_port *find_port(vec struct iface_info_port **ports, uin
 			break;
 		}
 	}
-	assert(port != NULL);
+	gr_assert(port != NULL);
 	return port;
 }
 
@@ -303,7 +304,7 @@ static char *ensure_queue_node(
 	vec char **old_list
 ) {
 	char *name = astrcat(NULL, name_fmt, port_id, queue_id);
-	assert(name != NULL);
+	gr_assert(name != NULL);
 
 	// remove node from the old list so that only unused nodes remain
 	for (unsigned i = 0; i < vec_len(old_list); i++) {
@@ -316,7 +317,7 @@ static char *ensure_queue_node(
 	if (rte_node_from_name(name) == RTE_NODE_ID_INVALID) {
 		// node does not exist yet, clone it from the base
 		rte_node_t node = rte_node_clone(base_node, strstr(name, "-") + 1);
-		assert(node != RTE_NODE_ID_INVALID);
+		gr_assert(node != RTE_NODE_ID_INVALID);
 	}
 
 	return name;
@@ -352,16 +353,16 @@ static vec rte_node_t *worker_graph_nodes_add_missing(vec struct iface_info_port
 	edge = rte_node_edge_update(
 		port_output_node, 0, (const char **)tx_node_names, vec_len(tx_node_names)
 	);
-	assert(edge != RTE_EDGE_ID_INVALID);
+	gr_assert(edge != RTE_EDGE_ID_INVALID);
 	port_output_invalid = vec_len(tx_node_names);
 
 	// this error edge must be last
 	const char *invalid_port = "port_output_invalid";
 	edge = rte_node_edge_update(port_output_node, vec_len(tx_node_names), &invalid_port, 1);
-	assert(edge != RTE_EDGE_ID_INVALID);
+	gr_assert(edge != RTE_EDGE_ID_INVALID);
 
 	edge = rte_node_edge_shrink(port_output_node, vec_len(tx_node_names) + 1);
-	assert(edge != RTE_EDGE_ID_INVALID);
+	gr_assert(edge != RTE_EDGE_ID_INVALID);
 
 	// store all unused node_ids in a list to be returned to the caller
 	vec_foreach (name, old_rx)

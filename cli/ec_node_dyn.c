@@ -4,10 +4,10 @@
 #include "cli.h"
 
 #include <gr_api.h>
+#include <gr_assert.h>
 
 #include <ecoli.h>
 
-#include <assert.h>
 #include <errno.h>
 #include <string.h>
 
@@ -80,7 +80,7 @@ static int ec_node_dyn_complete(
 	const struct ec_node_dyn *priv = ec_node_priv(node);
 	struct gr_api_client *client;
 
-	assert(priv->cb != NULL);
+	gr_assert(priv->cb != NULL);
 
 	if (ec_strvec_len(strvec) != 1)
 		return 0;

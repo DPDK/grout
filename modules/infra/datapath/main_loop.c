@@ -13,6 +13,8 @@
 #include "vec.h"
 #include "worker.h"
 
+#include <gr_assert.h>
+
 #include <rte_common.h>
 #include <rte_eal.h>
 #include <rte_errno.h>
@@ -57,7 +59,7 @@ static int node_stats_callback(
 	s->packets += objs_incr;
 	s->batches += stats->calls - stats->prev_calls;
 	s->cycles += stats->cycles - stats->prev_cycles;
-	assert(stats->xstat_cntrs <= GR_MAX_NODE_XSTATS);
+	gr_assert(stats->xstat_cntrs <= GR_MAX_NODE_XSTATS);
 	for (uint8_t i = 0; i < stats->xstat_cntrs; i++) {
 		s->xstats[i] += stats->xstat_count[i] - s->prev_xstats[i];
 		s->prev_xstats[i] = stats->xstat_count[i];
@@ -104,7 +106,7 @@ static int stats_reload(const struct rte_graph *graph, struct stats_context *ctx
 	vec const struct rte_node **nodes = NULL;
 	const char *graph_names[1];
 
-	assert(graph != NULL);
+	gr_assert(graph != NULL);
 
 	if (ctx->stats != NULL) {
 		rte_graph_cluster_stats_destroy(ctx->stats);

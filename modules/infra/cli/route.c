@@ -6,12 +6,12 @@
 #include "cli_l3.h"
 #include "display.h"
 
+#include <gr_assert.h>
 #include <gr_infra.h>
 #include <gr_net_types.h>
 
 #include <ecoli.h>
 
-#include <assert.h>
 #include <errno.h>
 #include <string.h>
 #include <sys/queue.h>
@@ -19,14 +19,14 @@
 static STAILQ_HEAD(, cli_route_ops) route_ops = STAILQ_HEAD_INITIALIZER(route_ops);
 
 void cli_route_ops_register(struct cli_route_ops *ops) {
-	assert(ops != NULL);
-	assert(ops->add != NULL);
-	assert(ops->del != NULL);
-	assert(ops->get != NULL);
-	assert(ops->list != NULL);
+	gr_assert(ops != NULL);
+	gr_assert(ops->add != NULL);
+	gr_assert(ops->del != NULL);
+	gr_assert(ops->get != NULL);
+	gr_assert(ops->list != NULL);
 	struct cli_route_ops *o;
 	STAILQ_FOREACH (o, &route_ops, next)
-		assert(ops->af != o->af);
+		gr_assert(ops->af != o->af);
 	STAILQ_INSERT_TAIL(&route_ops, ops, next);
 }
 
