@@ -8,7 +8,6 @@
 #include <gr_macro.h>
 #include <gr_net_types.h>
 
-#include <assert.h>
 #include <net/if.h>
 #include <sched.h>
 #include <stdint.h>
