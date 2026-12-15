@@ -85,10 +85,14 @@ static uint16_t ndp_na_input_process(
 		lladdr_found = icmp6_get_opt(
 			mbuf, sizeof(*icmp6) + sizeof(*na), ICMP6_OPT_TARGET_LLADDR, &lladdr
 		);
-		// If the link layer has addresses and no Target Link-Layer Address
-		// option is included, the receiving node SHOULD silently discard the
-		// received advertisement.
-		ASSERT_NDP(lladdr_found == ICMP6_OPT_FOUND);
+		// The Target Link-Layer Address option may be omitted when responding
+		// to a unicast solicitation. Such a reply only confirms that the
+		// address that we already know is still valid.
+		ASSERT_NDP(
+			lladdr_found == ICMP6_OPT_FOUND
+			|| (lladdr_found == ICMP6_OPT_NOT_FOUND && remote != NULL
+			    && (na->flags & ICMP6_NA_F_SOLICITED))
+		);
 
 		control_output_set_cb(mbuf, ndp_probe_input_cb, 0);
 		edge = CONTROL;
@@ -266,12 +270,29 @@ static void ndp_na_input_tlla_opt_type_invalid(void **) {
 
 	init_default_na_mbuf(&ndp_mbuf);
 
-	// Invalid option type
+	// No link-layer address in an unsolicited advertisement
+	ndp_mbuf.na_hdr.flags = ICMP6_NA_F_OVERRIDE;
 	ndp_mbuf.tlla_opt_hdr.type = ICMP6_OPT_MTU;
 
 	will_return(nexthop_lookup_l3, &test_nexthop);
 
 	expect_uint_value(rte_node_enqueue_x1, next, INVAL);
+
+	ndp_na_input_process(NULL, NULL, &obj, 1);
+}
+
+static void ndp_na_input_solicited_without_tlla(void **) {
+	struct fake_ndp_na_mbuf ndp_mbuf;
+	void *obj = &ndp_mbuf.mbuf;
+
+	init_default_na_mbuf(&ndp_mbuf);
+
+	ndp_mbuf.mbuf.data_len = sizeof(struct icmp6) + sizeof(struct icmp6_neigh_advert);
+	ndp_mbuf.mbuf.pkt_len = ndp_mbuf.mbuf.data_len;
+
+	will_return(nexthop_lookup_l3, &test_nexthop);
+
+	expect_uint_value(rte_node_enqueue_x1, next, CONTROL);
 
 	ndp_na_input_process(NULL, NULL, &obj, 1);
 }
@@ -300,6 +321,7 @@ int main(void) {
 		cmocka_unit_test(ndp_na_input_target_mcast),
 		cmocka_unit_test(ndp_na_input_dst_mcast_solicited_is_set),
 		cmocka_unit_test(ndp_na_input_tlla_opt_type_invalid),
+		cmocka_unit_test(ndp_na_input_solicited_without_tlla),
 		cmocka_unit_test(ndp_na_input_tlla_opt_len_invalid),
 
 	};

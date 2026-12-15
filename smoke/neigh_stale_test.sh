@@ -32,5 +32,6 @@ cat $tmp/ping4 $tmp/ping6
 grcli stats show software | tee $tmp/stats
 grep -qw arp_output_request $tmp/stats || fail "IPv4 neighbors were not refreshed"
 grep -qw ndp_ns_output $tmp/stats || fail "IPv6 neighbors were not refreshed"
+grep -qw ndp_na_input_inval $tmp/stats && fail "replies to unicast probes were rejected"
 grep -wE "ip6?_hold" $tmp/stats && fail "packets were held for stale neighbors"
 exit 0

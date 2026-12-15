@@ -299,6 +299,17 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 	connected = ndp_sender_is_connected(iface, remote);
 	snoop_only = !connected && (iface->flags & GR_IFACE_F_NEIGH_SNOOP);
 	nh = nh6_lookup(iface->vrf_id, iface->id, remote);
+
+	if (icmp6->type == ICMP6_TYPE_NEIGH_ADVERT && lladdr_found != ICMP6_OPT_FOUND) {
+		// Reply to a unicast probe. The neighbor still has the same address.
+		if (nh != NULL && nh->iface_id == iface->id) {
+			struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+			if (l3->neigh_flags == GR_NEIGH_F_LEARN && nexthop_l3_is_resolved(l3))
+				nexthop_l3_neigh_set(nh, &l3->mac, GR_NEIGH_F_LEARN);
+		}
+		goto free;
+	}
+
 	if (!connected
 	    && (lladdr_found != ICMP6_OPT_FOUND
 		|| (!snoop_only
