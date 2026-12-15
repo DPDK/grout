@@ -57,6 +57,7 @@ static uint16_t
 icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
 	struct ip_local_mbuf_data *ip_data;
+	struct rte_node_deferred def;
 	struct rte_icmp_hdr *icmp;
 	const struct iface *iface;
 	gr_rate_limit_t limit;
@@ -64,6 +65,8 @@ icmp_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 	rte_edge_t edge;
 	uint16_t cksum;
 	ip4_addr_t ip;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -137,8 +140,9 @@ next:
 			struct rte_icmp_hdr *d = gr_mbuf_trace_add(mbuf, node, sizeof(*d));
 			*d = *icmp;
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -248,7 +252,7 @@ static void icmp_input_too_short(void **) {
 	fake_mbuf_init(&fm, RTE_ICMP_TYPE_ECHO_REQUEST, ICMP_MIN_SIZE - 1);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, INVALID);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVALID);
 	icmp_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -260,7 +264,7 @@ static void icmp_input_bad_cksum(void **) {
 	fake_mbuf_cksum(&fm);
 	fm.icmp.icmp_cksum = ~fm.icmp.icmp_cksum;
 
-	expect_uint_value(rte_node_enqueue_x1, next, INVALID);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVALID);
 	icmp_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -271,7 +275,7 @@ static void icmp_input_echo_request(void **) {
 	fake_mbuf_init(&fm, RTE_ICMP_TYPE_ECHO_REQUEST, ICMP_ERROR_MIN_LEN);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, OUTPUT);
+	expect_uint_value(rte_node_deferred_enqueue, next, OUTPUT);
 	icmp_input_process(NULL, NULL, &obj, 1);
 
 	assert_int_equal(fm.icmp.icmp_type, RTE_ICMP_TYPE_ECHO_REPLY);
@@ -285,7 +289,7 @@ static void icmp_input_error_too_short(void **) {
 	fake_mbuf_init(&fm, RTE_ICMP_TYPE_TTL_EXCEEDED, ICMP_ERROR_MIN_LEN - 1);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, INVALID);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVALID);
 	icmp_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -298,7 +302,7 @@ static void icmp_input_error_inner_ihl_too_long(void **) {
 	fm.inner_ip.ihl = 15; // 60 bytes, way past the message
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, INVALID);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVALID);
 	icmp_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -309,7 +313,7 @@ static void icmp_input_error_valid(void **) {
 	fake_mbuf_init(&fm, RTE_ICMP_TYPE_TTL_EXCEEDED, ICMP_ERROR_MIN_LEN);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, DELIVER);
+	expect_uint_value(rte_node_deferred_enqueue, next, DELIVER);
 	icmp_input_process(NULL, NULL, &obj, 1);
 }
 

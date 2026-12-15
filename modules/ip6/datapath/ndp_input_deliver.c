@@ -30,9 +30,12 @@ static uint16_t ndp_input_deliver_process(
 	void **objs,
 	uint16_t nb_objs
 ) {
+	struct rte_node_deferred def;
 	struct rte_mbuf *mbuf;
 	struct mbuf_data *d;
 	rte_edge_t next;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -63,8 +66,9 @@ static uint16_t ndp_input_deliver_process(
 next:
 		if (gr_mbuf_is_traced(mbuf))
 			gr_mbuf_trace_add(mbuf, node, 0);
-		rte_node_enqueue_x1(graph, node, next, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, next, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -130,7 +134,7 @@ static void ipv6_on_vrf(void **) {
 	fake_mbuf_init(&fm);
 	will_return(addr6_is_local_on_iface, false);
 	will_return(get_vrf_iface, &vrf_iface);
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 	assert_ptr_equal(mbuf_data(&fm.mbuf)->iface, &vrf_iface);
 }
@@ -141,7 +145,7 @@ static void ipv6_on_ingress(void **) {
 
 	fake_mbuf_init(&fm);
 	will_return(addr6_is_local_on_iface, true);
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 	assert_ptr_equal(mbuf_data(&fm.mbuf)->iface, &test_iface);
 }
@@ -153,7 +157,7 @@ static void ipv6_no_vrf(void **) {
 	fake_mbuf_init(&fm);
 	will_return(addr6_is_local_on_iface, false);
 	will_return(get_vrf_iface, NULL);
-	expect_uint_value(rte_node_enqueue_x1, next, NO_IFACE);
+	expect_uint_value(rte_node_deferred_enqueue, next, NO_IFACE);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 }
 
@@ -165,7 +169,7 @@ static void udp_does_not_validate_ra(void **) {
 	ip6_local_mbuf_data(&fm.mbuf)->proto = IPPROTO_UDP;
 	fm.icmp6.type = ICMP6_TYPE_ROUTER_ADVERT;
 	will_return(addr6_is_local_on_iface, true);
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 }
 
@@ -189,7 +193,7 @@ static void ra_on_ingress(void **) {
 
 	fake_ra_init(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 	assert_ptr_equal(mbuf_data(&fm.mbuf)->iface, &test_iface);
 }
@@ -203,7 +207,7 @@ static void ra_unicast_on_vrf(void **) {
 	ip6_local_mbuf_data(&fm.mbuf)->dst.a[1] = 0x80;
 	will_return(addr6_is_local_on_iface, false);
 	will_return(get_vrf_iface, &vrf_iface);
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 	assert_ptr_equal(mbuf_data(&fm.mbuf)->iface, &vrf_iface);
 }
@@ -214,7 +218,7 @@ static void ra_bad_hop_limit(void **) {
 
 	fake_ra_init(&fm);
 	ip6_local_mbuf_data(&fm.mbuf)->hop_limit = 64;
-	expect_uint_value(rte_node_enqueue_x1, next, INVAL);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVAL);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 }
 
@@ -224,7 +228,7 @@ static void ra_bad_code(void **) {
 
 	fake_ra_init(&fm);
 	fm.icmp6.code = 1;
-	expect_uint_value(rte_node_enqueue_x1, next, INVAL);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVAL);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 }
 
@@ -234,7 +238,7 @@ static void ra_too_short(void **) {
 
 	fake_ra_init(&fm);
 	ip6_local_mbuf_data(&fm.mbuf)->len--;
-	expect_uint_value(rte_node_enqueue_x1, next, INVAL);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVAL);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 }
 
@@ -244,7 +248,7 @@ static void ra_non_linklocal_source(void **) {
 
 	fake_ra_init(&fm);
 	ip6_local_mbuf_data(&fm.mbuf)->src.a[0] = 0x20;
-	expect_uint_value(rte_node_enqueue_x1, next, INVAL);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVAL);
 	ndp_input_deliver_process(NULL, NULL, &obj, 1);
 }
 

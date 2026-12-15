@@ -22,9 +22,12 @@ static uint16_t icmp_input_deliver_process(
 	uint16_t nb_objs
 ) {
 	const struct ip_local_mbuf_data *ip;
+	struct rte_node_deferred def;
 	struct rte_mbuf *mbuf;
 	struct mbuf_data *d;
 	rte_edge_t next;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -45,8 +48,9 @@ static uint16_t icmp_input_deliver_process(
 next:
 		if (gr_mbuf_is_traced(mbuf))
 			gr_mbuf_trace_add(mbuf, node, 0);
-		rte_node_enqueue_x1(graph, node, next, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, next, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -111,7 +115,7 @@ static void ipv4_on_ingress(void **) {
 
 	fake_mbuf_init(&fm);
 	will_return(addr4_is_local_on_iface, true);
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	icmp_input_deliver_process(NULL, NULL, &obj, 1);
 	assert_ptr_equal(mbuf_data(&fm.mbuf)->iface, &test_iface);
 }
@@ -123,7 +127,7 @@ static void ipv4_on_vrf(void **) {
 	fake_mbuf_init(&fm);
 	will_return(addr4_is_local_on_iface, false);
 	will_return(get_vrf_iface, &vrf_iface);
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	icmp_input_deliver_process(NULL, NULL, &obj, 1);
 	assert_ptr_equal(mbuf_data(&fm.mbuf)->iface, &vrf_iface);
 }
@@ -134,7 +138,7 @@ static void ipv4_multicast_on_ingress(void **) {
 
 	fake_mbuf_init(&fm);
 	ip_local_mbuf_data(&fm.mbuf)->dst = rte_cpu_to_be_32(RTE_IPV4(224, 0, 0, 1));
-	expect_uint_value(rte_node_enqueue_x1, next, LOOPBACK);
+	expect_uint_value(rte_node_deferred_enqueue, next, LOOPBACK);
 	icmp_input_deliver_process(NULL, NULL, &obj, 1);
 	assert_ptr_equal(mbuf_data(&fm.mbuf)->iface, &test_iface);
 }
@@ -145,7 +149,7 @@ static void no_ingress_iface(void **) {
 
 	fake_mbuf_init(&fm);
 	mbuf_data(&fm.mbuf)->iface = NULL;
-	expect_uint_value(rte_node_enqueue_x1, next, NO_IFACE);
+	expect_uint_value(rte_node_deferred_enqueue, next, NO_IFACE);
 	icmp_input_deliver_process(NULL, NULL, &obj, 1);
 }
 

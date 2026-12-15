@@ -7,6 +7,8 @@ diff_files =
 	dpdk/net-tap-add-software-MAC-address-filtering.patch,
 	dpdk/net-tap-support-Rx-queue-interrupt-enable-disable.patch,
 	dpdk/net-tap-drain-queue-fd-in-Rx-interrupt-mode.patch,
+	dpdk/graph-enqueue-runs-of-objects-in-bulk-to-next-nodes.patch,
+	dpdk/graph-add-deferred-enqueue-API-for-batch-processing.patch,
 	dpdk/fib-expose-tbl8-usage-statistics.patch
 
 [provide]

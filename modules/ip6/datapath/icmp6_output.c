@@ -27,12 +27,15 @@ static uint16_t icmp6_output_process(
 	uint16_t nb_objs
 ) {
 	struct ip6_local_mbuf_data *d;
+	struct rte_node_deferred def;
 	const struct nexthop *nh;
 	struct rte_ipv6_hdr *ip;
 	struct l3_mbuf_data *o;
 	struct rte_mbuf *mbuf;
 	struct icmp6 *icmp6;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -84,8 +87,9 @@ static uint16_t icmp6_output_process(
 		o->iface = d->iface;
 		edge = OUTPUT;
 next:
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

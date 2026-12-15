@@ -1,0 +1,56 @@
+From 5d68279c00a6f5cfac306f568ad24810249339cc Mon Sep 17 00:00:00 2001
+From: Robin Jarry <rjarry@redhat.com>
+Date: Thu, 5 Feb 2026 10:08:47 +0100
+Subject: [PATCH dpdk] graph: enqueue runs of objects in bulk to next nodes
+
+rte_node_enqueue_next() enqueues objects one by one with
+rte_node_enqueue_x1(), which touches the next node for every object.
+Track runs of consecutive objects going to the same edge and enqueue
+each run with rte_node_enqueue() instead.
+
+When all objects go to the same edge and form the node's whole stream
+(objs == node->objs and nb_objs == node->idx), move the stream with
+rte_node_next_stream_move(), which swaps pointers instead of copying.
+Any other input, including part of the stream, is copied.
+
+Signed-off-by: Robin Jarry <rjarry@redhat.com>
+---
+
+ lib/graph/rte_graph_worker_common.h | 19 ++++++++-
+ 1 file changed, 80 insertions(+), 2 deletions(-)
+
+diff --git a/lib/graph/rte_graph_worker_common.h b/lib/graph/rte_graph_worker_common.h
+index 7a7da1c34f7e..9e03b54cb380 100644
+--- a/lib/graph/rte_graph_worker_common.h
++++ b/lib/graph/rte_graph_worker_common.h
+@@ -503,10 +503,25 @@ static inline void
+ rte_node_enqueue_next(struct rte_graph *graph, struct rte_node *node,
+ 		      rte_edge_t *nexts, void **objs, uint16_t nb_objs)
+ {
++	uint16_t run_start = 0;
++	rte_edge_t last;
+ 	uint16_t i;
+ 
+-	for (i = 0; i < nb_objs; i++)
+-		rte_node_enqueue_x1(graph, node, nexts[i], objs[i]);
++	if (nb_objs == 0)
++		return;
++
++	last = nexts[0];
++	for (i = 1; i < nb_objs; i++) {
++		if (nexts[i] != last) {
++			rte_node_enqueue(graph, node, last, &objs[run_start], i - run_start);
++			run_start = i;
++			last = nexts[i];
++		}
++	}
++	if (run_start == 0 && objs == node->objs && nb_objs == node->idx)
++		rte_node_next_stream_move(graph, node, last);
++	else
++		rte_node_enqueue(graph, node, last, &objs[run_start], nb_objs - run_start);
+ }
+ 
+ /**
+-- 
+2.56.1
+

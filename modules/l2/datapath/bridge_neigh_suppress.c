@@ -166,9 +166,12 @@ static uint16_t bridge_neigh_suppress_process(
 	uint16_t nb_objs
 ) {
 	const struct iface *iface, *bridge;
+	struct rte_node_deferred def;
 	struct rte_ether_hdr *eth;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -196,8 +199,9 @@ static uint16_t bridge_neigh_suppress_process(
 			break;
 		}
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

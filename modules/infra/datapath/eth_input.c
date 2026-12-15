@@ -35,12 +35,15 @@ static uint16_t
 eth_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct rte_ether_addr iface_mac;
 	struct eth_input_mbuf_data *d;
+	struct rte_node_deferred def;
 	struct rte_ether_hdr *eth;
 	uint16_t last_iface_id;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 
 	last_iface_id = GR_IFACE_ID_UNDEF;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -81,8 +84,9 @@ eth_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 			edge = l2l3_edges[eth->ether_type];
 		}
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

@@ -57,9 +57,12 @@ err:
 
 static uint16_t
 snap_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	struct rte_node_deferred def;
 	struct rte_ether_hdr *eth;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -80,8 +83,9 @@ snap_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 			t->len = rte_be_to_cpu_16(eth->ether_type);
 			t->iface_id = mbuf_data(m)->iface->id;
 		}
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 	return nb_objs;
 }
 

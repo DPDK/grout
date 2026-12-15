@@ -76,10 +76,13 @@ bond_select_tx_member(const struct rte_mbuf *m, const struct iface_info_bond *bo
 static uint16_t
 bond_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const struct iface_info_bond *bond;
+	struct rte_node_deferred def;
 	const struct iface *member;
 	rte_edge_t edge;
 
 	IFACE_STATS_VARS(tx, self);
+
+	rte_node_deferred_init(&def);
 
 	for (unsigned i = 0; i < nb_objs; i++) {
 		struct rte_mbuf *mbuf = objs[i];
@@ -104,8 +107,9 @@ bond_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 
 		edge = PORT_OUTPUT;
 next:
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	IFACE_STATS_FLUSH(tx, self);
 

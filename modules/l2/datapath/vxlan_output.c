@@ -42,11 +42,14 @@ static uint16_t vxlan_output_process(
 	const struct iface_info_vxlan *vxlan;
 	struct vxlan_template_ipv4 *vh4;
 	struct vxlan_template_ipv6 *vh6;
+	struct rte_node_deferred def;
 	struct iface_mbuf_data *d;
 	const struct nexthop *nh;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 	uint16_t len;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -131,8 +134,9 @@ static uint16_t vxlan_output_process(
 		}
 		l3_mbuf_data(m)->nh = nh;
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

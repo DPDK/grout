@@ -12,9 +12,12 @@ enum edges {
 
 static uint16_t
 ip6_forward_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	struct rte_node_deferred def;
 	struct rte_ipv6_hdr *ip;
 	struct rte_mbuf *mbuf;
 	uint16_t i;
+
+	rte_node_deferred_init(&def);
 
 	for (i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -23,12 +26,13 @@ ip6_forward_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 			gr_mbuf_trace_add(mbuf, node, 0);
 
 		if (ip->hop_limits <= 1) {
-			rte_node_enqueue_x1(graph, node, TTL_EXCEEDED, mbuf);
+			rte_node_deferred_enqueue(graph, node, &def, TTL_EXCEEDED, i);
 			continue;
 		}
 		ip->hop_limits -= 1;
-		rte_node_enqueue_x1(graph, node, OUTPUT, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, OUTPUT, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

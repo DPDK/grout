@@ -456,10 +456,13 @@ static inline rte_edge_t srv6_local_process_pkt(
 static uint16_t
 srv6_local_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct nexthop_info_srv6_local *sr_d;
+	struct rte_node_deferred def;
 	struct ip6_info ip6_info;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 	int ret;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -481,8 +484,9 @@ srv6_local_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 		edge = srv6_local_process_pkt(m, sr_d, &ip6_info);
 
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

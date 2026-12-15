@@ -51,10 +51,13 @@ srv6_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	struct rte_ipv6_routing_ext *srh;
 	struct rte_ipv6_hdr *outer_ip6;
 	uint8_t proto, n_omitted_segs;
+	struct rte_node_deferred def;
 	const struct nexthop *nh;
 	uint32_t optlen, plen;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -143,8 +146,9 @@ srv6_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		edge = IP6_OUTPUT;
 
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

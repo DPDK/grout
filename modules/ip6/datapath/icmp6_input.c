@@ -49,12 +49,15 @@ static uint16_t
 icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
 	struct ip6_local_mbuf_data *d;
+	struct rte_node_deferred def;
 	struct rte_ipv6_addr tmp_ip;
 	const struct iface *iface;
 	gr_rate_limit_t limit;
 	struct rte_mbuf *mbuf;
 	struct icmp6 *icmp6;
 	rte_edge_t next;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -165,8 +168,9 @@ icmp6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 			d->src = tmp_ip;
 		}
 next:
-		rte_node_enqueue_x1(graph, node, next, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, next, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -290,7 +294,7 @@ static void icmp6_input_too_short(void **) {
 	fake_mbuf_init(&fm, ICMP6_TYPE_ECHO_REQUEST, ICMP6_RFC_MIN_LEN - 1);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, INVALID);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVALID);
 	icmp6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -302,7 +306,7 @@ static void icmp6_input_shortest_valid(void **) {
 	fake_mbuf_init(&fm, ICMP6_TYPE_ECHO_REQUEST, ICMP6_RFC_MIN_LEN);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, ICMP6_OUTPUT);
+	expect_uint_value(rte_node_deferred_enqueue, next, ICMP6_OUTPUT);
 	icmp6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -314,7 +318,7 @@ static void icmp6_input_bad_cksum(void **) {
 	fake_mbuf_cksum(&fm);
 	fm.icmp6.cksum = ~fm.icmp6.cksum;
 
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_CHECKSUM);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_CHECKSUM);
 	icmp6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -326,7 +330,7 @@ static void icmp6_input_echo_request(void **) {
 	fake_mbuf_init(&fm, ICMP6_TYPE_ECHO_REQUEST, sizeof(struct icmp6) + TEST_PAYLOAD_LEN);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, ICMP6_OUTPUT);
+	expect_uint_value(rte_node_deferred_enqueue, next, ICMP6_OUTPUT);
 	icmp6_input_process(NULL, NULL, &obj, 1);
 
 	assert_int_equal(fm.icmp6.type, ICMP6_TYPE_ECHO_REPLY);
@@ -345,7 +349,7 @@ static void icmp6_input_error_too_short(void **) {
 	fake_mbuf_init(&fm, ICMP6_ERR_PKT_TOO_BIG, ICMP6_ERROR_MIN_LEN - 1);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, INVALID);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVALID);
 	icmp6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -356,7 +360,7 @@ static void icmp6_input_error_valid(void **) {
 	fake_mbuf_init(&fm, ICMP6_ERR_PKT_TOO_BIG, ICMP6_ERROR_MIN_LEN);
 	fake_mbuf_cksum(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, DELIVER);
+	expect_uint_value(rte_node_deferred_enqueue, next, DELIVER);
 	icmp6_input_process(NULL, NULL, &obj, 1);
 }
 

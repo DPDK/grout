@@ -26,11 +26,14 @@ static uint16_t ospf_redirect_process(
 ) {
 	const struct rte_ether_addr dummy = {.addr_bytes = {0x52, 0x54, 0x00, 0x00, 0x00, 0x01}};
 	struct rte_ether_addr src, dst;
+	struct rte_node_deferred def;
 	struct iface_info_port *port;
 	struct rte_ether_hdr *eth;
 	uint16_t ether_type = 0;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -119,8 +122,9 @@ next:
 		if (gr_mbuf_is_traced(mbuf)) {
 			gr_mbuf_trace_add(mbuf, node, 0);
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 	return nb_objs;
 }
 

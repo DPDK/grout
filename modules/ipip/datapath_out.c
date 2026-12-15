@@ -29,6 +29,7 @@ ipip_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	const struct iface_info_ipip *ipip;
 	struct ip_local_mbuf_data tunnel;
 	const struct rte_ipv4_hdr *inner;
+	struct rte_node_deferred def;
 	struct l3_mbuf_data *ip_data;
 	struct rte_ipv4_hdr *outer;
 	const struct iface *iface;
@@ -36,6 +37,8 @@ ipip_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	rte_edge_t edge;
 
 	IFACE_STATS_VARS(tx, self);
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -81,8 +84,9 @@ ipip_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 		edge = IP_OUTPUT;
 
 next:
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	IFACE_STATS_FLUSH(tx, self);
 

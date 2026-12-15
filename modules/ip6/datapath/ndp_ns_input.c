@@ -29,6 +29,7 @@ static uint16_t ndp_ns_input_process(
 	icmp6_opt_found_t lladdr_found;
 	struct icmp6_neigh_solicit *ns;
 	struct ip6_local_mbuf_data d;
+	struct rte_node_deferred def;
 	struct rte_ether_addr lladdr;
 	const struct nexthop *local;
 	struct rte_mbuf *mbuf;
@@ -42,6 +43,8 @@ static uint16_t ndp_ns_input_process(
 			goto next;                                                                 \
 		}                                                                                  \
 	} while (0)
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -104,8 +107,9 @@ next:
 			struct icmp6 *t = gr_mbuf_trace_add(mbuf, node, trace_len);
 			memcpy(t, icmp6, trace_len);
 		}
-		rte_node_enqueue_x1(graph, node, next, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, next, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -194,7 +198,7 @@ static void ndp_ns_input_icmp_len_invalid(void **) {
 	init_default_ns_mbuf(&ndp_mbuf);
 	ip6_local_mbuf_data(obj)->len = GR_ICMP6_HDR_LEN;
 
-	expect_uint_value(rte_node_enqueue_x1, next, INVAL);
+	expect_uint_value(rte_node_deferred_enqueue, next, INVAL);
 
 	ndp_ns_input_process(NULL, NULL, &obj, 1);
 }

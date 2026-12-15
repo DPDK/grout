@@ -34,11 +34,14 @@ static uint16_t bridge_input_process(
 ) {
 	const struct iface *bridge, *iface;
 	const struct iface_info_bridge *br;
+	struct rte_node_deferred def;
 	const struct fdb_entry *fdb;
 	struct iface_mbuf_data *d;
 	struct rte_ether_hdr *eth;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -109,8 +112,9 @@ next:
 		if (edge == FLOOD && !(br->flags & GR_BRIDGE_F_FLOOD))
 			edge = FLOOD_DISABLED;
 
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

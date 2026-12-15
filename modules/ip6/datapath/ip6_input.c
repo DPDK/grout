@@ -45,6 +45,7 @@ static uint16_t
 ip6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const struct nexthop_info_l3 *l3;
 	struct eth_input_mbuf_data *e;
+	struct rte_node_deferred def;
 	const struct iface *iface;
 	const struct nexthop *nh;
 	struct rte_ipv6_hdr *ip;
@@ -52,6 +53,8 @@ ip6_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
 	uint16_t i;
+
+	rte_node_deferred_init(&def);
 
 	for (i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -151,8 +154,9 @@ next:
 		// Store the resolved next hop for ip6_output to avoid a second route lookup.
 		d = l3_mbuf_data(mbuf);
 		d->nh = nh;
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -253,7 +257,7 @@ static void ip6_input_invalid_version(void **) {
 	ipv6_init_default_mbuf(&fake_mbuf);
 
 	fake_mbuf.ipv6_hdr.vtc_flow = rte_cpu_to_be_32(5 << 28);
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_VERSION);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_VERSION);
 	ip6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -266,7 +270,7 @@ static void ip6_input_invalid_src_mcast_addr(void **) {
 	fake_mbuf.ipv6_hdr.src_addr = (struct rte_ipv6_addr)RTE_IPV6(
 		0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff
 	);
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_ADDR);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_ADDR);
 	ip6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -279,7 +283,7 @@ static void ip6_input_invalid_dst_unspec_addr(void **) {
 	fake_mbuf.ipv6_hdr.dst_addr = (struct rte_ipv6_addr)RTE_IPV6(
 		0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0
 	);
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_ADDR);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_ADDR);
 	ip6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -293,14 +297,14 @@ static void ip6_input_invalid_dst_mcast_addr(void **) {
 	fake_mbuf.ipv6_hdr.dst_addr = (struct rte_ipv6_addr)RTE_IPV6(
 		0xff00, 0x00, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1
 	);
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_ADDR);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_ADDR);
 	ip6_input_process(NULL, NULL, &obj, 1);
 
 	// Multicast iface local
 	fake_mbuf.ipv6_hdr.dst_addr = (struct rte_ipv6_addr)RTE_IPV6(
 		0xff00, 0x01, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1
 	);
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_ADDR);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_ADDR);
 	ip6_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -311,7 +315,7 @@ static void ip6_input_invalid_mbuf_len(void **) {
 	ipv6_init_default_mbuf(&fake_mbuf);
 
 	fake_mbuf.mbuf.data_len = sizeof(struct rte_ipv6_hdr) / 2;
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
 	ip6_input_process(NULL, NULL, &obj, 1);
 }
 

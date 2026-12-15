@@ -64,6 +64,7 @@ static uint16_t iface_output_process(
 	void **objs,
 	uint16_t nb_objs
 ) {
+	struct rte_node_deferred def;
 	const struct iface *parent;
 	const struct iface *iface;
 	struct iface_mbuf_data *d;
@@ -72,6 +73,8 @@ static uint16_t iface_output_process(
 
 	IFACE_STATS_VARS(tx, self);
 	IFACE_STATS_VARS(tx, parent);
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -110,8 +113,9 @@ static uint16_t iface_output_process(
 		d->iface = iface;
 		edge = iface_type_edges[iface->type];
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	IFACE_STATS_FLUSH(tx, self);
 	IFACE_STATS_FLUSH(tx, parent);

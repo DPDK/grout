@@ -38,6 +38,7 @@ int trace_vxlan_format(char *buf, size_t len, const void *data, size_t /*data_le
 static uint16_t
 vxlan_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	uint16_t last_vrf_id, vrf_id;
+	struct rte_node_deferred def;
 	struct iface_mbuf_data *d;
 	struct rte_vxlan_hdr *vh;
 	rte_be32_t vni, last_vni;
@@ -50,6 +51,8 @@ vxlan_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	last_vni = 0;
 	iface = NULL;
 	vni = 0;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -106,8 +109,9 @@ next:
 			t->vni = vni;
 			t->vtep = src_vtep;
 		}
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

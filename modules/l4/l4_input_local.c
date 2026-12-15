@@ -102,11 +102,14 @@ static uint16_t l4_input_local_process(
 	void **objs,
 	uint16_t nb_objs
 ) {
+	struct rte_node_deferred def;
 	struct rte_udp_hdr *hdr;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
 	uint16_t avail;
 	uint8_t proto;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -191,8 +194,9 @@ next:
 			else if (proto == IPPROTO_TCP)
 				t->tcp = *rte_pktmbuf_mtod(mbuf, struct rte_tcp_hdr *);
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 	return nb_objs;
 }
 

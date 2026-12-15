@@ -48,8 +48,11 @@ int lacp_send_pdu(const struct iface *iface, const struct lacp_pdu *pdu) {
 static uint16_t
 lacp_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct eth_output_mbuf_data *eth_data;
+	struct rte_node_deferred def;
 	struct rte_mbuf *mbuf;
 	struct lacp_pdu *pdu;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -63,8 +66,9 @@ lacp_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 			struct lacp_pdu *t = gr_mbuf_trace_add(mbuf, node, sizeof(*t));
 			*t = *pdu;
 		}
-		rte_node_enqueue_x1(graph, node, OUTPUT, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, OUTPUT, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

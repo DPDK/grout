@@ -18,11 +18,14 @@ enum edges {
 static uint16_t
 xconnect_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const struct iface *iface, *peer;
+	struct rte_node_deferred def;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
 
 	IFACE_STATS_VARS(rx, self);
 	IFACE_STATS_VARS(tx, self);
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -45,8 +48,9 @@ xconnect_process(struct rte_graph *graph, struct rte_node *node, void **objs, ui
 		if (gr_mbuf_is_traced(mbuf)) {
 			gr_mbuf_trace_add(mbuf, node, 0);
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	IFACE_STATS_FLUSH(rx, self);
 	IFACE_STATS_FLUSH(tx, self);

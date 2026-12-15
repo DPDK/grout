@@ -15,16 +15,26 @@
 #ifdef __GROUT_UNIT_TEST__
 #include "_cmocka.h"
 
-// The function is defined as static inline in the original code, so it cannot be wrapped directly
-// using CMocka's function wrapping mechanism.
-#define rte_node_enqueue_x1 rte_node_enqueue_x1_real // Rename before including
+// The functions are defined as static inline in the original code, so they cannot be wrapped
+// directly using CMocka's function wrapping mechanism. Rename them before including.
+#define rte_node_deferred_enqueue rte_node_deferred_enqueue_real
+#define rte_node_deferred_flush rte_node_deferred_flush_real
 #include <rte_graph_worker.h>
-#undef rte_node_enqueue_x1
+#undef rte_node_deferred_enqueue
+#undef rte_node_deferred_flush
 
-static inline void
-rte_node_enqueue_x1(struct rte_graph *, struct rte_node *, rte_edge_t next, void *) {
+static inline void rte_node_deferred_enqueue(
+	struct rte_graph *,
+	struct rte_node *,
+	struct rte_node_deferred *,
+	rte_edge_t next,
+	uint16_t /*idx*/
+) {
 	check_expected_uint(next);
 }
+
+static inline void
+rte_node_deferred_flush(struct rte_graph *, struct rte_node *, struct rte_node_deferred *) { }
 #else
 #include <rte_graph_worker.h>
 #endif

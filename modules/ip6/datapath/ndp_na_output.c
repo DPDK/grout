@@ -63,6 +63,7 @@ static uint16_t ndp_na_output_process(
 	struct ip6_local_mbuf_data *d;
 	struct icmp6_neigh_advert *na;
 	struct ndp_na_mbuf_data *ctx;
+	struct rte_node_deferred def;
 	struct icmp6_opt_lladdr *ll;
 	struct nexthop_info_l3 *l3;
 	const struct iface *iface;
@@ -71,6 +72,8 @@ static uint16_t ndp_na_output_process(
 	uint16_t payload_len;
 	struct icmp6 *icmp6;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -123,8 +126,9 @@ next:
 			struct icmp6 *t = gr_mbuf_trace_add(mbuf, node, trace_len);
 			memcpy(t, icmp6, trace_len);
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

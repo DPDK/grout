@@ -14,8 +14,11 @@ static uint16_t
 port_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const struct port_output_edges *ctx = node->ctx_ptr;
 	const struct iface_info_port *port;
+	struct rte_node_deferred def;
 	const struct iface *iface;
 	rte_edge_t edge;
+
+	rte_node_deferred_init(&def);
 
 	for (unsigned i = 0; i < nb_objs; i++) {
 		struct rte_mbuf *mbuf = objs[i];
@@ -26,8 +29,9 @@ port_output_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 			gr_mbuf_trace_add(mbuf, node, 0);
 
 		edge = ctx->edges[port->port_id];
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
