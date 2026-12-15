@@ -66,7 +66,7 @@ void metric_emit_histogram(
 
 // Collector registration (groups related metrics + callback)
 struct metrics_collector {
-	const char *name;
+	const char *name; // only [a-z0-9_]+ is allowed
 	void (*collect)(struct metrics_writer *);
 	STAILQ_ENTRY(metrics_collector) next;
 };

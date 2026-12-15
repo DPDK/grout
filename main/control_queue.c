@@ -122,7 +122,7 @@ static void control_queue_metrics_collect(struct metrics_writer *w) {
 }
 
 static struct metrics_collector control_queue_collector = {
-	.name = "control queue",
+	.name = "control_queue",
 	.collect = control_queue_metrics_collect,
 };
 
