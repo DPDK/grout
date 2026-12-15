@@ -525,7 +525,6 @@ void nexthop_destroy(struct nexthop *nh) {
 		if (ops->unindex != NULL)
 			ops->unindex(nh);
 	}
-	nexthop_id_put(nh);
 
 	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
 
@@ -536,6 +535,9 @@ void nexthop_destroy(struct nexthop *nh) {
 
 	if (nh->origin != GR_NH_ORIGIN_INTERNAL)
 		event_push(GR_EVENT_NEXTHOP_DELETE, nh);
+
+	// Only release the ID now, subscribers need it to identify the nexthop.
+	nexthop_id_put(nh);
 
 	ops = type_ops[nh->type];
 	if (ops != NULL && ops->free != NULL)
