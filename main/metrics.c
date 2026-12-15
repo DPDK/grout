@@ -178,6 +178,17 @@ void metric_emit_histogram(
 	);
 }
 
+// Same as evhttp_send_error() but with a plain text body instead of HTML.
+static void send_error(struct evhttp_request *req, int code, const char *reason) {
+	struct evbuffer *buf = evbuffer_new();
+
+	if (buf != NULL)
+		evbuffer_add_printf(buf, "%s\n", reason);
+	evhttp_send_reply(req, code, reason, buf);
+	if (buf != NULL)
+		evbuffer_free(buf);
+}
+
 static void metrics_handler(struct evhttp_request *req, void *) {
 	if (gr_config.log_level >= RTE_LOG_DEBUG) {
 		struct evhttp_connection *conn = evhttp_request_get_connection(req);
@@ -194,7 +205,7 @@ static void metrics_handler(struct evhttp_request *req, void *) {
 	};
 	if (writer.buf == NULL) {
 		LOG(ERR, "evbuffer_new: %s", strerror(errno));
-		evhttp_send_error(req, HTTP_INTERNAL, "Internal error");
+		send_error(req, HTTP_INTERNAL, "Internal error");
 		return;
 	}
 
