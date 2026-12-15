@@ -196,7 +196,6 @@ next:
 }
 
 static void ip_input_register(void) {
-	gr_eth_input_add_type(RTE_BE16(RTE_ETHER_TYPE_IPV4), "ip_input");
 	loopback_input_add_type(RTE_BE16(RTE_ETHER_TYPE_IPV4), "ip_input");
 	ip_input_register_nexthop_type(GR_NH_T_BLACKHOLE, "ip_blackhole");
 	ip_input_register_nexthop_type(GR_NH_T_REJECT, "ip_error_dest_unreach");

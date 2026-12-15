@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Robin Jarry
+// Copyright (c) 2026 SmartShare Systems
 
 #include "graph.h"
 #include "ip4.h"
@@ -39,11 +40,18 @@ static uint16_t vxlan_output_process(
 	void **objs,
 	uint16_t nb_objs
 ) {
+	void **ip6_output = rte_node_next_stream_get(graph, node, IP6_OUTPUT, nb_objs);
+	void **ip_output = rte_node_next_stream_get(graph, node, IP_OUTPUT, nb_objs);
+	void **const ip6_output_start = ip6_output;
+	void **const ip_output_start = ip_output;
 	const struct iface_info_vxlan *vxlan;
+	rte_edge_t other_edges[UINT16_MAX];
 	struct vxlan_template_ipv4 *vh4;
 	struct vxlan_template_ipv6 *vh6;
+	void *other_objs[UINT16_MAX];
 	struct iface_mbuf_data *d;
 	const struct nexthop *nh;
+	uint16_t nb_other = 0;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 	uint16_t len;
@@ -131,8 +139,23 @@ static uint16_t vxlan_output_process(
 		}
 		l3_mbuf_data(m)->nh = nh;
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		/* Note: The optimizer merges the code in the IP(6)_OUTPUT branches below into the
+		 * switch cases above, eliminating these extra comparisons from the code path.
+		 */
+		if (edge == IP_OUTPUT)
+			*ip_output++ = m;
+		else if (edge == IP6_OUTPUT)
+			*ip6_output++ = m;
+		else {
+			other_edges[nb_other] = edge;
+			other_objs[nb_other] = m;
+			nb_other++;
+		}
 	}
+
+	rte_node_next_stream_put(graph, node, IP_OUTPUT, ip_output - ip_output_start);
+	rte_node_next_stream_put(graph, node, IP6_OUTPUT, ip6_output - ip6_output_start);
+	rte_node_enqueue_next(graph, node, other_edges, other_objs, nb_other);
 
 	return nb_objs;
 }
