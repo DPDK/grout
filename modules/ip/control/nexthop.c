@@ -179,7 +179,7 @@ static void nh4_resolve_cb(void *obj, uintptr_t, const struct control_queue_drai
 	}
 
 hold:
-	if (l3->state == GR_NH_S_REACHABLE) {
+	if (nexthop_l3_is_resolved(l3)) {
 		// The nexthop may have become reachable while the packet was
 		// passed from the datapath to here. Re-send it to datapath.
 		const struct nexthop_af_ops *ops = nexthop_af_ops_from_mbuf(m);

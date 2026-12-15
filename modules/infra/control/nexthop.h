@@ -83,6 +83,12 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	struct event *ageing_ev;
 });
 
+// Check if packets can be sent to the MAC address of a neighbor. The last known
+// address of a stale neighbor remains valid until all probes have failed.
+static inline bool nexthop_l3_is_resolved(const struct nexthop_info_l3 *l3) {
+	return l3->state == GR_NH_S_REACHABLE || l3->state == GR_NH_S_STALE;
+}
+
 // Arm, rearm or stop the ageing timer of an L3 nexthop according to its
 // origin and current state. The timer is only rearmed when the nexthop state
 // changes; otherwise the pending timer reschedules it when it fires.
