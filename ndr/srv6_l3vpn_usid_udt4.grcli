@@ -20,12 +20,14 @@ interface set port p1 mac 02:00:00:00:00:01
 
 # Customer IPv4 side (local site behind p0).
 address add 172.16.0.1/24 iface p0
-nexthop add l3 iface p0 id 1 address 172.16.0.2 mac 02:00:00:00:01:00
+nexthop add l3 iface p0 id 1 address 172.16.0.2
+neigh add 172.16.0.2 mac 02:00:00:00:01:00 iface p0
 route add 16.0.0.0/16 via id 1
 
 # IPv6 uSID underlay side (core behind p1).
 address add fd00:1::1/64 iface p1
-nexthop add l3 iface p1 id 2 address fd00:1::2 mac 02:00:00:00:01:01
+nexthop add l3 iface p1 id 2 address fd00:1::2
+neigh add fd00:1::2 mac 02:00:00:00:01:01 iface p1
 
 # Encap: customer IPv4 -> H.Encaps.Red into a remote uSID container.
 nexthop add srv6 seglist fd00:b:100:200:: encap h.encaps.red id 42

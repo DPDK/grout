@@ -204,7 +204,7 @@ done
 # -- Check RMAC is set on route nexthops ---------------------------------------
 rmac=$(ip netns exec evpn-peer cat /sys/class/net/vxlan-l3/address)
 
-wait_event "nh (new|update): type=L3 id=[0-9]+ iface=vxlan-l3 vrf=tenant origin=zebra family=ipv4 addr=172.16.0.1 "
+wait_event "nh (new|update): type=L3 id=[0-9]+ iface=vxlan-l3 vrf=tenant origin=zebra family=ipv4 addr=172.16.0.1( |$)"
 wait_event "neigh add: iface=vxlan-l3 addr=172.16.0.1 mac=$rmac state=reachable extern"
 
 vtysh -c "show bgp l2vpn evpn route type 5"

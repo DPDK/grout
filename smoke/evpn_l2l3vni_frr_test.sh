@@ -261,7 +261,7 @@ done
 # -- Check RMAC is set on route nexthops and uses L3 VNI ----------------------
 rmac=$(ip netns exec evpn-peer cat /sys/class/net/vni-l3/address)
 
-wait_event "nh (new|update): type=L3 id=[0-9]+ iface=vni-l3 vrf=tenant origin=zebra family=ipv4 addr=172.16.0.1 "
+wait_event "nh (new|update): type=L3 id=[0-9]+ iface=vni-l3 vrf=tenant origin=zebra family=ipv4 addr=172.16.0.1( |$)"
 wait_event "neigh add: iface=vni-l3 addr=172.16.0.1 mac=$rmac state=reachable extern"
 
 # -- Verify L3 connectivity through L3 VNI VXLAN overlay ----------------------

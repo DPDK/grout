@@ -18,8 +18,8 @@ grcli -j nexthop show type l3 | jq -e '.[] | select(.id == 47 and .addr == "1.2.
 grcli nexthop add l3 iface p1 id 1042 address f00:ba4::1
 grcli nexthop add l3 iface p1 id 1047 address f00:ba4::100
 grcli nexthop add l3 iface p1 id 42 address f00:ba4::666 # replace existing nexthop
-grcli nexthop add l3 iface p0 address ba4:f00::1 mac ba:d0:ca:ca:00:02
-grcli nexthop add l3 iface p1 address 4.3.2.1 mac ba:d0:ca:ca:00:01
+grcli neigh add ba4:f00::1 mac ba:d0:ca:ca:00:02 iface v42
+grcli neigh add 4.3.2.1 mac ba:d0:ca:ca:00:01 iface v43
 grcli nexthop add blackhole id 666
 grcli nexthop add reject id 123456
 grcli nexthop add group id 333 member 42 weight 102

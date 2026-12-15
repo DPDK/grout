@@ -231,13 +231,14 @@ int addr4_add(uint16_t iface_id, ip4_addr_t ip, uint16_t prefixlen, gr_nh_origin
 		.ipv4 = ip,
 		.prefixlen = prefixlen,
 		.flags = NH_LOCAL_ADDR_FLAGS,
-		.state = GR_NH_S_REACHABLE,
 	};
-	if (iface_get_eth_addr(iface, &l3.mac) < 0 && errno != EOPNOTSUPP)
+	struct rte_ether_addr mac = {0};
+	if (iface_get_eth_addr(iface, &mac) < 0 && errno != EOPNOTSUPP)
 		return -errno;
 
 	if ((nh = nexthop_new(&base, &l3)) == NULL)
 		return -errno;
+	nexthop_l3_neigh_set(nh, &mac, GR_NEIGH_F_LOCAL);
 
 	ret = rib4_insert(iface->vrf_id, ip, prefixlen, origin, nh);
 	if (ret < 0) {

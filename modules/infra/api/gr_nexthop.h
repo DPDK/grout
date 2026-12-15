@@ -24,8 +24,6 @@ typedef enum : uint8_t {
 	GR_NH_F_GATEWAY = GR_BIT8(1), // Gateway route.
 	GR_NH_F_LINK = GR_BIT8(2), // Connected link route.
 	GR_NH_F_MCAST = GR_BIT8(3), // Multicast address.
-	GR_NH_F_REMOTE = GR_BIT8(4), // Remote VTEP nexthop (EVPN).
-	GR_NH_F_NEIGH = GR_BIT8(5), // Learned from ARP/NDP traffic.
 	GR_NH_F_EXPOSED = GR_BIT8(6), // Local address exposed on other interfaces.
 } gr_nh_flags_t;
 
@@ -91,18 +89,11 @@ struct gr_nexthop_base {
 };
 
 // Info structure for GR_NH_T_L3 nexthops.
+// The MAC address and reachability state are in struct gr_neigh, see gr_neigh.h.
 struct gr_nexthop_info_l3 {
-	gr_nh_state_t state;
+	struct l3_addr; // Anonymous: af, ipv4, ipv6.
 	gr_nh_flags_t flags;
-	addr_family_t af;
 	uint8_t prefixlen; // Only meaningful with GR_NH_F_LOCAL.
-	union {
-		struct {
-		} addr;
-		ip4_addr_t ipv4;
-		struct rte_ipv6_addr ipv6;
-	};
-	struct rte_ether_addr mac; // Auto-sets GR_NH_S_REACHABLE.
 };
 
 // Info for GR_NH_T_GROUP nexthops
@@ -174,10 +165,6 @@ static inline const char *gr_nh_flag_name(const gr_nh_flags_t flag) {
 		return "link";
 	case GR_NH_F_MCAST:
 		return "multicast";
-	case GR_NH_F_REMOTE:
-		return "remote";
-	case GR_NH_F_NEIGH:
-		return "neigh";
 	case GR_NH_F_EXPOSED:
 		return "exposed";
 	}

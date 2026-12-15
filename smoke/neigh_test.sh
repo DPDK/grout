@@ -75,7 +75,7 @@ no_neigh 10.9.9.9
 # A nexthop that takes over the neighbor keeps its MAC address...
 mark_events
 grcli nexthop add l3 iface p0 address 172.16.0.2 id 42
-wait_event "nh new: type=L3 id=42 iface=p0 .*addr=172.16.0.2 "
+wait_event "nh new: type=L3 id=42 iface=p0 .*addr=172.16.0.2( |$)"
 neigh_is 172.16.0.2 ".mac == \"$mac\""
 grcli route add 10.1.0.0/16 via id 42
 grcli neigh add 172.16.0.2 mac $mac iface p1 && fail "moved the neighbor of a nexthop"

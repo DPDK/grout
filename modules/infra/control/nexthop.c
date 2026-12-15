@@ -350,7 +350,6 @@ struct nexthop *nexthop_new(const struct gr_nexthop_base *base, const void *info
 
 	if (!nexthop_is_hidden(nh))
 		event_push(GR_EVENT_NEXTHOP_NEW, nh);
-	nexthop_l3_neigh_notify(nh);
 
 	return nh;
 }
@@ -400,7 +399,6 @@ int nexthop_update(struct nexthop *nh, const struct gr_nexthop_base *base, const
 			event_push(GR_EVENT_NEXTHOP_NEW, nh);
 		else if (!nexthop_is_hidden(nh))
 			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
-		nexthop_l3_neigh_update(&old, nh);
 	}
 
 	return 0;

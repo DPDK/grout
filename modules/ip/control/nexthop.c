@@ -126,7 +126,6 @@ static void nh4_resolve_cb(void *obj, uintptr_t, const struct control_queue_drai
 				&(struct gr_nexthop_info_l3) {
 					.af = GR_AF_IP4,
 					.ipv4 = dst,
-					.flags = GR_NH_F_NEIGH,
 				}
 			);
 			if (remote == NULL) {
@@ -276,8 +275,6 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			&(struct gr_nexthop_info_l3) {
 				.af = GR_AF_IP4,
 				.ipv4 = sip,
-				.mac = arp->arp_data.arp_sha,
-				.flags = GR_NH_F_NEIGH,
 			}
 		);
 		if (nh == NULL) {
@@ -286,6 +283,7 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			);
 			goto free;
 		}
+		nexthop_l3_neigh_set(nh, &arp->arp_data.arp_sha, GR_NEIGH_F_LEARN);
 		nexthop_info_l3(nh)->snoop_only = snoop_only;
 		// Snoop-only neighbors belong in the neighbor cache, not the FIB.
 		if (!snoop_only

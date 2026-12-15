@@ -454,30 +454,6 @@ static int neigh_serialize(const void *obj, void **buf) {
 	return sizeof(*neigh);
 }
 
-void nexthop_l3_neigh_update(struct nexthop *old, struct nexthop *nh) {
-	const struct nexthop_info_l3 *old_l3;
-	struct nexthop_info_l3 *l3;
-
-	if (nh->type != GR_NH_T_L3)
-		return;
-
-	old_l3 = nexthop_info_l3(old);
-	l3 = nexthop_info_l3(nh);
-
-	if (!nexthop_equal(old, nh)) {
-		// This is now a different neighbor.
-		nexthop_l3_neigh_withdraw(old);
-		l3->neigh_announced = false;
-	} else if (
-		l3->state == old_l3->state && l3->neigh_flags == old_l3->neigh_flags
-		&& rte_is_same_ether_addr(&l3->mac, &old_l3->mac)
-	) {
-		return;
-	}
-
-	nexthop_l3_neigh_notify(nh);
-}
-
 static bool l3_equal(const struct nexthop *a, const struct nexthop *b) {
 	const struct nexthop_info_l3 *l3_a = nexthop_info_l3(a);
 	const struct nexthop_info_l3 *l3_b = nexthop_info_l3(b);
@@ -527,9 +503,6 @@ l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const
 		return errno_set(ENOPROTOOPT);
 	}
 
-	if (!rte_is_zero_ether_addr(&pub->mac) && pub->af == GR_AF_UNSPEC)
-		return errno_set(EINVAL);
-
 	// Check that the new address isn't already in use by a different nexthop
 	has_new_addr = pub->ipv4 != 0 || !rte_ipv6_addr_is_unspec(&pub->ipv6);
 	if (has_new_addr) {
@@ -553,25 +526,12 @@ l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const
 		memset(&priv.mac, 0, sizeof(priv.mac));
 		priv.state = GR_NH_S_NEW;
 		priv.neigh_flags = 0;
+		priv.neigh_announced = false;
 		priv.last_reply = 0;
 		priv.last_request = 0;
 		priv.ucast_probes = 0;
 		priv.bcast_probes = 0;
 	}
-
-	if (!rte_is_zero_ether_addr(&pub->mac)) {
-		priv.mac = pub->mac;
-		priv.state = GR_NH_S_REACHABLE;
-		priv.last_reply = clock_ns();
-		if (nh->origin == GR_NH_ORIGIN_LEARN)
-			priv.neigh_flags = GR_NEIGH_F_LEARN;
-		else if (nh->origin == GR_NH_ORIGIN_STATIC)
-			priv.neigh_flags = GR_NEIGH_F_STATIC;
-		else
-			priv.neigh_flags = GR_NEIGH_F_EXTERN;
-	}
-	if (pub->flags & GR_NH_F_LOCAL)
-		priv.neigh_flags = GR_NEIGH_F_LOCAL;
 
 	// Copy new fields in the private info section.
 	priv.ipv6 = pub->ipv6; // ipv6 encompasses ipv4
@@ -587,6 +547,12 @@ l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const
 	// Delete old entry only if key has changed.
 	if (has_old_addr && (!has_new_addr || memcmp(&old_key, &key, sizeof(old_key)) != 0))
 		rte_hash_del_key(l3_hash, &old_key);
+
+	if (moved) {
+		struct nexthop old = *nh;
+		old.base = *old_base;
+		nexthop_l3_neigh_withdraw(&old);
+	}
 
 	*nexthop_info_l3(nh) = priv;
 

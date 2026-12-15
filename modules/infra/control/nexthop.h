@@ -48,8 +48,10 @@ static_assert(sizeof(struct nexthop) <= (RTE_CACHE_LINE_MIN_SIZE * 2));
 GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	BASE(gr_nexthop_info_l3);
 
-	// Owner of the MAC address and state. Zero when there is no neighbor.
-	gr_neigh_flags_t neigh_flags;
+	// Neighbor, exposed in the API as struct gr_neigh.
+	struct rte_ether_addr mac;
+	gr_nh_state_t state;
+	gr_neigh_flags_t neigh_flags; // Zero when there is no neighbor.
 
 	gr_clock_ns_t last_reply; //!< timestamp when last update was received
 	gr_clock_ns_t last_request;
@@ -112,10 +114,6 @@ void nexthop_l3_neigh_notify(struct nexthop *);
 // Send GR_EVENT_NEIGH_DEL if the neighbor was announced. Must be called before
 // the interface or address of the nexthop is modified.
 void nexthop_l3_neigh_withdraw(struct nexthop *);
-
-// Send the neighbor events resulting from a nexthop update.
-// old is a copy of the nexthop before it was modified.
-void nexthop_l3_neigh_update(struct nexthop *old, struct nexthop *nh);
 
 // Fill the public representation of a neighbor.
 // Returns false if the nexthop does not hold a neighbor.

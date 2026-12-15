@@ -18,8 +18,8 @@ nexthop add l3 iface v42 id 45
 nexthop add l3 iface v42 id 47 address 1.2.3.7
 nexthop add l3 iface v43 id 1042 address f00:ba4::1
 nexthop add l3 iface v43 id 1047 address f00:ba4::100
-nexthop add l3 iface v42 address ba4:f00::1 mac ba:d0:ca:ca:00:02
-nexthop add l3 iface v43 address 4.3.2.1 mac ba:d0:ca:ca:00:01
+neigh add ba4:f00::1 mac ba:d0:ca:ca:00:02 iface v42
+neigh add 4.3.2.1 mac ba:d0:ca:ca:00:01 iface v43
 nexthop add blackhole id 666 vrf gr-vrf1
 nexthop add reject id 123456 vrf gr-vrf2
 address add 10.0.0.1/24 iface v42
