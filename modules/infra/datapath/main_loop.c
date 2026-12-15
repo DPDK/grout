@@ -202,10 +202,14 @@ static struct rte_rcu_qsbr *rcu;
 #define ADAPTIVE_IRQ_SETTLE_MS 100
 #define ADAPTIVE_IRQ_SETTLE_TRIES 3
 
+static int adaptive_irq_ctl(const struct queue_map *qm, int op) {
+	return rte_eth_dev_rx_intr_ctl_q(qm->port_id, qm->queue_id, RTE_EPOLL_PER_THREAD, op, NULL);
+}
+
 // --adaptive-irq: an idle worker arms its rxqs via rte_eth_dev_rx_intr_* and blocks on
 // their eventfds through this thread's epoll until one fires. Arm -EAGAIN means
 // traffic was pending (not armed): poll and retry; other errors disable adaptive-irq.
-// epoll entries are never removed (queues may share one portal eventfd); the
+// epoll entries are only removed to take over the rxq of another worker; the
 // wakeup_fd is in the set too, so a reconfig/shutdown kick breaks the block.
 static int
 adaptive_irq_wait(struct worker *w, vec struct queue_map *rxqs, vec struct queue_map **registered) {
@@ -267,9 +271,12 @@ adaptive_irq_wait(struct worker *w, vec struct queue_map *rxqs, vec struct queue
 		}
 		if (reg)
 			continue;
-		ret = rte_eth_dev_rx_intr_ctl_q(
-			qm->port_id, qm->queue_id, RTE_EPOLL_PER_THREAD, RTE_INTR_EVENT_ADD, NULL
-		);
+		ret = adaptive_irq_ctl(qm, RTE_INTR_EVENT_ADD);
+		// -EBUSY: still in the epoll set of the worker that had the rxq before
+		if (ret == -EBUSY) {
+			adaptive_irq_ctl(qm, RTE_INTR_EVENT_DEL);
+			ret = adaptive_irq_ctl(qm, RTE_INTR_EVENT_ADD);
+		}
 		// -EEXIST: fd already in the epoll set (queues can share a portal eventfd, e.g. dpaa2)
 		if (ret == 0 || ret == -EEXIST)
 			vec_add(*registered, *qm);
