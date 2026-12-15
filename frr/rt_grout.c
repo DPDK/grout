@@ -946,51 +946,50 @@ void grout_nexthop_group_add(struct gr_nexthop *gr_nh, bool startup) {
 	);
 }
 
-static void grout_neigh_notify(bool new, const struct gr_nexthop *gr_nh) {
+void grout_neigh_change(bool new, const struct gr_neigh *neigh) {
 	static const struct ethaddr zero_mac = {};
-	const struct gr_nexthop_info_l3 *l3;
 	struct zebra_dplane_ctx *ctx;
 	struct ethaddr mac;
 	struct ipaddr ip;
 
-	if (gr_nh->type != GR_NH_T_L3)
-		return;
-
-	l3 = (const struct gr_nexthop_info_l3 *)gr_nh->info;
-
-	if (l3->af != GR_AF_IP4 && l3->af != GR_AF_IP6)
-		return;
-	if (l3->flags & (GR_NH_F_LOCAL | GR_NH_F_LINK | GR_NH_F_MCAST | GR_NH_F_REMOTE))
+	// Never send back the neighbors that were installed by zebra. Otherwise,
+	// they would be advertised as local hosts.
+	if (neigh->flags & GR_NEIGH_F_EXTERN)
 		return;
 	// Never advertise an unreachable neighbor as reachable. Zebra will
 	// re-install it when the neighbor replies to a probe again.
-	if (l3->state == GR_NH_S_FAILED)
+	if (neigh->state == GR_NH_S_FAILED)
 		new = false;
-	if (new && memcmp(&l3->mac, &zero_mac, sizeof(zero_mac)) == 0)
+	if (new && memcmp(&neigh->mac, &zero_mac, sizeof(zero_mac)) == 0)
 		return;
 
 	memset(&ip, 0, sizeof(ip));
-	if (l3->af == GR_AF_IP4) {
+	switch (neigh->af) {
+	case GR_AF_IP4:
 		ip.ipa_type = IPADDR_V4;
-		memcpy(&ip.ipaddr_v4, &l3->ipv4, sizeof(ip.ipaddr_v4));
-	} else {
+		memcpy(&ip.ipaddr_v4, &neigh->ipv4, sizeof(ip.ipaddr_v4));
+		break;
+	case GR_AF_IP6:
 		ip.ipa_type = IPADDR_V6;
-		memcpy(&ip.ipaddr_v6, &l3->ipv6, sizeof(ip.ipaddr_v6));
+		memcpy(&ip.ipaddr_v6, &neigh->ipv6, sizeof(ip.ipaddr_v6));
+		break;
+	default:
+		return;
 	}
-	memcpy(&mac, &l3->mac, sizeof(mac));
+	memcpy(&mac, &neigh->mac, sizeof(mac));
 
 	gr_log_debug(
-		"%s neigh iface=%u %pIA %pEA", new ? "add" : "del", gr_nh->iface_id, &ip, &mac
+		"%s neigh iface=%u %pIA %pEA", new ? "add" : "del", neigh->iface_id, &ip, &mac
 	);
 
 	ctx = dplane_ctx_alloc();
 	dplane_ctx_set_op(ctx, new ? DPLANE_OP_NEIGH_IP_INSTALL : DPLANE_OP_NEIGH_IP_DELETE);
 	dplane_ctx_set_ns_id(ctx, GROUT_NS);
-	dplane_ctx_set_ifindex(ctx, ifindex_grout_to_frr(gr_nh->iface_id));
+	dplane_ctx_set_ifindex(ctx, ifindex_grout_to_frr(neigh->iface_id));
 	dplane_ctx_neigh_set_ipaddr(ctx, &ip);
 	dplane_ctx_neigh_set_mac(ctx, &mac);
 	dplane_ctx_neigh_set_ndm_state(ctx, NUD_REACHABLE);
-	dplane_ctx_neigh_set_ndm_family(ctx, l3->af == GR_AF_IP4 ? AF_INET : AF_INET6);
+	dplane_ctx_neigh_set_ndm_family(ctx, neigh->af == GR_AF_IP4 ? AF_INET : AF_INET6);
 	dplane_ctx_neigh_set_l2_len(ctx, ETH_ALEN);
 #if CURRENT_FRR_VERSION >= MAKE_FRRVERSION(10, 6, 0)
 	dplane_ctx_neigh_set_is_own(ctx, false);
@@ -1015,8 +1014,6 @@ void grout_nexthop_change(bool new, struct gr_nexthop *gr_nh, bool startup) {
 		gr_nh->nh_id,
 		gr_nh_origin_name(gr_nh->origin)
 	);
-
-	grout_neigh_notify(new, gr_nh);
 
 	if (gr_nh->origin == GR_NH_ORIGIN_LEARN) {
 		gr_log_debug("dynamic neighbor learn, skip");
@@ -1404,41 +1401,34 @@ enum zebra_dplane_result grout_fdb_read_ctx(struct zebra_dplane_ctx *ctx) {
 
 static void neigh_change_cb(const void *obj, void *priv) {
 	const struct zebra_dplane_ctx *ctx = priv;
-	const struct gr_nexthop *gr_nh = obj;
-	const struct gr_nexthop_info_l3 *l3;
+	const struct gr_neigh *neigh = obj;
 	const struct ipaddr *ip;
 	ifindex_t ifindex;
 
-	if (gr_nh->type != GR_NH_T_L3)
-		return;
-	l3 = (const struct gr_nexthop_info_l3 *)gr_nh->info;
-
 	ifindex = dplane_ctx_get_neigh_read_ifindex(ctx);
-	if (ifindex != 0 && ifindex_grout_to_frr(gr_nh->iface_id) != ifindex)
+	if (ifindex != 0 && ifindex_grout_to_frr(neigh->iface_id) != ifindex)
 		return;
 
 	ip = dplane_ctx_get_neigh_read_ip(ctx);
 	if (ip != NULL && !ipaddr_is_zero(ip)) {
 		if (ip->ipa_type == IPADDR_V4) {
-			if (l3->af != GR_AF_IP4
-			    || memcmp(&ip->ipaddr_v4, &l3->ipv4, sizeof(l3->ipv4)) != 0)
+			if (neigh->af != GR_AF_IP4
+			    || memcmp(&ip->ipaddr_v4, &neigh->ipv4, sizeof(neigh->ipv4)) != 0)
 				return;
 		} else {
-			if (l3->af != GR_AF_IP6
-			    || memcmp(&ip->ipaddr_v6, &l3->ipv6, sizeof(l3->ipv6)) != 0)
+			if (neigh->af != GR_AF_IP6
+			    || memcmp(&ip->ipaddr_v6, &neigh->ipv6, sizeof(neigh->ipv6)) != 0)
 				return;
 		}
 	}
 
-	grout_neigh_notify(true, gr_nh);
+	grout_neigh_change(true, neigh);
 }
 
 enum zebra_dplane_result grout_neigh_read_ctx(struct zebra_dplane_ctx *ctx) {
-	struct gr_nh_list_req req = {
+	struct gr_neigh_list_req req = {
 		.vrf_id = GR_VRF_ID_UNDEF,
-		.type = GR_NH_T_L3,
-		.max_count = 0,
-		.include_internal = false,
+		.iface_id = GR_IFACE_ID_UNDEF,
 	};
 
 	gr_log_debug(
@@ -1447,7 +1437,7 @@ enum zebra_dplane_result grout_neigh_read_ctx(struct zebra_dplane_ctx *ctx) {
 		dplane_ctx_get_neigh_read_ip(ctx)
 	);
 
-	grout_client_foreach(GR_NH_LIST, sizeof(req), &req, neigh_change_cb, ctx);
+	grout_client_foreach(GR_NEIGH_LIST, sizeof(req), &req, neigh_change_cb, ctx);
 
 	return ZEBRA_DPLANE_REQUEST_SUCCESS;
 }

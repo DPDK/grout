@@ -498,10 +498,27 @@ static void grout_sync_nhs(struct event *e) {
 	struct gr_nh_list_req nh_req = {
 		.vrf_id = EVENT_VAL(e), .type = GR_NH_T_ALL, .include_internal = false
 	};
+	struct gr_neigh_list_req neigh_req = {
+		.vrf_id = EVENT_VAL(e), .iface_id = GR_IFACE_ID_UNDEF
+	};
+	struct gr_neigh *neigh;
 	struct gr_nexthop *nh;
 	int ret;
 
 	gr_log_info("vrf %u", EVENT_VAL(e));
+
+	gr_api_client_stream_foreach (
+		neigh, ret, grout_ctx.sync_client, GR_NEIGH_LIST, sizeof(neigh_req), &neigh_req
+	) {
+		grout_neigh_change(true, neigh);
+	}
+	if (ret < 0) {
+		gr_log_err("GR_NEIGH_LIST: %s", strerror(errno));
+		event_add_timer(
+			zrouter.master, grout_reconnect, NULL, 1, &grout_ctx.dg_t_zebra_sync
+		);
+		return;
+	}
 
 	gr_api_client_stream_foreach (
 		nh, ret, grout_ctx.sync_client, GR_NH_LIST, sizeof(nh_req), &nh_req
@@ -733,6 +750,11 @@ static void zebra_grout_connect(struct event *) {
 		{.type = GR_EVENT_NEXTHOP_NEW, .suppress_self_events = true},
 		{.type = GR_EVENT_NEXTHOP_DELETE, .suppress_self_events = true},
 		{.type = GR_EVENT_NEXTHOP_UPDATE, .suppress_self_events = true},
+		// Grout removes the neighbor along with its nexthop. Zebra needs to
+		// know about it, even when it has deleted that nexthop itself.
+		{.type = GR_EVENT_NEIGH_ADD, .suppress_self_events = false},
+		{.type = GR_EVENT_NEIGH_DEL, .suppress_self_events = false},
+		{.type = GR_EVENT_NEIGH_UPDATE, .suppress_self_events = false},
 	};
 
 	if (grout_notif_subscribe(&grout_ctx.zebra_notifs, gr_evts, ARRAY_DIM(gr_evts)) < 0) {
@@ -752,7 +774,7 @@ static void zebra_grout_connect(struct event *) {
 		&grout_ctx.dg_t_zebra_update
 	);
 
-	gr_log_notice("connected, monitoring route/nexthop events");
+	gr_log_notice("connected, monitoring route/nexthop/neigh events");
 }
 
 int grout_client_send_recv(uint32_t req_type, size_t tx_len, const void *tx_data, void **rx_data) {
@@ -929,6 +951,13 @@ static void zebra_read_notifications(struct event *event) {
 		// fallthrough
 	case GR_EVENT_NEXTHOP_DELETE:
 		grout_nexthop_change(new, PAYLOAD(gr_e), false);
+		break;
+	case GR_EVENT_NEIGH_ADD:
+	case GR_EVENT_NEIGH_UPDATE:
+		new = true;
+		// fallthrough
+	case GR_EVENT_NEIGH_DEL:
+		grout_neigh_change(new, PAYLOAD(gr_e));
 		break;
 	}
 

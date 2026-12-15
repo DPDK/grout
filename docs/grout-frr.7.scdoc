@@ -15,7 +15,8 @@ The plugin maintains multiple connections to the grout API socket:
 
 - A control channel for pushing route, nexthop, address, MAC and VTEP updates.
 - An event channel for receiving interface and address notifications from grout.
-- A separate event channel for receiving route and nexthop notifications.
+- A separate event channel for receiving route, nexthop and neighbor
+  notifications.
 
 At startup (or after a grout restart), the plugin performs a full synchronization
 of all grout interfaces, addresses, FDB entries, nexthops and routes into zebra's

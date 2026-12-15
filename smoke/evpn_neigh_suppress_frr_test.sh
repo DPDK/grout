@@ -264,3 +264,20 @@ while ! vtysh -N evpn-peer -c 'show evpn arp-cache vni 100 json' |
 done
 ip netns exec host-a ping -c3 -W1 10.0.0.99 ||
 	arp_suppress_fail "VIP unreachable from former owner's VTEP after move"
+
+# Zebra must forget a local neighbor when it is removed from grout.
+vtysh -c 'show evpn arp-cache vni 100 json' |
+	jq -e '."10.0.0.99" | select(.type == "local")' ||
+	arp_suppress_fail "VIP is not a local neighbor in zebra"
+mark_events
+grcli nexthop flush origin learn
+wait_event "neigh del: iface=br100 addr=10.0.0.99 "
+attempts=0
+while vtysh -c 'show evpn arp-cache vni 100 json' |
+	jq -e '."10.0.0.99" | select(.type == "local" and .state == "active")' >/dev/null; do
+	if [ "$attempts" -ge 10 ]; then
+		arp_suppress_fail "VIP was not removed from zebra"
+	fi
+	sleep 1
+	attempts=$((attempts + 1))
+done
