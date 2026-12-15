@@ -241,6 +241,12 @@ void nexthop_destroy(struct nexthop *);
 // All routes referencing the nexthop must have been deleted beforehand.
 void nexthop_force_destroy(struct nexthop *);
 
+// Internal and learned nexthops are not reported by the nexthop API.
+// They have no ID and do not generate nexthop events.
+static inline bool nexthop_is_hidden(const struct nexthop *nh) {
+	return nh->origin == GR_NH_ORIGIN_INTERNAL || nh->origin == GR_NH_ORIGIN_LEARN;
+}
+
 // Callback for nh_iter().
 typedef void (*nh_iter_cb_t)(struct nexthop *nh, void *priv);
 

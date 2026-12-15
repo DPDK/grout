@@ -612,7 +612,6 @@ static void l3_ageing_cb(evutil_socket_t, short /*what*/, void *priv) {
 		if (!l3->expired) {
 			const struct nexthop_af_ops *ops = nexthop_af_ops_from_nh(nh);
 			ops->cleanup_learned(nh);
-			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 			l3->expired = true;
 		}
 		if (nh->ref_count == 1) {

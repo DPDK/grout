@@ -1015,10 +1015,6 @@ void grout_nexthop_change(bool new, struct gr_nexthop *gr_nh, bool startup) {
 		gr_nh_origin_name(gr_nh->origin)
 	);
 
-	if (gr_nh->origin == GR_NH_ORIGIN_LEARN) {
-		gr_log_debug("dynamic neighbor learn, skip");
-		return;
-	}
 	if (gr_nh->nh_id == 0) {
 		// Nexthop IDs are optional in grout, but mandatory in FRR.
 		gr_log_debug("nexthop without ID, skip");

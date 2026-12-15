@@ -245,8 +245,8 @@ ip netns exec host-b arping -U -c3 -w3 -I x-p1 10.0.0.99
 
 mac=$(ip netns exec host-b cat /sys/class/net/x-p1/address)
 attempts=0
-while ! grcli -j nexthop show type l3 |
-	jq -e --arg mac "$mac" 'any(.[]; .addr == "10.0.0.99" and .origin == "learn" and .mac == $mac)' >/dev/null; do
+while ! grcli -j neigh show learn |
+	jq -e --arg mac "$mac" 'any(.[]; .addr == "10.0.0.99" and .mac == $mac)' >/dev/null; do
 	if [ "$attempts" -ge 10 ]; then
 		arp_suppress_fail "VIP did not become a local neighbor after move"
 	fi

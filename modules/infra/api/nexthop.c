@@ -96,7 +96,7 @@ static struct api_out nh_list(const void *request, struct api_ctx *ctx) {
 			continue;
 		if (req->type != GR_NH_T_ALL && nh->type != req->type)
 			continue;
-		if (!req->include_internal && nh->origin == GR_NH_ORIGIN_INTERNAL)
+		if (!req->include_internal && nexthop_is_hidden(nh))
 			continue;
 
 		pub_nh = nexthop_to_api(nh, &len);

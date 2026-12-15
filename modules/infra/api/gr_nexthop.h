@@ -132,7 +132,9 @@ enum gr_nexthop_requests : uint32_t {
 	GR_NH_FLUSH,
 };
 
-// Nexthop events (not generated for GR_NH_ORIGIN_INTERNAL nexthops).
+// Nexthop events (not generated for internal and learned nexthops).
+// Changes of the MAC address or state caused by ARP/NDP only generate neighbor
+// events, see gr_neigh.h.
 enum gr_nexthop_events : uint32_t {
 	GR_EVENT_NEXTHOP_NEW = GR_MSG_TYPE(GR_INFRA_MODULE, 0x3001),
 	GR_EVENT_NEXTHOP_DELETE,
@@ -333,7 +335,7 @@ struct gr_nh_list_req {
 	uint16_t vrf_id;
 	gr_nh_type_t type;
 	uint16_t max_count;
-	bool include_internal;
+	bool include_internal; // Include internal and learned nexthops.
 };
 
 GR_REQ_STREAM(GR_NH_LIST, struct gr_nh_list_req, struct gr_nexthop);

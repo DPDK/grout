@@ -106,7 +106,7 @@ static int nexthop_id_get(struct nexthop *nh) {
 	int ret;
 
 	// No ID for internal/learned, as we should not let user manipulate them
-	if (nh->origin == GR_NH_ORIGIN_INTERNAL || nh->origin == GR_NH_ORIGIN_LEARN) {
+	if (nexthop_is_hidden(nh)) {
 		nh->nh_id = 0;
 		return 0;
 	}
@@ -348,7 +348,7 @@ struct nexthop *nexthop_new(const struct gr_nexthop_base *base, const void *info
 
 	nexthop_incref(nh);
 
-	if (nh->origin != GR_NH_ORIGIN_INTERNAL)
+	if (!nexthop_is_hidden(nh))
 		event_push(GR_EVENT_NEXTHOP_NEW, nh);
 	nexthop_l3_neigh_notify(nh);
 
@@ -396,7 +396,9 @@ int nexthop_update(struct nexthop *nh, const struct gr_nexthop_base *base, const
 	}
 
 	if (nh->ref_count > 0) {
-		if (nh->origin != GR_NH_ORIGIN_INTERNAL)
+		if (nexthop_is_hidden(&old) && !nexthop_is_hidden(nh))
+			event_push(GR_EVENT_NEXTHOP_NEW, nh);
+		else if (!nexthop_is_hidden(nh))
 			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 		nexthop_l3_neigh_update(&old, nh);
 	}
@@ -538,7 +540,7 @@ void nexthop_destroy(struct nexthop *nh) {
 	control_queue_drain(GR_EVENT_NEXTHOP_DELETE, nh);
 
 	nexthop_l3_neigh_withdraw(nh);
-	if (nh->origin != GR_NH_ORIGIN_INTERNAL)
+	if (!nexthop_is_hidden(nh))
 		event_push(GR_EVENT_NEXTHOP_DELETE, nh);
 
 	// Only release the ID now, subscribers need it to identify the nexthop.

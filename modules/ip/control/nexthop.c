@@ -70,7 +70,6 @@ static int nh4_promote(struct nexthop *nh, uint16_t iface_id) {
 		l3->last_request = 0;
 		l3->ucast_probes = 0;
 		l3->bcast_probes = 0;
-		event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 	}
 	return 0;
 }
@@ -303,8 +302,6 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 		// interface.
 		if (nh->iface_id == iface->id && !(l3->flags & (GR_NH_F_LOCAL | GR_NH_F_REMOTE))) {
 			nexthop_l3_neigh_set(nh, &arp->arp_data.arp_sha, GR_NEIGH_F_LEARN);
-			if (nh->origin != GR_NH_ORIGIN_INTERNAL)
-				event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 		}
 	}
 

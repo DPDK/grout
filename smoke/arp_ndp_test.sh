@@ -86,14 +86,9 @@ no_reply n1 ndisc6 -1 -r1 -w1000 -s fd00:2::2 fd00:1::1 x-p1
 no_reply n1 arping -c1 -w1 -I x-p1 -s 192.168.1.2 10.99.0.1
 no_reply n1 ndisc6 -1 -r1 -w1000 -s fd00:2::2 fd00:99::1 x-p1
 
-mark_events
-
 # Changing the MAC in grout is reflected in ARP/NDP replies.
 mac0=02:0f:00:0b:a4:01
 grcli interface set port p0 mac $mac0
-
-wait_event "nh update: type=L3 iface=p0 .*addr=192.168.0.1/24 state=reachable mac=$mac0"
-wait_event "nh update: type=L3 iface=p0 .*addr=fd00:1::1/64 state=reachable mac=$mac0"
 
 # The MAC change is mirrored on the linux tap interface. Revert back to the
 # stable MAC set at creation by port_add.
@@ -123,7 +118,7 @@ ip netns exec n1 timeout 3 \
 	tcpdump -c1 -tlpnn -i x-p1 'arp[6:2] = 2 and arp[14:4] = 0xc0a80102' 2>&1 &&
 	fail "grout replied to a gratuitous ARP for 192.168.1.2"
 wait $garp_pid
-wait_event "nh update: type=L3 .*addr=192.168.1.2 state=reachable mac=$garp_mac"
+wait_event "neigh update: iface=p1 addr=192.168.1.2 mac=$garp_mac state=reachable learn"
 ip -n n1 link set x-p1 address $(stable_mac p1)
 
 # p1 has no entry for 192.168.1.50 and neigh-snoop is off: the announcement is
@@ -131,24 +126,23 @@ ip -n n1 link set x-p1 address $(stable_mac p1)
 # source, so the address must exist on the interface.
 ip -n n1 addr add 192.168.1.50/24 dev x-p1
 ip netns exec n1 arping -U -c1 -w1 -I x-p1 192.168.1.50
-grcli nexthop show | grep -q 192.168.1.50 && fail "gratuitous ARP learned without neigh-snoop"
+grcli neigh show | grep -q 192.168.1.50 && fail "gratuitous ARP learned without neigh-snoop"
 
 # Enabling neighbor snooping on p1 makes the same announcement learned.
 grcli interface set port p1 neigh-snoop on
 mark_events
 ip netns exec n1 arping -U -c1 -w1 -I x-p1 192.168.1.50
-wait_event "nh new: type=L3 .*iface=p1 .*origin=learn family=ipv4 addr=192.168.1.50 state=reachable mac=$(stable_mac p1)"
+wait_event "neigh add: iface=p1 addr=192.168.1.50 mac=$(stable_mac p1) state=reachable learn"
 
 # Off-prefix NDP traffic is rejected without snooping and cached without a
 # /128 route when snooping is enabled.
 ip -n n1 -6 addr add fd00:dead::2/64 dev x-p1
 grcli interface set port p1 neigh-snoop off
 no_reply n1 ndisc6 -1 -r1 -w1000 -s fd00:dead::2 fd00:2::1 x-p1
-grcli nexthop show | grep -q fd00:dead::2 && fail "off-prefix NDP learned without neigh-snoop"
+grcli neigh show | grep -q fd00:dead::2 && fail "off-prefix NDP learned without neigh-snoop"
 grcli interface set port p1 neigh-snoop on
 mark_events
 reply n1 $mac1 ndisc6 -1 -r1 -s fd00:dead::2 fd00:2::1 x-p1
-wait_event "nh new: type=L3 .*iface=p1 .*origin=learn family=ipv6 addr=fd00:dead::2 state=reachable mac=$(stable_mac p1)"
 wait_event "neigh add: iface=p1 addr=fd00:dead::2 mac=$(stable_mac p1) state=reachable learn"
 if grcli route get fd00:dead::2; then fail "snoop-only neighbor installed a /128 route"; fi
 
@@ -158,13 +152,12 @@ ip -n n1 addr add 192.168.0.50/24 dev x-p1
 grcli interface set port p1 neigh-snoop off
 reply n1 $mac1 arping -c1 -w1 -I x-p1 -s 192.168.0.50 192.168.1.1
 ip netns exec n1 arping -A -c1 -I x-p1 192.168.0.50
-grcli nexthop show | grep -q 192.168.0.50 && fail "off-prefix ARP learned without neigh-snoop"
+grcli neigh show | grep -q 192.168.0.50 && fail "off-prefix ARP learned without neigh-snoop"
 
 # Snoop-only neighbors are cached but must not install an internal /32 route.
 grcli interface set port p1 neigh-snoop on
 mark_events
 ip netns exec n1 arping -U -c1 -w1 -I x-p1 192.168.0.50
-wait_event "nh new: type=L3 .*iface=p1 .*origin=learn family=ipv4 addr=192.168.0.50 state=reachable mac=$(stable_mac p1)"
 wait_event "neigh add: iface=p1 addr=192.168.0.50 mac=$(stable_mac p1) state=reachable learn"
 grcli -j route get 192.168.0.50 | jq -e '.nexthop.iface == "p0"' || fail "snoop-only neighbor installed a /32 route"
 
@@ -173,7 +166,7 @@ ip -n n1 addr add 192.168.0.51/24 dev x-p1
 grcli address del 192.168.1.1/24 iface p1
 mark_events
 ip netns exec n1 arping -U -c1 -w1 -I x-p1 192.168.0.51
-wait_event "nh new: type=L3 .*iface=p1 .*origin=learn family=ipv4 addr=192.168.0.51 state=reachable mac=$(stable_mac p1)"
+wait_event "neigh add: iface=p1 addr=192.168.0.51 mac=$(stable_mac p1) state=reachable learn"
 grcli -j route get 192.168.0.51 | jq -e '.nexthop.iface == "p0"' || fail "snooped neighbor on unnumbered SVI installed a /32 route"
 
 # A connected neighbor takes over the snooped entry and installs a host route.
@@ -183,7 +176,7 @@ reply n0 $mac0 arping -c1 -w1 -I x-p0 -s 192.168.0.50 192.168.0.1
 wait_event "neigh del: iface=p1 addr=192.168.0.50 "
 wait_event "neigh add: iface=p0 addr=192.168.0.50 mac=$(stable_mac p0) state=reachable learn"
 grcli -j route get 192.168.0.50 | jq -e '.nexthop.addr == "192.168.0.50" and .nexthop.iface == "p0"' || fail "snooped IPv4 neighbor was not promoted"
-grcli -j nexthop show type l3 | jq -e '.[] | select(.addr == "192.168.0.50" and .iface == "p0")' || fail "snooped IPv4 neighbor is on the wrong interface"
+grcli -j neigh show | jq -e '.[] | select(.addr == "192.168.0.50" and .iface == "p0")' || fail "snooped IPv4 neighbor is on the wrong interface"
 
 grcli address add fd00:dead::1/64 iface p0
 ip -n n0 -6 addr add fd00:dead::2/64 dev x-p0
@@ -192,7 +185,7 @@ reply n0 $mac0 ndisc6 -1 -r1 -s fd00:dead::2 fd00:dead::1 x-p0
 wait_event "neigh del: iface=p1 addr=fd00:dead::2 "
 wait_event "neigh add: iface=p0 addr=fd00:dead::2 mac=$(stable_mac p0) state=reachable learn"
 grcli -j route get fd00:dead::2 | jq -e '.nexthop.addr == "fd00:dead::2" and .nexthop.iface == "p0"' || fail "snooped IPv6 neighbor was not promoted"
-grcli -j nexthop show type l3 | jq -e '.[] | select(.addr == "fd00:dead::2" and .iface == "p0")' || fail "snooped IPv6 neighbor is on the wrong interface"
+grcli -j neigh show | jq -e '.[] | select(.addr == "fd00:dead::2" and .iface == "p0")' || fail "snooped IPv6 neighbor is on the wrong interface"
 
 # A gratuitous ARP must only touch a neighbor learned on the interface it was
 # received on. 192.168.0.2 is a neighbor on p0; announcing it on p1 (even with
@@ -200,6 +193,6 @@ grcli -j nexthop show type l3 | jq -e '.[] | select(.addr == "fd00:dead::2" and 
 ip -n n1 addr add 192.168.0.2/24 dev x-p1
 ip netns exec n1 arping -U -c1 -w1 -I x-p1 192.168.0.2
 sleep 1
-nh=$(grcli -j nexthop show type l3 | jq -r '.[] | select(.addr == "192.168.0.2")')
+nh=$(grcli -j neigh show | jq -r '.[] | select(.addr == "192.168.0.2")')
 [ "$(echo "$nh" | jq -r .iface)" = p0 ] || fail "192.168.0.2 moved away from p0"
 [ "$(echo "$nh" | jq -r .mac)" = "$(stable_mac p0)" ] || fail "192.168.0.2 MAC was hijacked from p1"
