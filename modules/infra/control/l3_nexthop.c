@@ -402,9 +402,6 @@ bool nexthop_l3_neigh_keep(struct nexthop *nh) {
 		return false;
 
 	l3 = nexthop_info_l3(nh);
-	// FRR adds and deletes EVPN neighbors as remote nexthops.
-	if (l3->flags & GR_NH_F_REMOTE)
-		return false;
 	if (!(l3->neigh_flags & (GR_NEIGH_F_STATIC | GR_NEIGH_F_EXTERN)))
 		return false;
 

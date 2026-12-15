@@ -674,16 +674,46 @@ static enum zebra_dplane_result grout_del_nexthop(uint32_t nh_id) {
 	return ZEBRA_DPLANE_REQUEST_SUCCESS;
 }
 
+static void
+grout_neigh_add(uint16_t iface_id, const struct l3_addr *addr, const struct ethaddr *mac) {
+	struct gr_neigh_add_req req = {
+		.exist_ok = true,
+		.neigh = {
+			.iface_id = iface_id,
+			.flags = GR_NEIGH_F_EXTERN,
+			.af = addr->af,
+			.ipv6 = addr->ipv6, // ipv6 encompasses ipv4
+		},
+	};
+
+	memcpy(&req.neigh.mac, mac, sizeof(req.neigh.mac));
+	gr_log_debug("iface=%u %pEA", iface_id, mac);
+	grout_client_send_recv(GR_NEIGH_ADD, sizeof(req), &req, NULL);
+}
+
+static void grout_neigh_del(uint16_t iface_id, const struct l3_addr *addr) {
+	struct gr_neigh_del_req req = {
+		.missing_ok = true,
+		.iface_id = iface_id,
+		.af = addr->af,
+		.ipv6 = addr->ipv6, // ipv6 encompasses ipv4
+	};
+
+	gr_log_debug("iface=%u", iface_id);
+	grout_client_send_recv(GR_NEIGH_DEL, sizeof(req), &req, NULL);
+}
+
 static enum zebra_dplane_result
 grout_add_nexthop(uint32_t nh_id, gr_nh_origin_t origin, const struct nexthop *nh) {
 	enum zebra_dplane_result ret = ZEBRA_DPLANE_REQUEST_FAILURE;
 	struct gr_nexthop_info_srv6_local *sr6_local;
+	uint16_t vxlan_iface_id = GR_IFACE_ID_UNDEF;
+	const struct ethaddr *rmac = NULL;
 	struct gr_nexthop_info_srv6 *sr6;
 	struct gr_nh_add_req *req = NULL;
 	struct gr_nexthop_info_l3 *l3;
-	const struct ethaddr *rmac;
 	size_t len = sizeof(*req);
-	uint16_t vxlan_iface_id;
+	struct l3_addr gate = {};
 	struct ipaddr vtep;
 	gr_nh_type_t type;
 
@@ -742,8 +772,6 @@ grout_add_nexthop(uint32_t nh_id, gr_nh_origin_t origin, const struct nexthop *n
 		case NEXTHOP_TYPE_IPV4_IFINDEX:
 		case NEXTHOP_TYPE_IPV6:
 		case NEXTHOP_TYPE_IPV6_IFINDEX: {
-			struct l3_addr gate;
-
 			l3 = (struct gr_nexthop_info_l3 *)req->nh.info;
 
 			if (nh->type == NEXTHOP_TYPE_IPV4
@@ -768,8 +796,6 @@ grout_add_nexthop(uint32_t nh_id, gr_nh_origin_t origin, const struct nexthop *n
 			// Apply cached RMAC from EVPN NEIGH install if available.
 			rmac = l3vni_rmac_get(req->nh.vrf_id, &vtep);
 			if (rmac != NULL) {
-				memcpy(&l3->mac, rmac, sizeof(l3->mac));
-				l3->flags |= GR_NH_F_REMOTE;
 				// Only redirect to VXLAN for remote nexthops
 				if (vxlan_iface_id != GR_IFACE_ID_UNDEF)
 					req->nh.iface_id = vxlan_iface_id;
@@ -883,6 +909,11 @@ grout_add_nexthop(uint32_t nh_id, gr_nh_origin_t origin, const struct nexthop *n
 
 	if (grout_client_send_recv(GR_NH_ADD, len, req, NULL) < 0)
 		goto out;
+
+	// The RMAC may have been received before the nexthop was moved to the
+	// VXLAN interface, or before that interface was known.
+	if (rmac != NULL && vxlan_iface_id != GR_IFACE_ID_UNDEF)
+		grout_neigh_add(vxlan_iface_id, &gate, rmac);
 
 	ret = ZEBRA_DPLANE_REQUEST_SUCCESS;
 out:
@@ -1177,94 +1208,13 @@ enum zebra_dplane_result grout_macfdb_update_ctx(struct zebra_dplane_ctx *ctx) {
 	return ret == 0 ? ZEBRA_DPLANE_REQUEST_SUCCESS : ZEBRA_DPLANE_REQUEST_FAILURE;
 }
 
-static void neigh_install_nexthop(struct zebra_dplane_ctx *ctx, const struct ipaddr *addr) {
-	uint16_t iface_id = ifindex_frr_to_grout(dplane_ctx_get_ifindex(ctx));
-	const struct ethaddr *mac = dplane_ctx_neigh_get_mac(ctx);
-	struct gr_nexthop_info_l3 *l3;
-	struct gr_nh_add_req *req;
-	size_t len;
-
-	if (iface_id == GR_IFACE_ID_UNDEF)
-		return;
-
-	len = sizeof(*req) + sizeof(*l3);
-	req = calloc(1, len);
-	if (req == NULL) {
-		gr_log_err("calloc: %s", strerror(errno));
-		return;
-	}
-
-	req->exist_ok = true;
-	req->nh.type = GR_NH_T_L3;
-	req->nh.origin = zebra2origin(dplane_ctx_get_type(ctx));
-	req->nh.iface_id = iface_id;
-	l3 = (struct gr_nexthop_info_l3 *)req->nh.info;
-	l3->flags = GR_NH_F_REMOTE | GR_NH_F_NEIGH;
-
-	switch (addr->ipa_type) {
-	case IPADDR_V4:
-		l3->af = GR_AF_IP4;
-		memcpy(&l3->ipv4, &addr->ipaddr_v4, sizeof(l3->ipv4));
-		break;
-	case IPADDR_V6:
-		l3->af = GR_AF_IP6;
-		memcpy(&l3->ipv6, &addr->ipaddr_v6, sizeof(l3->ipv6));
-		break;
-	default:
-		free(req);
-		return;
-	}
-	memcpy(&l3->mac, mac, sizeof(l3->mac));
-
-	gr_log_debug("install remote nh iface=%u %pIA %pEA", iface_id, addr, mac);
-	grout_client_send_recv(GR_NH_ADD, len, req, NULL);
-	free(req);
-}
-
-static void neigh_delete_nexthop(struct zebra_dplane_ctx *ctx, const struct ipaddr *addr) {
-	uint16_t iface_id = ifindex_frr_to_grout(dplane_ctx_get_ifindex(ctx));
-	struct gr_nexthop_info_l3 *l3;
-	struct gr_nh_del_req *req;
-	size_t len;
-
-	if (iface_id == GR_IFACE_ID_UNDEF)
-		return;
-
-	len = sizeof(*req) + sizeof(*l3);
-	req = calloc(1, len);
-	if (req == NULL) {
-		gr_log_err("calloc: %s", strerror(errno));
-		return;
-	}
-
-	req->missing_ok = true;
-	req->nh.type = GR_NH_T_L3;
-	req->nh.iface_id = iface_id;
-	l3 = (struct gr_nexthop_info_l3 *)req->nh.info;
-
-	switch (addr->ipa_type) {
-	case IPADDR_V4:
-		l3->af = GR_AF_IP4;
-		memcpy(&l3->ipv4, &addr->ipaddr_v4, sizeof(l3->ipv4));
-		break;
-	case IPADDR_V6:
-		l3->af = GR_AF_IP6;
-		memcpy(&l3->ipv6, &addr->ipaddr_v6, sizeof(l3->ipv6));
-		break;
-	default:
-		free(req);
-		return;
-	}
-
-	gr_log_debug("delete remote nh iface=%u %pIA", iface_id, addr);
-	grout_client_send_recv(GR_NH_DEL, len, req, NULL);
-	free(req);
-}
-
 enum zebra_dplane_result grout_neigh_update_ctx(struct zebra_dplane_ctx *ctx) {
+	uint16_t iface_id = ifindex_frr_to_grout(dplane_ctx_get_ifindex(ctx));
 	const struct ipaddr *addr = dplane_ctx_neigh_get_ipaddr(ctx);
 	bool add = dplane_ctx_get_op(ctx) != DPLANE_OP_NEIGH_DELETE;
 	uint16_t vrf_id = vrf_frr_to_grout(dplane_ctx_get_vrf(ctx));
+	const struct ethaddr *mac = dplane_ctx_neigh_get_mac(ctx);
+	struct l3_addr l3_addr = {};
 
 #if CURRENT_FRR_VERSION < MAKE_FRRVERSION(10, 6, 0)
 	if (addr->ipa_type != IPADDR_V4) {
@@ -1273,21 +1223,28 @@ enum zebra_dplane_result grout_neigh_update_ctx(struct zebra_dplane_ctx *ctx) {
 	}
 #endif
 
-	// Cache the RMAC for later use by grout_add_nexthop. We cannot
-	// create a separate nexthop here because grout's L3 nexthop hash
-	// keys on (vrf, addr) without iface_id, so it would collide with
-	// the route nexthop that FRR installs right after.
-	if (add) {
-		const struct ethaddr *mac = dplane_ctx_neigh_get_mac(ctx);
-		gr_log_debug("cache rmac vrf=%u %pIA %pEA", vrf_id, addr, mac);
-		l3vni_rmac_set(vrf_id, addr, mac);
-		// Install a remote nexthop for ARP/ND suppression.
-		neigh_install_nexthop(ctx, addr);
-	} else {
-		gr_log_debug("uncache rmac vrf=%u %pIA", vrf_id, addr);
-		l3vni_rmac_del(vrf_id, addr);
-		neigh_delete_nexthop(ctx, addr);
+	if (iface_id == vrf_id) {
+		// This is the MAC address of a remote router. Zebra installs it on the
+		// SVI of the L3VNI, which is the VRF interface. Grout sends packets
+		// directly to the VXLAN interface. If it is not known yet,
+		// grout_add_nexthop() adds the neighbor from the cache.
+		if (add) {
+			gr_log_debug("cache rmac vrf=%u %pIA %pEA", vrf_id, addr, mac);
+			l3vni_rmac_set(vrf_id, addr, mac);
+		} else {
+			gr_log_debug("uncache rmac vrf=%u %pIA", vrf_id, addr);
+			l3vni_rmac_del(vrf_id, addr);
+		}
+		iface_id = l3vni_get_vxlan(vrf_id);
 	}
+	if (iface_id == GR_IFACE_ID_UNDEF)
+		return ZEBRA_DPLANE_REQUEST_SUCCESS;
+
+	ipaddr_to_l3_addr(&l3_addr, addr);
+	if (add)
+		grout_neigh_add(iface_id, &l3_addr, mac);
+	else
+		grout_neigh_del(iface_id, &l3_addr);
 
 	return ZEBRA_DPLANE_REQUEST_SUCCESS;
 }
