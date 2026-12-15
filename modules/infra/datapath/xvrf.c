@@ -27,10 +27,13 @@ static int trace_vrf_format(char *buf, size_t len, const void *data, size_t /*da
 static uint16_t
 xvrf_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct eth_input_mbuf_data *eth_data;
+	struct rte_node_deferred def;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 
 	IFACE_STATS_VARS(rx, self);
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -53,8 +56,9 @@ xvrf_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16
 			t->vrf_id = eth_data->iface->vrf_id;
 		}
 
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	IFACE_STATS_FLUSH(rx, self);
 

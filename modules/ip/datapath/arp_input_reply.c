@@ -21,10 +21,13 @@ static uint16_t arp_input_reply_process(
 	void **objs,
 	uint16_t nb_objs
 ) {
+	struct rte_node_deferred def;
 	const struct iface *iface;
 	struct rte_arp_hdr *arp;
 	struct nexthop *remote;
 	struct rte_mbuf *mbuf;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -39,11 +42,12 @@ static uint16_t arp_input_reply_process(
 		remote = nh4_lookup(iface->vrf_id, arp->arp_data.arp_sip);
 		if (remote != NULL || (iface->flags & GR_IFACE_F_NEIGH_SNOOP)) {
 			control_output_set_cb(mbuf, arp_probe_input_cb, 0);
-			rte_node_enqueue_x1(graph, node, CONTROL, mbuf);
+			rte_node_deferred_enqueue(graph, node, &def, CONTROL, i);
 		} else {
-			rte_node_enqueue_x1(graph, node, DROP, mbuf);
+			rte_node_deferred_enqueue(graph, node, &def, DROP, i);
 		}
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

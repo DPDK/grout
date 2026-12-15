@@ -33,11 +33,14 @@ static uint16_t ip6_input_local_process(
 	uint16_t nb_objs
 ) {
 	struct ip6_local_mbuf_data *d;
+	struct rte_node_deferred def;
 	const struct iface *iface;
 	struct rte_ipv6_hdr *ip;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 	uint16_t i;
+
+	rte_node_deferred_init(&def);
 
 	for (i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -107,8 +110,9 @@ static uint16_t ip6_input_local_process(
 		}
 
 next:
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -193,7 +197,7 @@ static void ip6_local_payload_len_beyond_mbuf(void **) {
 	fake_mbuf_init(&fm);
 	fm.ipv6_hdr.payload_len = rte_cpu_to_be_16(TEST_PAYLOAD_LEN + 1);
 
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
 	ip6_input_local_process(NULL, NULL, &obj, 1);
 }
 
@@ -212,7 +216,7 @@ static void ip6_local_ext_beyond_payload_len(void **) {
 	fm.payload[0] = TEST_PROTO;
 	fm.payload[1] = 0;
 
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
 	ip6_input_local_process(NULL, NULL, &obj, 1);
 }
 
@@ -227,7 +231,7 @@ static void ip6_local_payload_len_beyond_first_segment(void **) {
 	fm.mbuf.pkt_len = sizeof(fm.ipv6_hdr) + TEST_PAYLOAD_LEN;
 	fm.mbuf.nb_segs = 2;
 
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
 	ip6_input_local_process(NULL, NULL, &obj, 1);
 }
 
@@ -239,7 +243,7 @@ static void ip6_local_payload_len_below_mbuf(void **) {
 	fake_mbuf_init(&fm);
 	fm.mbuf.data_len = fm.mbuf.pkt_len = sizeof(fm.ipv6_hdr) + sizeof(fm.payload);
 
-	expect_uint_value(rte_node_enqueue_x1, next, TEST_EDGE);
+	expect_uint_value(rte_node_deferred_enqueue, next, TEST_EDGE);
 	ip6_input_local_process(NULL, NULL, &obj, 1);
 
 	assert_int_equal(ip6_local_mbuf_data(&fm.mbuf)->len, TEST_PAYLOAD_LEN);
@@ -251,7 +255,7 @@ static void ip6_local_valid_length(void **) {
 
 	fake_mbuf_init(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, TEST_EDGE);
+	expect_uint_value(rte_node_deferred_enqueue, next, TEST_EDGE);
 	ip6_input_local_process(NULL, NULL, &obj, 1);
 
 	assert_int_equal(ip6_local_mbuf_data(&fm.mbuf)->len, TEST_PAYLOAD_LEN);
@@ -266,7 +270,7 @@ static void ip6_local_sets_packet_type(void **) {
 	fake_mbuf_init(&fm);
 	assert_int_not_equal(fm.mbuf.packet_type, RTE_PTYPE_L3_IPV6);
 
-	expect_uint_value(rte_node_enqueue_x1, next, TEST_EDGE);
+	expect_uint_value(rte_node_deferred_enqueue, next, TEST_EDGE);
 	ip6_input_local_process(NULL, NULL, &obj, 1);
 
 	assert_int_equal(fm.mbuf.packet_type, RTE_PTYPE_L3_IPV6);

@@ -72,6 +72,7 @@ static uint16_t arp_output_request_process(
 	const struct nexthop_info_l3 *local_l3, *l3;
 	struct eth_output_mbuf_data *eth_data;
 	const struct nexthop *local, *nh;
+	struct rte_node_deferred def;
 	struct rte_arp_hdr *arp;
 	struct rte_mbuf *mbuf;
 	struct iface *iface;
@@ -80,6 +81,8 @@ static uint16_t arp_output_request_process(
 	bool is_garp;
 
 	sent = 0;
+
+	rte_node_deferred_init(&def);
 
 	for (unsigned i = 0; i < n_objs; i++) {
 		mbuf = objs[i];
@@ -151,8 +154,9 @@ static uint16_t arp_output_request_process(
 		edge = OUTPUT;
 		sent++;
 next:
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return sent;
 }

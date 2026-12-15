@@ -39,6 +39,7 @@ ip6_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 	struct icmp6_err_pkt_too_big *tb;
 	const struct nexthop_info_l3 *l3;
 	struct ip6_local_mbuf_data *d;
+	struct rte_node_deferred def;
 	const struct iface *iface;
 	const struct nexthop *nh;
 	struct rte_ipv6_hdr *ip;
@@ -46,6 +47,8 @@ ip6_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 	struct icmp6 *icmp6;
 	rte_edge_t edge;
 	uint16_t mtu;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -131,8 +134,9 @@ ip6_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 		d->iface = iface;
 		edge = ICMP_OUTPUT;
 next:
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

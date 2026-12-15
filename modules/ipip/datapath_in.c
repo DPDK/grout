@@ -29,6 +29,7 @@ ipip_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 	struct eth_input_mbuf_data *eth_data;
 	struct ip_local_mbuf_data *ip_data;
 	ip4_addr_t last_src, last_dst;
+	struct rte_node_deferred def;
 	struct rte_mbuf *mbuf;
 	uint16_t last_vrf_id;
 	struct iface *ipip;
@@ -40,6 +41,8 @@ ipip_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 	last_src = 0;
 	last_dst = 0;
 	last_vrf_id = GR_VRF_ID_UNDEF;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -75,8 +78,9 @@ next:
 			struct trace_ipip_data *t = gr_mbuf_trace_add(mbuf, node, sizeof(*t));
 			t->iface_id = ipip ? ipip->id : 0;
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	IFACE_STATS_FLUSH(rx, self);
 

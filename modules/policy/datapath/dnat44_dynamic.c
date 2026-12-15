@@ -25,6 +25,7 @@ static uint16_t dnat44_dynamic_process(
 	uint16_t nb_objs
 ) {
 	const struct nexthop_info_l3 *l3;
+	struct rte_node_deferred def;
 	struct conn_mbuf_data *c;
 	struct rte_ipv4_hdr *ip;
 	struct l3_mbuf_data *o;
@@ -32,6 +33,8 @@ static uint16_t dnat44_dynamic_process(
 	struct nat44 *nat;
 	rte_edge_t edge;
 	uint16_t i;
+
+	rte_node_deferred_init(&def);
 
 	for (i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -109,8 +112,9 @@ static uint16_t dnat44_dynamic_process(
 			struct rte_ipv4_hdr *t = gr_mbuf_trace_add(m, node, sizeof(*t));
 			*t = *ip;
 		}
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

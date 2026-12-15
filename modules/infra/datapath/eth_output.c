@@ -28,6 +28,7 @@ static uint16_t
 eth_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	struct eth_output_mbuf_data *priv;
 	struct rte_ether_addr src_mac;
+	struct rte_node_deferred def;
 	struct rte_ether_hdr *eth;
 	uint16_t last_iface_id;
 	struct rte_mbuf *mbuf;
@@ -35,6 +36,8 @@ eth_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 	rte_edge_t edge;
 
 	last_iface_id = GR_IFACE_ID_UNDEF;
+
+	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -70,8 +73,9 @@ next:
 		vtep = priv->vtep;
 		iface_mbuf_data(mbuf)->vlan_id = 0;
 		iface_mbuf_data(mbuf)->vtep = vtep;
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }

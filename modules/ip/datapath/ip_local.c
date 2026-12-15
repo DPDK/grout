@@ -31,10 +31,13 @@ static uint16_t ip_input_local_process(
 	void **objs,
 	uint16_t nb_objs
 ) {
+	struct rte_node_deferred def;
 	struct rte_ipv4_hdr *ip;
 	struct rte_mbuf *mbuf;
 	rte_edge_t edge;
 	uint16_t i;
+
+	rte_node_deferred_init(&def);
 
 	for (i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -67,8 +70,9 @@ static uint16_t ip_input_local_process(
 				rte_pktmbuf_adj(mbuf, hdr_len);
 			}
 		}
-		rte_node_enqueue_x1(graph, node, edge, mbuf);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	return nb_objs;
 }
@@ -155,7 +159,7 @@ static void ip_local_total_length_below_ihl(void **) {
 	fm.ipv4_hdr.ihl = 10; // 40 bytes of header
 	fm.ipv4_hdr.total_length = rte_cpu_to_be_16(sizeof(fm.ipv4_hdr));
 
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 }
 
@@ -167,7 +171,7 @@ static void ip_local_total_length_beyond_mbuf(void **) {
 	fake_mbuf_init(&fm);
 	fm.ipv4_hdr.total_length = rte_cpu_to_be_16(fm.mbuf.pkt_len + 1);
 
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 }
 
@@ -182,7 +186,7 @@ static void ip_local_total_length_beyond_first_segment(void **) {
 	fm.mbuf.pkt_len = sizeof(fm.ipv4_hdr) + TEST_PAYLOAD_LEN;
 	fm.mbuf.nb_segs = 2;
 
-	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
+	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 }
 
@@ -195,7 +199,7 @@ static void ip_local_total_length_below_mbuf(void **) {
 	fake_mbuf_init(&fm);
 	fm.mbuf.data_len = fm.mbuf.pkt_len = 60;
 
-	expect_uint_value(rte_node_enqueue_x1, next, TEST_EDGE);
+	expect_uint_value(rte_node_deferred_enqueue, next, TEST_EDGE);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 
 	assert_int_equal(ip_local_mbuf_data(&fm.mbuf)->len, TEST_PAYLOAD_LEN);
@@ -207,7 +211,7 @@ static void ip_local_valid_length(void **) {
 
 	fake_mbuf_init(&fm);
 
-	expect_uint_value(rte_node_enqueue_x1, next, TEST_EDGE);
+	expect_uint_value(rte_node_deferred_enqueue, next, TEST_EDGE);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 
 	assert_int_equal(ip_local_mbuf_data(&fm.mbuf)->len, TEST_PAYLOAD_LEN);
@@ -219,17 +223,17 @@ static void ip_local_fragment(void **) {
 
 	fake_mbuf_init(&fm);
 	fm.ipv4_hdr.fragment_offset = RTE_BE16(RTE_IPV4_HDR_MF_FLAG);
-	expect_uint_value(rte_node_enqueue_x1, next, REASSEMBLE);
+	expect_uint_value(rte_node_deferred_enqueue, next, REASSEMBLE);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 
 	fake_mbuf_init(&fm);
 	fm.ipv4_hdr.fragment_offset = RTE_BE16(TEST_PAYLOAD_LEN / RTE_IPV4_HDR_OFFSET_UNITS);
-	expect_uint_value(rte_node_enqueue_x1, next, REASSEMBLE);
+	expect_uint_value(rte_node_deferred_enqueue, next, REASSEMBLE);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 
 	fake_mbuf_init(&fm);
 	fm.ipv4_hdr.fragment_offset = RTE_BE16(RTE_IPV4_HDR_DF_FLAG);
-	expect_uint_value(rte_node_enqueue_x1, next, TEST_EDGE);
+	expect_uint_value(rte_node_deferred_enqueue, next, TEST_EDGE);
 	ip_input_local_process(NULL, NULL, &obj, 1);
 }
 

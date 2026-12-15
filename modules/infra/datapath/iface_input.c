@@ -54,6 +54,7 @@ iface_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	uint16_t last_iface_id, last_vlan_id;
 	const struct iface *parent_iface;
 	const struct iface *vlan_iface;
+	struct rte_node_deferred def;
 	struct iface_mbuf_data *d;
 	struct rte_mbuf *m;
 	uint16_t vlan_id;
@@ -65,6 +66,8 @@ iface_input_process(struct rte_graph *graph, struct rte_node *node, void **objs,
 	last_iface_id = GR_IFACE_ID_UNDEF;
 	last_vlan_id = UINT16_MAX;
 	vlan_iface = NULL;
+
+	rte_node_deferred_init(&def);
 
 	for (unsigned i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -106,8 +109,9 @@ next:
 			t->mode = d->iface->mode;
 			t->vlan_id = vlan_id;
 		}
-		rte_node_enqueue_x1(graph, node, edge, m);
+		rte_node_deferred_enqueue(graph, node, &def, edge, i);
 	}
+	rte_node_deferred_flush(graph, node, &def);
 
 	IFACE_STATS_FLUSH(rx, self);
 	IFACE_STATS_FLUSH(rx, parent);
