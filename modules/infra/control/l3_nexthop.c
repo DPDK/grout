@@ -15,6 +15,7 @@
 #include <gr_assert.h>
 
 #include <rte_hash.h>
+#include <rte_hash_crc.h>
 
 #include <stdint.h>
 
@@ -602,16 +603,27 @@ static struct nexthop_type_ops l3_nh_ops = {
 	.to_api = l3_to_api,
 };
 
+// Compute the time at which a reachable neighbor becomes stale.
+//
+// Multiply the lifetime by a random factor between 0.5 and 1.5 to avoid probing
+// all neighbors at the same time (RFC 4861, section 6.3.2). The factor changes
+// after every reply but it must be the same when called again in between.
+static gr_clock_ns_t l3_stale_deadline(const struct nexthop *nh) {
+	gr_clock_ns_t lifetime = nh_conf.lifetime_reachable_sec * GR_NS_PER_S;
+	const struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+	uint32_t rand = rte_hash_crc_8byte(l3->last_reply, (uintptr_t)nh);
+
+	return l3->last_reply + lifetime / 2 + (lifetime / 1024) * (rand % 1024);
+}
+
 static bool l3_age(struct nexthop *nh) {
 	const struct iface *vrf = iface_from_id(nh->vrf_id);
 	struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
 	const struct nexthop_af_ops *ops;
 	gr_clock_ns_t now = clock_ns();
 	unsigned probes, max_probes;
-	time_t reply_age;
 
 	ops = af_ops[l3->af];
-	reply_age = (now - l3->last_reply) / GR_NS_PER_S;
 	max_probes = nh_conf.max_ucast_probes + nh_conf.max_bcast_probes;
 	probes = l3->ucast_probes + l3->bcast_probes;
 
@@ -661,9 +673,8 @@ static bool l3_age(struct nexthop *nh) {
 		}
 		break;
 	case GR_NH_S_REACHABLE:
-		if (reply_age > nh_conf.lifetime_reachable_sec) {
+		if (now >= l3_stale_deadline(nh))
 			l3->state = GR_NH_S_STALE;
-		}
 		break;
 	case GR_NH_S_FAILED:
 		return (now - l3->failed_since) / GR_NS_PER_S > nh_conf.lifetime_unreachable_sec;
@@ -675,7 +686,6 @@ static bool l3_age(struct nexthop *nh) {
 // Returns 0 if the nexthop does not need to be checked again.
 static gr_clock_ns_t l3_ageing_deadline(const struct nexthop *nh) {
 	const struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
-	gr_clock_ns_t deadline, lifetime;
 
 	switch (l3->state) {
 	case GR_NH_S_NEW:
@@ -685,20 +695,15 @@ static gr_clock_ns_t l3_ageing_deadline(const struct nexthop *nh) {
 		// Send one probe per second.
 		return clock_ns() + GR_NS_PER_S;
 	case GR_NH_S_REACHABLE:
-		lifetime = nh_conf.lifetime_reachable_sec;
-		deadline = l3->last_reply;
-		break;
+		return l3_stale_deadline(nh);
 	case GR_NH_S_FAILED:
-		lifetime = nh_conf.lifetime_unreachable_sec;
-		deadline = l3->failed_since;
-		break;
-	default:
-		return 0;
+		// l3_age() compares whole seconds. Fire at the first second where the
+		// age is greater than the lifetime.
+		return l3->failed_since + GR_NS_PER_S
+			+ nh_conf.lifetime_unreachable_sec * GR_NS_PER_S;
 	}
 
-	// l3_age() compares whole seconds: (now - deadline) / GR_NS_PER_S > lifetime.
-	// Fire at the first second where this condition becomes true.
-	return deadline + (lifetime + 1) * GR_NS_PER_S;
+	return 0;
 }
 
 static void l3_ageing_cb(evutil_socket_t, short /*what*/, void *priv) {
@@ -755,8 +760,9 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 	}
 
 	if (!force && l3->ageing_state == l3->state) {
-		// Within a state, the deadline never moves earlier: the pending
-		// timer fires first and computes the next one when it does.
+		// The pending timer computes the next deadline when it fires. A
+		// reply may have moved it earlier because of the random factor, but
+		// the timer cannot fire later than the maximum lifetime.
 		return;
 	}
 

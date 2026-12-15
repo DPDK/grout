@@ -594,13 +594,14 @@ static int ctx_init(struct ec_node *root) {
 			ec_node_uint("MAX", 1, UINT32_MAX, 10)
 		),
 		with_help(
-			"Reachable next hop lifetime in seconds after last probe reply received "
-			"before it is marked as STALE.",
+			"Average reachable next hop lifetime in seconds after last probe reply "
+			"received before it is marked as STALE. The actual value is random, "
+			"between 0.5 and 1.5 times the average.",
 			ec_node_uint("LIFE", 1, UINT32_MAX, 10)
 		),
 		with_help(
-			"Duration in seconds after last unreplied probe was sent before it is "
-			"destroyed.",
+			"Duration in seconds before an unreachable neighbor is forgotten, if "
+			"there is no traffic for it.",
 			ec_node_uint("UNREACH", 1, UINT32_MAX, 10)
 		),
 		with_help(

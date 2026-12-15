@@ -267,7 +267,8 @@ static inline const char *gr_nh_origin_name(gr_nh_origin_t origin) {
 struct gr_nexthop_config {
 	// Maximum number of nexthops for all address families (default: 128K).
 	uint32_t max_count;
-	// Reachable next hop lifetime after last probe reply received (default: 20 min).
+	// Average reachable next hop lifetime after last probe reply received (default:
+	// 1 min). The actual value is random, between 0.5 and 1.5 times the average.
 	uint32_t lifetime_reachable_sec;
 	// Unreachable next hop lifetime after last unreplied probe was sent (default: 1 min).
 	uint32_t lifetime_unreachable_sec;
