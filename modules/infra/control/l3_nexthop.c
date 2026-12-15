@@ -249,11 +249,13 @@ static bool l3_equal(const struct nexthop *a, const struct nexthop *b) {
 	return false;
 }
 
-static int l3_import_info(struct nexthop *nh, const void *info) {
+static int
+l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const void *info) {
 	struct nexthop_info_l3 priv = *nexthop_info_l3(nh);
 	const struct gr_nexthop_info_l3 *pub = info;
 	struct nexthop_key old_key, key;
 	bool has_old_addr, has_new_addr;
+	bool moved = false;
 	int ret;
 
 	priv.flags = pub->flags;
@@ -278,14 +280,8 @@ static int l3_import_info(struct nexthop *nh, const void *info) {
 		return errno_set(ENOPROTOOPT);
 	}
 
-	if (!rte_is_zero_ether_addr(&pub->mac)) {
-		if (pub->af == GR_AF_UNSPEC)
-			return errno_set(EINVAL);
-
-		priv.mac = pub->mac;
-		priv.state = GR_NH_S_REACHABLE;
-		priv.last_reply = clock_ns();
-	}
+	if (!rte_is_zero_ether_addr(&pub->mac) && pub->af == GR_AF_UNSPEC)
+		return errno_set(EINVAL);
 
 	// Check that the new address isn't already in use by a different nexthop
 	has_new_addr = pub->ipv4 != 0 || !rte_ipv6_addr_is_unspec(&pub->ipv6);
@@ -297,8 +293,29 @@ static int l3_import_info(struct nexthop *nh, const void *info) {
 	}
 
 	has_old_addr = priv.ipv4 != 0 || !rte_ipv6_addr_is_unspec(&priv.ipv6);
-	if (has_old_addr)
-		set_nexthop_key(&old_key, priv.af, nh->vrf_id, nh->iface_id, &priv.addr);
+	if (has_old_addr) {
+		set_nexthop_key(
+			&old_key, priv.af, old_base->vrf_id, old_base->iface_id, &priv.addr
+		);
+		moved = old_base->iface_id != nh->iface_id || !has_new_addr
+			|| memcmp(&old_key, &key, sizeof(old_key)) != 0;
+	}
+
+	if (moved) {
+		// What is known about the previous neighbor does not apply to the new one.
+		memset(&priv.mac, 0, sizeof(priv.mac));
+		priv.state = GR_NH_S_NEW;
+		priv.last_reply = 0;
+		priv.last_request = 0;
+		priv.ucast_probes = 0;
+		priv.bcast_probes = 0;
+	}
+
+	if (!rte_is_zero_ether_addr(&pub->mac)) {
+		priv.mac = pub->mac;
+		priv.state = GR_NH_S_REACHABLE;
+		priv.last_reply = clock_ns();
+	}
 
 	// Copy new fields in the private info section.
 	priv.ipv6 = pub->ipv6; // ipv6 encompasses ipv4
@@ -316,6 +333,10 @@ static int l3_import_info(struct nexthop *nh, const void *info) {
 		rte_hash_del_key(l3_hash, &old_key);
 
 	*nexthop_info_l3(nh) = priv;
+
+	// The held packets were waiting for the previous neighbor.
+	if (moved)
+		nexthop_l3_hold_queue_flush(nh);
 
 	// Dynamically learned nexthops are the only ones that age out.
 	nexthop_l3_ageing_update(nh);

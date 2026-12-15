@@ -31,7 +31,11 @@ static bool srv6_output_nh_equal(const struct nexthop *a, const struct nexthop *
 	return true;
 }
 
-static int srv6_output_nh_import_info(struct nexthop *nh, const void *info) {
+static int srv6_output_nh_import_info(
+	struct nexthop *nh,
+	const struct gr_nexthop_base * /*old_base*/,
+	const void *info
+) {
 	struct nexthop_info_srv6_output *priv = nexthop_info_srv6_output(nh);
 	const struct gr_nexthop_info_srv6 *pub = info;
 	struct rte_ipv6_addr *seglist, *tmp;

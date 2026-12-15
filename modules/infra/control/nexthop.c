@@ -390,7 +390,7 @@ int nexthop_update(struct nexthop *nh, const struct gr_nexthop_base *base, const
 
 	// Import type-specific info using callback
 	if (ops != NULL && ops->import_info != NULL) {
-		if ((ret = ops->import_info(nh, info)) < 0)
+		if ((ret = ops->import_info(nh, &backup, info)) < 0)
 			goto err;
 	}
 

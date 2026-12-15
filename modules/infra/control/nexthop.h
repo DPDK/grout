@@ -260,8 +260,13 @@ struct nexthop_type_ops {
 	void (*remove_referrers)(struct nexthop *);
 	void (*free)(struct nexthop *);
 	bool (*equal)(const struct nexthop *, const struct nexthop *);
-	// Copy public info structure to internal info structure.
-	int (*import_info)(struct nexthop *, const void *public_info);
+	// Copy public info structure to internal info structure. The base fields of
+	// the nexthop are already updated, old_base holds their previous values.
+	int (*import_info)(
+		struct nexthop *,
+		const struct gr_nexthop_base *old_base,
+		const void *public_info
+	);
 	// Convert a nexthop to its public representation in the API (including the base fields).
 	struct gr_nexthop *(*to_api)(const struct nexthop *, size_t *len);
 };

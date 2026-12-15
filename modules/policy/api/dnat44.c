@@ -59,7 +59,11 @@ static void dnat44_remove_referrers(struct nexthop *nh) {
 	nexthop_iter(remove_arp_ref_cb, nh);
 }
 
-static int dnat44_nh_import_info(struct nexthop *nh, const void *info) {
+static int dnat44_nh_import_info(
+	struct nexthop *nh,
+	const struct gr_nexthop_base * /*old_base*/,
+	const void *info
+) {
 	struct nexthop_info_dnat *priv = nexthop_info_dnat(nh);
 	const struct gr_nexthop_info_dnat *pub = info;
 	ip4_addr_t old_replace = priv->replace;
