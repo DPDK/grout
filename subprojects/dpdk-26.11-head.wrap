@@ -10,6 +10,8 @@ diff_files =
 	dpdk/hash-do-not-wait-for-readers-when-replacing-data.patch,
 	dpdk/hash-do-not-wait-for-readers-with-the-writer-lock-he.patch,
 	dpdk/hash-fix-double-free-on-delete-with-RCU.patch,
+	dpdk/graph-enqueue-runs-of-objects-in-bulk-to-next-nodes.patch,
+	dpdk/graph-add-deferred-enqueue-API-for-batch-processing.patch,
 	dpdk/fib-expose-tbl8-usage-statistics.patch
 
 [provide]
