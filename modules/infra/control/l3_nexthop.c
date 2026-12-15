@@ -638,7 +638,16 @@ static bool l3_age(struct nexthop *nh) {
 			nexthop_l3_hold_queue_flush(nh);
 			nexthop_l3_neigh_notify(nh);
 		} else {
-			if (ops->solicit(nh) < 0)
+			uint8_t ucast_probes = l3->ucast_probes;
+			uint8_t bcast_probes = l3->bcast_probes;
+
+			if (ops->solicit(nh) < 0) {
+				if (errno == ENOBUFS || errno == ENOMEM) {
+					// The neighbor is not to blame for a probe that
+					// was never sent. Try again in one second.
+					l3->ucast_probes = ucast_probes;
+					l3->bcast_probes = bcast_probes;
+				}
 				LOG_RATELIMIT(
 					ERR,
 					solicit_failed,
@@ -648,6 +657,7 @@ static bool l3_age(struct nexthop *nh) {
 					vrf ? vrf->name : "?",
 					strerror(errno)
 				);
+			}
 		}
 		break;
 	case GR_NH_S_REACHABLE:
