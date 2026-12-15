@@ -79,7 +79,7 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	// model bypass). Control plane only.
 	vec uint16_t *exposed_iface_ids;
 
-	// Ageing timer. Only allocated for dynamically learned nexthops.
+	// Ageing timer. Only allocated for dynamically learned neighbors.
 	struct event *ageing_ev;
 });
 
@@ -89,12 +89,12 @@ static inline bool nexthop_l3_is_resolved(const struct nexthop_info_l3 *l3) {
 	return l3->state == GR_NH_S_REACHABLE || l3->state == GR_NH_S_STALE;
 }
 
-// Arm, rearm or stop the ageing timer of an L3 nexthop according to its
-// origin and current state. The timer is only rearmed when the nexthop state
+// Arm, rearm or stop the ageing timer of an L3 nexthop according to the
+// owner and current state of its neighbor. The timer is only rearmed when the nexthop state
 // changes; otherwise the pending timer reschedules it when it fires.
 void nexthop_l3_ageing_update(struct nexthop *);
 
-// Recompute the ageing timers of all learned L3 nexthops.
+// Recompute the ageing timers of all learned neighbors.
 void nexthop_l3_ageing_rearm_all(void);
 
 // Set the MAC address and the owner of a neighbor and mark it as reachable.

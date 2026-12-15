@@ -560,7 +560,7 @@ l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const
 	if (moved)
 		nexthop_l3_hold_queue_flush(nh);
 
-	// Dynamically learned nexthops are the only ones that age out.
+	// Dynamically learned neighbors are the only ones that age out.
 	nexthop_l3_ageing_update(nh);
 
 	return 0;
@@ -661,7 +661,7 @@ static bool l3_age(struct nexthop *nh) {
 	return false;
 }
 
-// Compute the absolute deadline of the next ageing check of a learned nexthop.
+// Compute the absolute deadline of the next ageing check of a learned neighbor.
 // Returns 0 if the nexthop does not need to be checked again.
 static gr_clock_ns_t l3_ageing_deadline(const struct nexthop *nh) {
 	const struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
@@ -698,6 +698,12 @@ static void l3_ageing_cb(evutil_socket_t, short /*what*/, void *priv) {
 	l3->ageing_state = GR_NH_S_NEW;
 
 	if (l3_age(nh)) {
+		if (nh->origin != GR_NH_ORIGIN_LEARN) {
+			// Only the neighbor is gone. It will be resolved again when
+			// there is traffic for this nexthop.
+			nexthop_l3_neigh_del(nh);
+			return;
+		}
 		if (!l3->expired) {
 			const struct nexthop_af_ops *ops = nexthop_af_ops_from_nh(nh);
 			ops->cleanup_learned(nh);
@@ -719,7 +725,7 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 	gr_clock_ns_t deadline, delay, now;
 	struct timeval tv;
 
-	if (nh->origin != GR_NH_ORIGIN_LEARN || !(l3->neigh_flags & GR_NEIGH_F_LEARN)) {
+	if (!(l3->neigh_flags & GR_NEIGH_F_LEARN)) {
 		// Not (or no longer) dynamically learned: stop ageing.
 		if (l3->ageing_ev != NULL) {
 			event_free(l3->ageing_ev);
@@ -808,8 +814,7 @@ void nexthop_l3_ageing_rearm_all(void) {
 		return;
 
 	while (rte_hash_iterate(l3_hash, &key, (void **)&nh, &next) >= 0) {
-		if (nh->origin == GR_NH_ORIGIN_LEARN)
-			l3_ageing_arm(nh, true);
+		l3_ageing_arm(nh, true);
 	}
 }
 
