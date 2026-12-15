@@ -1,0 +1,252 @@
+From b054f9177703ca086c5d59d1aab1c959cd42a4e6 Mon Sep 17 00:00:00 2001
+From: Vincent Jardin <vjardin@free.fr>
+Date: Tue, 15 Dec 2026 01:15:25 +0100
+Subject: [PATCH dpdk] interrupts: report a vector in another epoll instance
+
+Adding a vector that is already in an epoll instance returns -EEXIST,
+which ethdev and bbdev take as success. An Rx queue that moved to a
+thread with its own epoll instance was then left in the instance of the
+former thread, and the new one never woke up for it.
+
+Return -EBUSY when the vector is in another epoll instance, and let
+ethdev and bbdev return it without an error log: the caller deletes the
+vector first, which removes it from the instance it was added to, from
+any thread.
+
+Fixes: c9f3ec1a0f3f ("eal/linux: add Rx interrupt control function")
+Fixes: a201b45fb878 ("ethdev: add Rx interrupt control functions")
+Cc: stable@dpdk.org
+
+Signed-off-by: Vincent Jardin <vjardin@free.fr>
+---
+ app/test/test_interrupts.c       | 87 ++++++++++++++++++++++++++++++++
+ lib/bbdev/rte_bbdev.c            |  7 +--
+ lib/bbdev/rte_bbdev.h            |  2 +
+ lib/eal/include/rte_interrupts.h |  3 ++
+ lib/eal/linux/eal_interrupts.c   |  7 +++
+ lib/ethdev/rte_ethdev.c          |  7 +--
+ lib/ethdev/rte_ethdev.h          |  2 +
+ 7 files changed, 109 insertions(+), 6 deletions(-)
+
+diff --git a/app/test/test_interrupts.c b/app/test/test_interrupts.c
+index 2d63a2fd98..cc619a8790 100644
+--- a/app/test/test_interrupts.c
++++ b/app/test/test_interrupts.c
+@@ -4,9 +4,14 @@
+ 
+ #define ALLOW_INTERNAL_API
+ 
++#include <errno.h>
+ #include <stdio.h>
+ #include <stdint.h>
+ #include <unistd.h>
++#ifdef RTE_EXEC_ENV_LINUX
++#include <sys/epoll.h>
++#include <sys/eventfd.h>
++#endif
+ 
+ #include <rte_common.h>
+ #include <rte_cycles.h>
+@@ -233,6 +238,76 @@ test_interrupt_close(void)
+ 	return 0;
+ }
+ 
++/**
++ * Tests for rte_intr_rx_ctl() with two epoll instances.
++ */
++static int
++test_interrupt_rx_ctl(void)
++{
++	struct rte_intr_handle *intr_handle;
++	struct rte_epoll_event event;
++	uint64_t count = 1;
++	unsigned int vec = RTE_INTR_VEC_RXTX_OFFSET;
++	int ret = -1;
++	int epfd;
++	int fd;
++
++	intr_handle = rte_intr_instance_alloc(RTE_INTR_INSTANCE_F_PRIVATE);
++	if (intr_handle == NULL)
++		return -1;
++	epfd = epoll_create1(EPOLL_CLOEXEC);
++	fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++	if (epfd < 0 || fd < 0 ||
++			rte_intr_type_set(intr_handle, RTE_INTR_HANDLE_EXT) ||
++			rte_intr_nb_efd_set(intr_handle, 1) ||
++			rte_intr_efds_index_set(intr_handle, 0, fd))
++		goto out;
++
++	if (rte_intr_rx_ctl(intr_handle, RTE_EPOLL_PER_THREAD,
++			RTE_INTR_EVENT_ADD, vec, NULL) != 0) {
++		printf("fail to add a vector\n");
++		goto out;
++	}
++	if (rte_intr_rx_ctl(intr_handle, RTE_EPOLL_PER_THREAD,
++			RTE_INTR_EVENT_ADD, vec, NULL) != -EEXIST) {
++		printf("a vector added again is not reported as there\n");
++		goto out;
++	}
++	if (rte_intr_rx_ctl(intr_handle, epfd, RTE_INTR_EVENT_ADD, vec,
++			NULL) != -EBUSY) {
++		printf("a vector of another epoll instance is added\n");
++		goto out;
++	}
++
++	if (rte_intr_rx_ctl(intr_handle, RTE_EPOLL_PER_THREAD,
++			RTE_INTR_EVENT_DEL, vec, NULL) != 0) {
++		printf("fail to delete a vector\n");
++		goto out;
++	}
++	if (rte_intr_rx_ctl(intr_handle, epfd, RTE_INTR_EVENT_ADD, vec,
++			NULL) != 0) {
++		printf("fail to add a vector to another epoll instance\n");
++		goto out;
++	}
++	if (write(fd, &count, sizeof(count)) != sizeof(count) ||
++			rte_epoll_wait(epfd, &event, 1,
++				TEST_INTERRUPT_CHECK_INTERVAL) != 1) {
++		printf("no event in the other epoll instance\n");
++		goto out;
++	}
++
++	ret = 0;
++out:
++	rte_intr_free_epoll_fd(intr_handle);
++	rte_intr_efds_index_set(intr_handle, 0, -1);
++	if (fd >= 0)
++		close(fd);
++	if (epfd >= 0)
++		close(epfd);
++	rte_intr_instance_free(intr_handle);
++	return ret;
++}
++
+ #else
+ /* to be implemented for bsd later */
+ static inline int
+@@ -276,6 +351,12 @@ test_interrupt_close(void)
+ {
+ 	return 0;
+ }
++
++static int
++test_interrupt_rx_ctl(void)
++{
++	return 0;
++}
+ #endif /* RTE_EXEC_ENV_LINUX */
+ 
+ /**
+@@ -643,6 +724,12 @@ test_interrupt(void)
+ 	}
+ 	rte_delay_ms(TEST_INTERRUPT_CHECK_INTERVAL);
+ 
++	printf("start Rx interrupt control test\n");
++	if (test_interrupt_rx_ctl() < 0) {
++		printf("fail to check Rx interrupt control\n");
++		goto out;
++	}
++
+ 	ret = 0;
+ 
+ out:
+diff --git a/lib/bbdev/rte_bbdev.c b/lib/bbdev/rte_bbdev.c
+index 6674e67dcd..55ab86f2ae 100644
+--- a/lib/bbdev/rte_bbdev.c
++++ b/lib/bbdev/rte_bbdev.c
+@@ -1186,9 +1186,10 @@ rte_bbdev_queue_intr_ctl(uint16_t dev_id, uint16_t queue_id, int epfd, int op,
+ 	vec = rte_intr_vec_list_index_get(intr_handle, queue_id);
+ 	ret = rte_intr_rx_ctl(intr_handle, epfd, op, vec, data);
+ 	if (ret && (ret != -EEXIST)) {
+-		rte_bbdev_log(ERR,
+-				"dev %u q %u int ctl error op %d epfd %d vec %u",
+-				dev_id, queue_id, op, epfd, vec);
++		if (ret != -EBUSY)
++			rte_bbdev_log(ERR,
++					"dev %u q %u int ctl error op %d epfd %d vec %u",
++					dev_id, queue_id, op, epfd, vec);
+ 		return ret;
+ 	}
+ 
+diff --git a/lib/bbdev/rte_bbdev.h b/lib/bbdev/rte_bbdev.h
+index 9fcfbf4c69..ca5b5ae1c6 100644
+--- a/lib/bbdev/rte_bbdev.h
++++ b/lib/bbdev/rte_bbdev.h
+@@ -1090,6 +1090,8 @@ rte_bbdev_queue_intr_disable(uint16_t dev_id, uint16_t queue_id);
+  * @return
+  *   - 0 on success
+  *   - ENOTSUP if interrupts are not supported by the identified device
++ *   - (-EBUSY) if the queue was added to another epoll instance:
++ *     RTE_INTR_EVENT_DEL removes it from there.
+  *   - negative value on failure - as returned from PMD
+  */
+ int
+diff --git a/lib/eal/include/rte_interrupts.h b/lib/eal/include/rte_interrupts.h
+index 85b5546dee..f043972440 100644
+--- a/lib/eal/include/rte_interrupts.h
++++ b/lib/eal/include/rte_interrupts.h
+@@ -348,6 +348,9 @@ rte_intr_tls_epfd(void);
+  *   User raw data.
+  * @return
+  *   - On success, zero.
++ *   - (-EEXIST) if the vector was already added to this epoll instance.
++ *   - (-EBUSY) if the vector was added to another epoll instance:
++ *     RTE_INTR_EVENT_DEL removes it from there.
+  *   - On failure, a negative value.
+  */
+ __rte_internal
+diff --git a/lib/eal/linux/eal_interrupts.c b/lib/eal/linux/eal_interrupts.c
+index c63956cde5..2a35440e4d 100644
+--- a/lib/eal/linux/eal_interrupts.c
++++ b/lib/eal/linux/eal_interrupts.c
+@@ -1494,9 +1494,16 @@ rte_intr_rx_ctl(struct rte_intr_handle *intr_handle, int epfd,
+ 	switch (op) {
+ 	case RTE_INTR_EVENT_ADD:
+ 		epfd_op = EPOLL_CTL_ADD;
++		if (epfd == RTE_EPOLL_PER_THREAD)
++			epfd = rte_intr_tls_epfd();
+ 		rev = rte_intr_elist_index_get(intr_handle, efd_idx);
+ 		if (rte_atomic_load_explicit(&rev->status,
+ 				rte_memory_order_relaxed) != RTE_EPOLL_INVALID) {
++			if (rev->epfd != epfd) {
++				EAL_LOG(INFO, "Event already added to epfd %d.",
++					rev->epfd);
++				return -EBUSY;
++			}
+ 			EAL_LOG(INFO, "Event already been added.");
+ 			return -EEXIST;
+ 		}
+diff --git a/lib/ethdev/rte_ethdev.c b/lib/ethdev/rte_ethdev.c
+index 13c82a2783..9341f84bd6 100644
+--- a/lib/ethdev/rte_ethdev.c
++++ b/lib/ethdev/rte_ethdev.c
+@@ -6100,9 +6100,10 @@ rte_eth_dev_rx_intr_ctl_q(uint16_t port_id, uint16_t queue_id,
+ 	rte_ethdev_trace_rx_intr_ctl_q(port_id, queue_id, epfd, op, data, rc);
+ 
+ 	if (rc && rc != -EEXIST) {
+-		RTE_ETHDEV_LOG_LINE(ERR,
+-			"p %u q %u Rx ctl error op %d epfd %d vec %u",
+-			port_id, queue_id, op, epfd, vec);
++		if (rc != -EBUSY)
++			RTE_ETHDEV_LOG_LINE(ERR,
++				"p %u q %u Rx ctl error op %d epfd %d vec %u",
++				port_id, queue_id, op, epfd, vec);
+ 		return rc;
+ 	}
+ 
+diff --git a/lib/ethdev/rte_ethdev.h b/lib/ethdev/rte_ethdev.h
+index 599299a781..5e00ef9ebb 100644
+--- a/lib/ethdev/rte_ethdev.h
++++ b/lib/ethdev/rte_ethdev.h
+@@ -4276,6 +4276,8 @@ int rte_eth_dev_rx_intr_ctl(uint16_t port_id, int epfd, int op, void *data);
+  *   User raw data.
+  * @return
+  *   - On success, zero.
++ *   - (-EBUSY) if the queue was added to another epoll instance:
++ *     RTE_INTR_EVENT_DEL removes it from there.
+  *   - On failure, a negative value.
+  */
+ int rte_eth_dev_rx_intr_ctl_q(uint16_t port_id, uint16_t queue_id,
+-- 
+2.43.0
+
