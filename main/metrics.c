@@ -15,6 +15,7 @@
 
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 
 LOG_TYPE("main");
@@ -22,6 +23,10 @@ LOG_TYPE("main");
 static STAILQ_HEAD(, metrics_collector) collectors = STAILQ_HEAD_INITIALIZER(collectors);
 
 void metrics_register(struct metrics_collector *c) {
+	// Names are used as HTTP query parameters, they must not need any encoding.
+	if (c->name[0] == '\0'
+	    || c->name[strspn(c->name, "abcdefghijklmnopqrstuvwxyz0123456789_")] != '\0')
+		ABORT("invalid metrics collector name '%s'", c->name);
 	STAILQ_INSERT_TAIL(&collectors, c, next);
 }
 
