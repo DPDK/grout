@@ -41,6 +41,7 @@ void nexthop_af_ops_register(addr_family_t af, const struct nexthop_af_ops *ops)
 	gr_assert(ops->solicit != NULL);
 	gr_assert(ops->cleanup_routes != NULL);
 	gr_assert(ops->cleanup_learned != NULL);
+	gr_assert(ops->add_host_route != NULL);
 	gr_assert(ops->resubmit != NULL);
 	if (!gr_af_valid(af))
 		ABORT("invalid af value %hhu", af);
@@ -231,6 +232,17 @@ void nexthop_l3_hold_queue_flush(struct nexthop *nh) {
 	nexthop_l3_hold_queue_reset(nh);
 }
 
+void nexthop_l3_hold_queue_resubmit(struct nexthop *nh) {
+	nexthop_l3_hold_queue_foreach (m, nh) {
+		const struct nexthop_af_ops *ops = nexthop_af_ops_from_mbuf(m);
+
+		gr_assert(ops != NULL);
+		if (ops->resubmit(m, nh) < 0)
+			rte_pktmbuf_free(m);
+	}
+	nexthop_l3_hold_queue_reset(nh);
+}
+
 void nexthop_l3_neigh_withdraw(struct nexthop *nh) {
 	struct nexthop_info_l3 *l3;
 
@@ -293,6 +305,120 @@ void nexthop_l3_neigh_set(
 
 	nexthop_l3_ageing_update(nh);
 	nexthop_l3_neigh_notify(nh);
+}
+
+int nexthop_l3_neigh_add(const struct gr_neigh *neigh, bool exist_ok) {
+	const struct iface *iface = iface_from_id(neigh->iface_id);
+	const struct nexthop_info_l3 *l3;
+	struct nexthop *nh;
+
+	if (iface == NULL)
+		return -errno;
+	if (iface->mode != GR_IFACE_MODE_VRF)
+		return errno_set(EMEDIUMTYPE);
+
+	const struct gr_nexthop_base base = {
+		.type = GR_NH_T_L3,
+		.origin = GR_NH_ORIGIN_LEARN,
+		.iface_id = iface->id,
+		.vrf_id = iface->vrf_id,
+	};
+	const struct gr_nexthop_info_l3 info = {
+		.af = neigh->af,
+		.ipv6 = neigh->ipv6, // ipv6 encompasses ipv4
+	};
+
+	nh = nexthop_lookup_l3(neigh->af, iface->vrf_id, iface->id, &neigh->addr);
+	if (nh == NULL) {
+		nh = nexthop_new(&base, &info);
+		if (nh == NULL)
+			return -errno;
+		// Not in the FIB until add_host_route() succeeds.
+		nexthop_info_l3(nh)->snoop_only = true;
+	} else {
+		l3 = nexthop_info_l3(nh);
+		if (l3->neigh_flags & GR_NEIGH_F_LOCAL || nexthop_is_mcast_addr(nh))
+			return errno_set(EPERM);
+		if (l3->neigh_flags != 0 && !exist_ok)
+			return errno_set(EEXIST);
+		if (nh->iface_id != iface->id) {
+			// Only a learned nexthop can follow its neighbor.
+			if (nh->origin != GR_NH_ORIGIN_LEARN)
+				return errno_set(EADDRINUSE);
+			af_ops[neigh->af]->cleanup_learned(nh);
+			if (nexthop_update(nh, &base, &info) < 0)
+				return -errno;
+			nexthop_info_l3(nh)->snoop_only = true;
+		}
+	}
+
+	nexthop_l3_neigh_set(nh, &neigh->mac, neigh->flags);
+	if (nh->origin == GR_NH_ORIGIN_LEARN)
+		af_ops[neigh->af]->add_host_route(nh);
+
+	// Send the packets that were waiting for the address to be resolved.
+	nexthop_l3_hold_queue_resubmit(nh);
+
+	return 0;
+}
+
+void nexthop_l3_neigh_del(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+
+	nexthop_l3_neigh_withdraw(nh);
+	af_ops[l3->af]->cleanup_learned(nh);
+
+	if (nh->origin == GR_NH_ORIGIN_LEARN && nh->ref_count == 1) {
+		nexthop_decref(nh);
+		return;
+	}
+
+	nexthop_l3_hold_queue_flush(nh);
+	memset(&l3->mac, 0, sizeof(l3->mac));
+	l3->last_reply = 0;
+	l3->last_request = 0;
+	l3->ucast_probes = 0;
+	l3->bcast_probes = 0;
+
+	if (nh->origin == GR_NH_ORIGIN_LEARN) {
+		// Still referenced (e.g. by an external route). Same state as an
+		// expired neighbor: the ageing timer destroys the nexthop after its
+		// last reference is gone, unless it is resolved again in between.
+		l3->neigh_flags = GR_NEIGH_F_LEARN;
+		l3->state = GR_NH_S_FAILED;
+		l3->failed_since = clock_ns();
+		l3->expired = true;
+	} else {
+		l3->neigh_flags = 0;
+		l3->state = GR_NH_S_NEW;
+	}
+	nexthop_l3_ageing_update(nh);
+}
+
+bool nexthop_l3_neigh_keep(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3 || nh->origin == GR_NH_ORIGIN_LEARN)
+		return false;
+
+	l3 = nexthop_info_l3(nh);
+	// FRR adds and deletes EVPN neighbors as remote nexthops.
+	if (l3->flags & GR_NH_F_REMOTE)
+		return false;
+	if (!(l3->neigh_flags & (GR_NEIGH_F_STATIC | GR_NEIGH_F_EXTERN)))
+		return false;
+
+	if (!nexthop_is_hidden(nh))
+		event_push(GR_EVENT_NEXTHOP_DELETE, nh);
+	nexthop_id_put(nh);
+
+	nh->origin = GR_NH_ORIGIN_LEARN;
+	nexthop_incref(nh);
+	l3->flags = 0;
+	l3->snoop_only = true;
+	af_ops[l3->af]->add_host_route(nh);
+
+	return true;
 }
 
 bool nexthop_l3_to_neigh(const struct nexthop *nh, struct gr_neigh *neigh) {
@@ -630,7 +756,7 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 	gr_clock_ns_t deadline, delay, now;
 	struct timeval tv;
 
-	if (nh->origin != GR_NH_ORIGIN_LEARN) {
+	if (nh->origin != GR_NH_ORIGIN_LEARN || !(l3->neigh_flags & GR_NEIGH_F_LEARN)) {
 		// Not (or no longer) dynamically learned: stop ageing.
 		if (l3->ageing_ev != NULL) {
 			event_free(l3->ageing_ev);

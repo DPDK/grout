@@ -49,6 +49,9 @@ static int nh6_promote(struct nexthop *nh, uint16_t iface_id) {
 	gr_nh_state_t state = l3->state;
 
 	if (old_iface_id != iface_id) {
+		// The owner of the neighbor has chosen the interface.
+		if (l3->neigh_flags & (GR_NEIGH_F_STATIC | GR_NEIGH_F_EXTERN))
+			return 0;
 		if (nh->ref_count != 1)
 			return errno_set(EBUSY);
 		nexthop_l3_neigh_withdraw(nh);
@@ -234,6 +237,18 @@ static bool ndp_sender_is_connected(const struct iface *iface, const struct rte_
 	return false;
 }
 
+static void nh6_add_host_route(struct nexthop *nh) {
+	const struct iface *iface = iface_from_id(nh->iface_id);
+	const struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+
+	if (iface == NULL || !ndp_sender_is_connected(iface, &l3->ipv6))
+		return;
+
+	// There may already be an explicit route for this address.
+	if (nh6_promote(nh, nh->iface_id) < 0)
+		LOG(DEBUG, IP6_F ": %s", &l3->ipv6, strerror(errno));
+}
+
 void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *drain) {
 	bool connected, snoop_only;
 	struct rte_mbuf *m = obj;
@@ -352,11 +367,10 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 				);
 		}
 		// Only refresh a nexthop reachable through the interface the
-		// packet was received on. Never overwrite a local address, a
-		// remote (EVPN) nexthop, or a neighbor reachable through another
-		// interface.
+		// packet was received on. Never overwrite a local address or a
+		// neighbor with an explicit owner.
 		if (lladdr_found == ICMP6_OPT_FOUND && nh->iface_id == iface->id
-		    && !(l3->flags & (GR_NH_F_LOCAL | GR_NH_F_REMOTE))) {
+		    && (l3->neigh_flags & ~GR_NEIGH_F_LEARN) == 0) {
 			nexthop_l3_neigh_set(nh, &mac, GR_NEIGH_F_LEARN);
 		}
 	}
@@ -378,17 +392,8 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 	}
 
 	// Flush all held packets.
-	if (nh != NULL) {
-		nexthop_l3_hold_queue_foreach (held, nh) {
-			const struct nexthop_af_ops *ops;
-
-			ops = nexthop_af_ops_from_mbuf(held);
-			gr_assert(ops != NULL);
-			if (ops->resubmit(held, nh) < 0)
-				rte_pktmbuf_free(held);
-		}
-		nexthop_l3_hold_queue_reset(nh);
-	}
+	if (nh != NULL)
+		nexthop_l3_hold_queue_resubmit(nh);
 
 free:
 	rte_pktmbuf_free(m);
@@ -400,6 +405,7 @@ static struct nexthop_af_ops nh_ops = {
 	.cleanup_routes = rib6_cleanup,
 	.cleanup_routes_iface = rib6_cleanup_iface_nexthops,
 	.cleanup_learned = rib6_cleanup_learned,
+	.add_host_route = nh6_add_host_route,
 	.resubmit = ip6_resubmit_cb,
 };
 

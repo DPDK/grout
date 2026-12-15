@@ -92,6 +92,18 @@ void nexthop_l3_ageing_rearm_all(void);
 // Set the MAC address and the owner of a neighbor and mark it as reachable.
 void nexthop_l3_neigh_set(struct nexthop *, const struct rte_ether_addr *, gr_neigh_flags_t);
 
+// Add a static or extern neighbor, or replace an existing one.
+int nexthop_l3_neigh_add(const struct gr_neigh *, bool exist_ok);
+
+// Delete the neighbor held by a nexthop. The nexthop is also destroyed if nothing
+// else uses it.
+void nexthop_l3_neigh_del(struct nexthop *);
+
+// Called when an L3 nexthop is about to be destroyed. If it holds a static or
+// extern neighbor, turn it back into a learned nexthop that only exists for that
+// neighbor and return true.
+bool nexthop_l3_neigh_keep(struct nexthop *);
+
 // Notify that the MAC address, state or flags of a neighbor have changed.
 // The event type depends on the state and on what was sent previously.
 // Does nothing for local addresses and for other nexthop types.
@@ -128,6 +140,9 @@ void nexthop_l3_hold_queue_reset(struct nexthop *);
 
 // Empty the hold queue, freeing all mbufs.
 void nexthop_l3_hold_queue_flush(struct nexthop *);
+
+// Send all held packets to the resolved nexthop and empty the hold queue.
+void nexthop_l3_hold_queue_resubmit(struct nexthop *);
 
 // Iterate over all held mbufs. It is safe to mutate/free the mbufs while iterating.
 #define nexthop_l3_hold_queue_foreach(m, nh)                                                       \
@@ -233,7 +248,11 @@ static inline void nexthop_nh_decref(struct nexthop *nh) {
 	nexthop_decref(nh);
 }
 
-// Return the nexthop to the global pool regardless of its refcount.
+// Release the ID of a nexthop. Does nothing if it has none.
+void nexthop_id_put(struct nexthop *);
+
+// Return the nexthop to the global pool, unless it holds a static or extern
+// neighbor, see nexthop_l3_neigh_keep().
 void nexthop_destroy(struct nexthop *);
 
 // Destroy a nexthop even though other nexthops may still reference it: clear
@@ -268,6 +287,8 @@ struct nexthop_af_ops {
 	void (*cleanup_routes_iface)(uint16_t iface_id, bool notify);
 	// Delete only automatically learned host routes for this nexthop.
 	void (*cleanup_learned)(struct nexthop *);
+	// Insert an internal host route for a nexthop if it is in a connected subnet.
+	void (*add_host_route)(struct nexthop *);
 	// Callback invoked by resolve() to flush held packets when the nexthop becomes
 	// reachable.
 	int (*resubmit)(struct rte_mbuf *, struct nexthop *);

@@ -48,7 +48,40 @@ struct gr_neigh {
 
 enum gr_neigh_requests : uint32_t {
 	GR_NEIGH_LIST = GR_MSG_TYPE(GR_INFRA_MODULE, 0x6001),
+	GR_NEIGH_ADD,
+	GR_NEIGH_DEL,
+	GR_NEIGH_FLUSH,
 };
+
+// Add a neighbor. The state is ignored and the MAC address is mandatory.
+// The flags must be GR_NEIGH_F_STATIC and/or GR_NEIGH_F_EXTERN.
+//
+// If there is a nexthop with the same address, its MAC address is set. Otherwise,
+// routes which are added later via this address will use the neighbor.
+struct gr_neigh_add_req {
+	struct gr_neigh neigh;
+	bool exist_ok; // If true, replace existing neighbor instead of returning EEXIST.
+};
+
+GR_REQ(GR_NEIGH_ADD, struct gr_neigh_add_req, struct gr_empty);
+
+// Delete a neighbor. The nexthop with the same address and its routes are
+// preserved. Its MAC address will be resolved again when needed.
+struct gr_neigh_del_req {
+	uint16_t iface_id;
+	struct l3_addr; // Anonymous: af, ipv4, ipv6.
+	bool missing_ok; // If true, ignore ENOENT.
+};
+
+GR_REQ(GR_NEIGH_DEL, struct gr_neigh_del_req, struct gr_empty);
+
+// Delete multiple neighbors.
+struct gr_neigh_flush_req {
+	uint16_t iface_id; // GR_IFACE_ID_UNDEF to match all interfaces.
+	gr_neigh_flags_t flags; // Match entries with any of these flags (static, learn, extern).
+};
+
+GR_REQ(GR_NEIGH_FLUSH, struct gr_neigh_flush_req, struct gr_empty);
 
 // List neighbors with optional filtering. Local addresses are not included.
 struct gr_neigh_list_req {

@@ -68,6 +68,10 @@ static struct api_out nh_del(const void *request, struct api_ctx *) {
 		|| nh->origin == GR_NH_ORIGIN_LINK))
 		return api_out(EBUSY, 0, NULL);
 
+	// Neighbors are only deleted via the neighbor API.
+	if (nexthop_is_hidden(nh))
+		return api_out(req->missing_ok ? 0 : ENOENT, 0, NULL);
+
 	nexthop_routes_cleanup(nh, true);
 	// The nexthop *may* still have one ref_count when it has been created
 	// manually from the API (see nh_add()). Implicit nexthops created when
@@ -130,6 +134,10 @@ static struct api_out nh_get(const void *request, struct api_ctx *) {
 static struct api_out nh_flush(const void *request, struct api_ctx *) {
 	const struct gr_nh_flush_req *req = request;
 	struct nexthop *nh = NULL;
+
+	// Neighbors are only deleted via the neighbor API.
+	if (req->origin == GR_NH_ORIGIN_LEARN)
+		return api_out(EINVAL, 0, NULL);
 
 	for (;;) {
 		nh = nexthop_next(nh);

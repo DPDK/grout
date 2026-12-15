@@ -270,7 +270,7 @@ vtysh -c 'show evpn arp-cache vni 100 json' |
 	jq -e '."10.0.0.99" | select(.type == "local")' ||
 	arp_suppress_fail "VIP is not a local neighbor in zebra"
 mark_events
-grcli nexthop flush origin learn
+grcli neigh flush learn
 wait_event "neigh del: iface=br100 addr=10.0.0.99 "
 attempts=0
 while vtysh -c 'show evpn arp-cache vni 100 json' |

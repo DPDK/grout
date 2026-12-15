@@ -47,7 +47,7 @@ typedef enum : uint8_t {
 	GR_NH_ORIGIN_UNSPEC = 0, // (NH_ORIGIN_UNSPEC).
 	GR_NH_ORIGIN_REDIRECT = 1, // Installed implicitly by ICMP redirect (NH_ORIGIN_REDIRECT).
 	GR_NH_ORIGIN_LINK = 2, // For local addresses, no ID allocation (NH_ORIGIN_KERNEL).
-	GR_NH_ORIGIN_LEARN = 3, // Learned from ARP/NDP traffic (NH_ORIGIN_BOOT).
+	GR_NH_ORIGIN_LEARN = 3, // Only exists for its neighbor, see gr_neigh.h (RTPROT_BOOT).
 	GR_NH_ORIGIN_STATIC = 4, // Installed explicitly by user (NH_ORIGIN_STATIC).
 	// Values 5 to 254 are allowed and are used by routing daemons.
 	GR_NH_ORIGIN_GATED = 8, // (RTPROT_GATED)

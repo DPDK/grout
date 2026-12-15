@@ -29,6 +29,67 @@ err:
 	return n;
 }
 
+static cmd_status_t neigh_add(struct gr_api_client *c, const struct ec_pnode *p) {
+	struct gr_neigh_add_req req = {.exist_ok = true, .neigh.flags = GR_NEIGH_F_STATIC};
+
+	if (arg_ip_guess(p, "ADDR", &req.neigh.af, &req.neigh.addr) < 0)
+		return CMD_ERROR;
+	if (arg_eth_addr(p, "MAC", &req.neigh.mac) < 0)
+		return CMD_ERROR;
+	if (arg_iface(c, p, "IFACE", GR_IFACE_TYPE_UNDEF, &req.neigh.iface_id) < 0)
+		return CMD_ERROR;
+
+	if (gr_api_client_send_recv(c, GR_NEIGH_ADD, sizeof(req), &req, NULL) < 0)
+		return CMD_ERROR;
+
+	return CMD_SUCCESS;
+}
+
+static cmd_status_t neigh_del(struct gr_api_client *c, const struct ec_pnode *p) {
+	struct gr_neigh_del_req req = {.missing_ok = true};
+
+	if (arg_ip_guess(p, "ADDR", &req.af, &req.addr) < 0)
+		return CMD_ERROR;
+	if (arg_iface(c, p, "IFACE", GR_IFACE_TYPE_UNDEF, &req.iface_id) < 0)
+		return CMD_ERROR;
+
+	if (gr_api_client_send_recv(c, GR_NEIGH_DEL, sizeof(req), &req, NULL) < 0)
+		return CMD_ERROR;
+
+	return CMD_SUCCESS;
+}
+
+static gr_neigh_flags_t parse_flags(const struct ec_pnode *p) {
+	gr_neigh_flags_t flags = 0;
+
+	if (arg_str(p, "static") != NULL)
+		flags |= GR_NEIGH_F_STATIC;
+	if (arg_str(p, "learn") != NULL)
+		flags |= GR_NEIGH_F_LEARN;
+	if (arg_str(p, "extern") != NULL)
+		flags |= GR_NEIGH_F_EXTERN;
+	if (arg_str(p, "all") != NULL)
+		flags |= GR_NEIGH_F_STATIC | GR_NEIGH_F_LEARN | GR_NEIGH_F_EXTERN;
+
+	return flags;
+}
+
+static cmd_status_t neigh_flush(struct gr_api_client *c, const struct ec_pnode *p) {
+	struct gr_neigh_flush_req req = {
+		.iface_id = GR_IFACE_ID_UNDEF,
+		.flags = parse_flags(p) ?: GR_NEIGH_F_LEARN,
+	};
+
+	if (arg_str(p, "IFACE") != NULL
+	    && arg_iface(c, p, "IFACE", GR_IFACE_TYPE_UNDEF, &req.iface_id) < 0)
+		return CMD_ERROR;
+
+	if (gr_api_client_send_recv(c, GR_NEIGH_FLUSH, sizeof(req), &req, NULL) < 0)
+		return CMD_ERROR;
+
+	return CMD_SUCCESS;
+}
+
 static cmd_status_t neigh_show(struct gr_api_client *c, const struct ec_pnode *p) {
 	struct gr_neigh_list_req req = {.iface_id = GR_IFACE_ID_UNDEF, .vrf_id = GR_VRF_ID_UNDEF};
 	static const struct rte_ether_addr zero_mac = {};
@@ -41,12 +102,7 @@ static cmd_status_t neigh_show(struct gr_api_client *c, const struct ec_pnode *p
 	if (arg_str(p, "IFACE") != NULL
 	    && arg_iface(c, p, "IFACE", GR_IFACE_TYPE_UNDEF, &req.iface_id) < 0)
 		return CMD_ERROR;
-	if (arg_str(p, "static") != NULL)
-		req.flags |= GR_NEIGH_F_STATIC;
-	if (arg_str(p, "learn") != NULL)
-		req.flags |= GR_NEIGH_F_LEARN;
-	if (arg_str(p, "extern") != NULL)
-		req.flags |= GR_NEIGH_F_EXTERN;
+	req.flags = parse_flags(p);
 
 	struct gr_table *table = gr_table_new();
 
@@ -81,6 +137,52 @@ static cmd_status_t neigh_show(struct gr_api_client *c, const struct ec_pnode *p
 
 static int ctx_init(struct ec_node *root) {
 	int ret;
+
+	ret = CLI_COMMAND(
+		NEIGH_CTX(root),
+		"add ADDR mac MAC iface IFACE",
+		neigh_add,
+		"Add a static neighbor.",
+		with_help("IPv4/6 address.", ec_node_re("ADDR", IP_ANY_RE)),
+		with_help("MAC address.", ec_node_re("MAC", ETH_ADDR_RE)),
+		with_help(
+			"Interface connected to the neighbor.",
+			ec_node_dyn("IFACE", complete_iface_names, INT2PTR(GR_IFACE_TYPE_UNDEF))
+		)
+	);
+	if (ret < 0)
+		return ret;
+
+	ret = CLI_COMMAND(
+		NEIGH_CTX(root),
+		"del ADDR iface IFACE",
+		neigh_del,
+		"Delete a neighbor.",
+		with_help("IPv4/6 address.", ec_node_re("ADDR", IP_ANY_RE)),
+		with_help(
+			"Interface connected to the neighbor.",
+			ec_node_dyn("IFACE", complete_iface_names, INT2PTR(GR_IFACE_TYPE_UNDEF))
+		)
+	);
+	if (ret < 0)
+		return ret;
+
+	ret = CLI_COMMAND(
+		NEIGH_CTX(root),
+		"flush [(iface IFACE),(learn|static|extern|all)]",
+		neigh_flush,
+		"Flush neighbors (only learned ones by default).",
+		with_help(
+			"Flush only neighbors on this interface.",
+			ec_node_dyn("IFACE", complete_iface_names, INT2PTR(GR_IFACE_TYPE_UNDEF))
+		),
+		with_help("Flush learned neighbors.", ec_node_str("learn", "learn")),
+		with_help("Flush static neighbors.", ec_node_str("static", "static")),
+		with_help("Flush extern neighbors.", ec_node_str("extern", "extern")),
+		with_help("Flush learned, static and extern neighbors.", ec_node_str("all", "all"))
+	);
+	if (ret < 0)
+		return ret;
 
 	ret = CLI_COMMAND(
 		NEIGH_CTX(root),
