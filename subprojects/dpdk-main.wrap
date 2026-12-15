@@ -8,6 +8,8 @@ diff_files =
 	dpdk/hash-do-not-wait-for-readers-when-replacing-data.patch,
 	dpdk/hash-do-not-wait-for-readers-with-the-writer-lock-he.patch,
 	dpdk/hash-fix-double-free-on-delete-with-RCU.patch,
+	dpdk/interrupts-report-a-vector-in-another-epoll-instance.patch,
+	dpdk/interrupts-keep-the-vectors-that-share-an-FD.patch,
 	dpdk/fib-expose-tbl8-usage-statistics.patch
 
 [provide]
