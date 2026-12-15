@@ -2,7 +2,7 @@
 
 ![logo.svg](/docs/logo.svg)
 
-Hello world! Again
+Hello world! Again. Final check.
 
 `grout` stands for *Graph Router*. In English, *"grout"* refers to thin mortar
 that hardens to fill gaps between tiles.
