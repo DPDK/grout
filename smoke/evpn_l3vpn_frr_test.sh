@@ -8,7 +8,7 @@
 #
 # Each side has a VRF with an L3 VNI (1000) and a host connected to a local
 # port. BGP EVPN advertises IPv4 and IPv6 prefixes (type-5 routes) and RMAC
-# entries (type-2 routes with GR_NH_F_REMOTE nexthops) across the VXLAN overlay.
+# entries (type-2 routes with extern neighbors) across the VXLAN overlay.
 # IPv6 type-5 routes use v4-mapped IPv6 nexthops (::ffff:X.X.X.X) because the
 # VTEP is always IPv4.
 #
@@ -235,7 +235,8 @@ done
 # -- Check RMAC is set on route nexthops ---------------------------------------
 rmac=$(ip netns exec evpn-peer cat /sys/class/net/vxlan-l3/address)
 
-wait_event "nh update: type=L3 id=[0-9]+ iface=vxlan-l3 vrf=tenant origin=zebra family=ipv4 addr=172.16.0.1 state=reachable mac=$rmac"
+wait_event "nh (new|update): type=L3 id=[0-9]+ iface=vxlan-l3 vrf=tenant origin=zebra family=ipv4 addr=172.16.0.1( |$)"
+wait_event "neigh add: iface=vxlan-l3 addr=172.16.0.1 mac=$rmac state=reachable extern"
 
 vtysh -c "show bgp l2vpn evpn route type 5"
 grcli route show vrf tenant

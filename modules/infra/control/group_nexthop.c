@@ -152,7 +152,11 @@ static int order_by_weight_desc(const void *a, const void *b) {
 	return mb->weight - ma->weight;
 }
 
-static int group_import_info(struct nexthop *nh, const void *info) {
+static int group_import_info(
+	struct nexthop *nh,
+	const struct gr_nexthop_base * /*old_base*/,
+	const void *info
+) {
 	struct nexthop_info_group *pvt = nexthop_info_group(nh);
 	const struct gr_nexthop_info_group *group = info;
 	struct nh_group_member *members = NULL;

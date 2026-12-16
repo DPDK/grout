@@ -85,7 +85,6 @@ int addr6_expose(struct nexthop *local, const struct iface *iface) {
 
 	vec_add(l3->exposed_iface_ids, iface->id);
 	l3->flags |= GR_NH_F_EXPOSED;
-	event_push(GR_EVENT_NEXTHOP_UPDATE, local);
 
 	return 0;
 }
@@ -113,7 +112,6 @@ int addr6_unexpose(struct nexthop *local, const struct iface *iface) {
 		vec_free(l3->exposed_iface_ids);
 		l3->flags &= ~GR_NH_F_EXPOSED;
 	}
-	event_push(GR_EVENT_NEXTHOP_UPDATE, local);
 
 	return 0;
 }
@@ -288,12 +286,12 @@ static int mcast6_addr_add(const struct iface *iface, const struct rte_ipv6_addr
 		struct gr_nexthop_info_l3 l3 = {
 			.af = GR_AF_IP6,
 			.ipv6 = *ip,
-			.state = GR_NH_S_REACHABLE,
 			.flags = GR_NH_F_MCAST,
 		};
 
 		if ((nh = nexthop_new(&base, &l3)) == NULL)
 			return errno_set(errno);
+		nexthop_info_l3(nh)->state = GR_NH_S_REACHABLE;
 	} else {
 		nexthop_incref(nh);
 	}
@@ -377,13 +375,14 @@ iface6_addr_add(const struct iface *iface, const struct rte_ipv6_addr *ip, uint8
 		.ipv6 = *ip,
 		.prefixlen = prefixlen,
 		.flags = NH_LOCAL_ADDR_FLAGS,
-		.state = GR_NH_S_REACHABLE,
 	};
-	if ((ret = iface_get_eth_addr(iface, &l3.mac)) < 0 && errno != EOPNOTSUPP)
+	struct rte_ether_addr mac = {0};
+	if ((ret = iface_get_eth_addr(iface, &mac)) < 0 && errno != EOPNOTSUPP)
 		return errno_set(-ret);
 
 	if ((nh = nexthop_new(&base, &l3)) == NULL)
 		return errno_set(errno);
+	nexthop_l3_neigh_set(nh, &mac, GR_NEIGH_F_LOCAL);
 
 	// join the solicited node multicast group
 	rte_ipv6_solnode_from_addr(&solicited_node, ip);
@@ -729,7 +728,6 @@ static void ip6_iface_event_handler(uint32_t event, const void *obj) {
 			struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
 			if (iface_get_eth_addr(iface, &l3->mac) < 0)
 				continue;
-			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 			// Addresses on the loopback (VRF) interface are not on any
 			// L2 segment: never announce them with an unsolicited NA.
 			if (iface->type == GR_IFACE_TYPE_VRF)

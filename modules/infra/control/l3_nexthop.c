@@ -15,6 +15,7 @@
 #include <gr_assert.h>
 
 #include <rte_hash.h>
+#include <rte_hash_crc.h>
 
 #include <stdint.h>
 
@@ -41,6 +42,7 @@ void nexthop_af_ops_register(addr_family_t af, const struct nexthop_af_ops *ops)
 	gr_assert(ops->solicit != NULL);
 	gr_assert(ops->cleanup_routes != NULL);
 	gr_assert(ops->cleanup_learned != NULL);
+	gr_assert(ops->add_host_route != NULL);
 	gr_assert(ops->resubmit != NULL);
 	if (!gr_af_valid(af))
 		ABORT("invalid af value %hhu", af);
@@ -231,6 +233,228 @@ void nexthop_l3_hold_queue_flush(struct nexthop *nh) {
 	nexthop_l3_hold_queue_reset(nh);
 }
 
+void nexthop_l3_hold_queue_resubmit(struct nexthop *nh) {
+	nexthop_l3_hold_queue_foreach (m, nh) {
+		const struct nexthop_af_ops *ops = nexthop_af_ops_from_mbuf(m);
+
+		gr_assert(ops != NULL);
+		if (ops->resubmit(m, nh) < 0)
+			rte_pktmbuf_free(m);
+	}
+	nexthop_l3_hold_queue_reset(nh);
+}
+
+void nexthop_l3_neigh_withdraw(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3)
+		return;
+
+	l3 = nexthop_info_l3(nh);
+	if (!l3->neigh_announced)
+		return;
+
+	l3->neigh_announced = false;
+	event_push(GR_EVENT_NEIGH_DEL, nh);
+}
+
+void nexthop_l3_neigh_notify(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3)
+		return;
+
+	l3 = nexthop_info_l3(nh);
+	if (l3->neigh_flags & GR_NEIGH_F_LOCAL)
+		return;
+
+	switch (l3->state) {
+	case GR_NH_S_NEW:
+	case GR_NH_S_FAILED:
+		nexthop_l3_neigh_withdraw(nh);
+		break;
+	case GR_NH_S_PENDING:
+	case GR_NH_S_STALE:
+		// The last known MAC address remains valid until all probes have failed.
+		if (l3->neigh_announced)
+			event_push(GR_EVENT_NEIGH_UPDATE, nh);
+		break;
+	case GR_NH_S_REACHABLE:
+		if (l3->neigh_announced) {
+			event_push(GR_EVENT_NEIGH_UPDATE, nh);
+		} else {
+			l3->neigh_announced = true;
+			event_push(GR_EVENT_NEIGH_ADD, nh);
+		}
+		break;
+	}
+}
+
+void nexthop_l3_neigh_set(
+	struct nexthop *nh,
+	const struct rte_ether_addr *mac,
+	gr_neigh_flags_t flags
+) {
+	struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+
+	l3->mac = *mac;
+	l3->neigh_flags = flags;
+	l3->last_reply = clock_ns();
+	l3->ucast_probes = 0;
+	l3->bcast_probes = 0;
+	l3->state = GR_NH_S_REACHABLE;
+
+	nexthop_l3_ageing_update(nh);
+	nexthop_l3_neigh_notify(nh);
+}
+
+int nexthop_l3_neigh_add(const struct gr_neigh *neigh, bool exist_ok) {
+	const struct iface *iface = iface_from_id(neigh->iface_id);
+	const struct nexthop_info_l3 *l3;
+	struct nexthop *nh;
+
+	if (iface == NULL)
+		return -errno;
+	if (iface->mode != GR_IFACE_MODE_VRF)
+		return errno_set(EMEDIUMTYPE);
+
+	const struct gr_nexthop_base base = {
+		.type = GR_NH_T_L3,
+		.origin = GR_NH_ORIGIN_LEARN,
+		.iface_id = iface->id,
+		.vrf_id = iface->vrf_id,
+	};
+	const struct gr_nexthop_info_l3 info = {
+		.af = neigh->af,
+		.ipv6 = neigh->ipv6, // ipv6 encompasses ipv4
+	};
+
+	nh = nexthop_lookup_l3(neigh->af, iface->vrf_id, iface->id, &neigh->addr);
+	if (nh == NULL) {
+		nh = nexthop_new(&base, &info);
+		if (nh == NULL)
+			return -errno;
+		// Not in the FIB until add_host_route() succeeds.
+		nexthop_info_l3(nh)->snoop_only = true;
+	} else {
+		l3 = nexthop_info_l3(nh);
+		if (l3->neigh_flags & GR_NEIGH_F_LOCAL || nexthop_is_mcast_addr(nh))
+			return errno_set(EPERM);
+		if (l3->neigh_flags != 0 && !exist_ok)
+			return errno_set(EEXIST);
+		if (nh->iface_id != iface->id) {
+			// Only a learned nexthop can follow its neighbor.
+			if (nh->origin != GR_NH_ORIGIN_LEARN)
+				return errno_set(EADDRINUSE);
+			af_ops[neigh->af]->cleanup_learned(nh);
+			if (nexthop_update(nh, &base, &info) < 0)
+				return -errno;
+			nexthop_info_l3(nh)->snoop_only = true;
+		}
+	}
+
+	nexthop_l3_neigh_set(nh, &neigh->mac, neigh->flags);
+	if (nh->origin == GR_NH_ORIGIN_LEARN)
+		af_ops[neigh->af]->add_host_route(nh);
+
+	// Send the packets that were waiting for the address to be resolved.
+	nexthop_l3_hold_queue_resubmit(nh);
+
+	return 0;
+}
+
+void nexthop_l3_neigh_del(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+
+	nexthop_l3_neigh_withdraw(nh);
+	af_ops[l3->af]->cleanup_learned(nh);
+
+	if (nh->origin == GR_NH_ORIGIN_LEARN && nh->ref_count == 1) {
+		nexthop_decref(nh);
+		return;
+	}
+
+	nexthop_l3_hold_queue_flush(nh);
+	memset(&l3->mac, 0, sizeof(l3->mac));
+	l3->last_reply = 0;
+	l3->last_request = 0;
+	l3->ucast_probes = 0;
+	l3->bcast_probes = 0;
+
+	if (nh->origin == GR_NH_ORIGIN_LEARN) {
+		// Still referenced (e.g. by an external route). Same state as an
+		// expired neighbor: the ageing timer destroys the nexthop after its
+		// last reference is gone, unless it is resolved again in between.
+		l3->neigh_flags = GR_NEIGH_F_LEARN;
+		l3->state = GR_NH_S_FAILED;
+		l3->failed_since = clock_ns();
+		l3->expired = true;
+	} else {
+		l3->neigh_flags = 0;
+		l3->state = GR_NH_S_NEW;
+	}
+	nexthop_l3_ageing_update(nh);
+}
+
+bool nexthop_l3_neigh_keep(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3 || nh->origin == GR_NH_ORIGIN_LEARN)
+		return false;
+
+	l3 = nexthop_info_l3(nh);
+	if (!(l3->neigh_flags & (GR_NEIGH_F_STATIC | GR_NEIGH_F_EXTERN)))
+		return false;
+
+	if (!nexthop_is_hidden(nh))
+		event_push(GR_EVENT_NEXTHOP_DELETE, nh);
+	nexthop_id_put(nh);
+
+	nh->origin = GR_NH_ORIGIN_LEARN;
+	nexthop_incref(nh);
+	l3->flags = 0;
+	l3->snoop_only = true;
+	af_ops[l3->af]->add_host_route(nh);
+
+	return true;
+}
+
+bool nexthop_l3_to_neigh(const struct nexthop *nh, struct gr_neigh *neigh) {
+	const struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3)
+		return false;
+
+	l3 = nexthop_info_l3(nh);
+	if (l3->neigh_flags == 0 || l3->neigh_flags & GR_NEIGH_F_LOCAL)
+		return false;
+
+	memset(neigh, 0, sizeof(*neigh));
+	neigh->iface_id = nh->iface_id;
+	neigh->state = l3->state;
+	neigh->flags = l3->neigh_flags;
+	neigh->af = l3->af;
+	neigh->ipv6 = l3->ipv6; // ipv6 encompasses ipv4
+	neigh->mac = l3->mac;
+
+	return true;
+}
+
+static int neigh_serialize(const void *obj, void **buf) {
+	struct gr_neigh *neigh = malloc(sizeof(*neigh));
+
+	if (neigh == NULL)
+		return errno_set(ENOMEM);
+
+	if (!nexthop_l3_to_neigh(obj, neigh)) {
+		free(neigh);
+		return errno_set(EINVAL);
+	}
+	*buf = neigh;
+
+	return sizeof(*neigh);
+}
+
 static bool l3_equal(const struct nexthop *a, const struct nexthop *b) {
 	const struct nexthop_info_l3 *l3_a = nexthop_info_l3(a);
 	const struct nexthop_info_l3 *l3_b = nexthop_info_l3(b);
@@ -249,11 +473,13 @@ static bool l3_equal(const struct nexthop *a, const struct nexthop *b) {
 	return false;
 }
 
-static int l3_import_info(struct nexthop *nh, const void *info) {
+static int
+l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const void *info) {
 	struct nexthop_info_l3 priv = *nexthop_info_l3(nh);
 	const struct gr_nexthop_info_l3 *pub = info;
 	struct nexthop_key old_key, key;
 	bool has_old_addr, has_new_addr;
+	bool moved = false;
 	int ret;
 
 	priv.flags = pub->flags;
@@ -278,15 +504,6 @@ static int l3_import_info(struct nexthop *nh, const void *info) {
 		return errno_set(ENOPROTOOPT);
 	}
 
-	if (!rte_is_zero_ether_addr(&pub->mac)) {
-		if (pub->af == GR_AF_UNSPEC)
-			return errno_set(EINVAL);
-
-		priv.mac = pub->mac;
-		priv.state = GR_NH_S_REACHABLE;
-		priv.last_reply = clock_ns();
-	}
-
 	// Check that the new address isn't already in use by a different nexthop
 	has_new_addr = pub->ipv4 != 0 || !rte_ipv6_addr_is_unspec(&pub->ipv6);
 	if (has_new_addr) {
@@ -297,8 +514,25 @@ static int l3_import_info(struct nexthop *nh, const void *info) {
 	}
 
 	has_old_addr = priv.ipv4 != 0 || !rte_ipv6_addr_is_unspec(&priv.ipv6);
-	if (has_old_addr)
-		set_nexthop_key(&old_key, priv.af, nh->vrf_id, nh->iface_id, &priv.addr);
+	if (has_old_addr) {
+		set_nexthop_key(
+			&old_key, priv.af, old_base->vrf_id, old_base->iface_id, &priv.addr
+		);
+		moved = old_base->iface_id != nh->iface_id || !has_new_addr
+			|| memcmp(&old_key, &key, sizeof(old_key)) != 0;
+	}
+
+	if (moved) {
+		// What is known about the previous neighbor does not apply to the new one.
+		memset(&priv.mac, 0, sizeof(priv.mac));
+		priv.state = GR_NH_S_NEW;
+		priv.neigh_flags = 0;
+		priv.neigh_announced = false;
+		priv.last_reply = 0;
+		priv.last_request = 0;
+		priv.ucast_probes = 0;
+		priv.bcast_probes = 0;
+	}
 
 	// Copy new fields in the private info section.
 	priv.ipv6 = pub->ipv6; // ipv6 encompasses ipv4
@@ -315,9 +549,19 @@ static int l3_import_info(struct nexthop *nh, const void *info) {
 	if (has_old_addr && (!has_new_addr || memcmp(&old_key, &key, sizeof(old_key)) != 0))
 		rte_hash_del_key(l3_hash, &old_key);
 
+	if (moved) {
+		struct nexthop old = *nh;
+		old.base = *old_base;
+		nexthop_l3_neigh_withdraw(&old);
+	}
+
 	*nexthop_info_l3(nh) = priv;
 
-	// Dynamically learned nexthops are the only ones that age out.
+	// The held packets were waiting for the previous neighbor.
+	if (moved)
+		nexthop_l3_hold_queue_flush(nh);
+
+	// Dynamically learned neighbors are the only ones that age out.
 	nexthop_l3_ageing_update(nh);
 
 	return 0;
@@ -359,16 +603,27 @@ static struct nexthop_type_ops l3_nh_ops = {
 	.to_api = l3_to_api,
 };
 
+// Compute the time at which a reachable neighbor becomes stale.
+//
+// Multiply the lifetime by a random factor between 0.5 and 1.5 to avoid probing
+// all neighbors at the same time (RFC 4861, section 6.3.2). The factor changes
+// after every reply but it must be the same when called again in between.
+static gr_clock_ns_t l3_stale_deadline(const struct nexthop *nh) {
+	gr_clock_ns_t lifetime = nh_conf.lifetime_reachable_sec * GR_NS_PER_S;
+	const struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+	uint32_t rand = rte_hash_crc_8byte(l3->last_reply, (uintptr_t)nh);
+
+	return l3->last_reply + lifetime / 2 + (lifetime / 1024) * (rand % 1024);
+}
+
 static bool l3_age(struct nexthop *nh) {
 	const struct iface *vrf = iface_from_id(nh->vrf_id);
 	struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
 	const struct nexthop_af_ops *ops;
 	gr_clock_ns_t now = clock_ns();
 	unsigned probes, max_probes;
-	time_t reply_age;
 
 	ops = af_ops[l3->af];
-	reply_age = (now - l3->last_reply) / GR_NS_PER_S;
 	max_probes = nh_conf.max_ucast_probes + nh_conf.max_bcast_probes;
 	probes = l3->ucast_probes + l3->bcast_probes;
 
@@ -393,8 +648,18 @@ static bool l3_age(struct nexthop *nh) {
 			l3->failed_since = now;
 			l3->expired = false;
 			nexthop_l3_hold_queue_flush(nh);
+			nexthop_l3_neigh_notify(nh);
 		} else {
-			if (ops->solicit(nh) < 0)
+			uint8_t ucast_probes = l3->ucast_probes;
+			uint8_t bcast_probes = l3->bcast_probes;
+
+			if (ops->solicit(nh) < 0) {
+				if (errno == ENOBUFS || errno == ENOMEM) {
+					// The neighbor is not to blame for a probe that
+					// was never sent. Try again in one second.
+					l3->ucast_probes = ucast_probes;
+					l3->bcast_probes = bcast_probes;
+				}
 				LOG_RATELIMIT(
 					ERR,
 					solicit_failed,
@@ -404,12 +669,12 @@ static bool l3_age(struct nexthop *nh) {
 					vrf ? vrf->name : "?",
 					strerror(errno)
 				);
+			}
 		}
 		break;
 	case GR_NH_S_REACHABLE:
-		if (reply_age > nh_conf.lifetime_reachable_sec) {
+		if (now >= l3_stale_deadline(nh))
 			l3->state = GR_NH_S_STALE;
-		}
 		break;
 	case GR_NH_S_FAILED:
 		return (now - l3->failed_since) / GR_NS_PER_S > nh_conf.lifetime_unreachable_sec;
@@ -417,11 +682,10 @@ static bool l3_age(struct nexthop *nh) {
 	return false;
 }
 
-// Compute the absolute deadline of the next ageing check of a learned nexthop.
+// Compute the absolute deadline of the next ageing check of a learned neighbor.
 // Returns 0 if the nexthop does not need to be checked again.
 static gr_clock_ns_t l3_ageing_deadline(const struct nexthop *nh) {
 	const struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
-	gr_clock_ns_t deadline, lifetime;
 
 	switch (l3->state) {
 	case GR_NH_S_NEW:
@@ -431,20 +695,15 @@ static gr_clock_ns_t l3_ageing_deadline(const struct nexthop *nh) {
 		// Send one probe per second.
 		return clock_ns() + GR_NS_PER_S;
 	case GR_NH_S_REACHABLE:
-		lifetime = nh_conf.lifetime_reachable_sec;
-		deadline = l3->last_reply;
-		break;
+		return l3_stale_deadline(nh);
 	case GR_NH_S_FAILED:
-		lifetime = nh_conf.lifetime_unreachable_sec;
-		deadline = l3->failed_since;
-		break;
-	default:
-		return 0;
+		// l3_age() compares whole seconds. Fire at the first second where the
+		// age is greater than the lifetime.
+		return l3->failed_since + GR_NS_PER_S
+			+ nh_conf.lifetime_unreachable_sec * GR_NS_PER_S;
 	}
 
-	// l3_age() compares whole seconds: (now - deadline) / GR_NS_PER_S > lifetime.
-	// Fire at the first second where this condition becomes true.
-	return deadline + (lifetime + 1) * GR_NS_PER_S;
+	return 0;
 }
 
 static void l3_ageing_cb(evutil_socket_t, short /*what*/, void *priv) {
@@ -454,10 +713,15 @@ static void l3_ageing_cb(evutil_socket_t, short /*what*/, void *priv) {
 	l3->ageing_state = GR_NH_S_NEW;
 
 	if (l3_age(nh)) {
+		if (nh->origin != GR_NH_ORIGIN_LEARN) {
+			// Only the neighbor is gone. It will be resolved again when
+			// there is traffic for this nexthop.
+			nexthop_l3_neigh_del(nh);
+			return;
+		}
 		if (!l3->expired) {
 			const struct nexthop_af_ops *ops = nexthop_af_ops_from_nh(nh);
 			ops->cleanup_learned(nh);
-			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 			l3->expired = true;
 		}
 		if (nh->ref_count == 1) {
@@ -476,7 +740,7 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 	gr_clock_ns_t deadline, delay, now;
 	struct timeval tv;
 
-	if (nh->origin != GR_NH_ORIGIN_LEARN) {
+	if (!(l3->neigh_flags & GR_NEIGH_F_LEARN)) {
 		// Not (or no longer) dynamically learned: stop ageing.
 		if (l3->ageing_ev != NULL) {
 			event_free(l3->ageing_ev);
@@ -496,8 +760,9 @@ static void l3_ageing_arm(struct nexthop *nh, bool force) {
 	}
 
 	if (!force && l3->ageing_state == l3->state) {
-		// Within a state, the deadline never moves earlier: the pending
-		// timer fires first and computes the next one when it does.
+		// The pending timer computes the next deadline when it fires. A
+		// reply may have moved it earlier because of the random factor, but
+		// the timer cannot fire later than the maximum lifetime.
 		return;
 	}
 
@@ -565,8 +830,7 @@ void nexthop_l3_ageing_rearm_all(void) {
 		return;
 
 	while (rte_hash_iterate(l3_hash, &key, (void **)&nh, &next) >= 0) {
-		if (nh->origin == GR_NH_ORIGIN_LEARN)
-			l3_ageing_arm(nh, true);
+		l3_ageing_arm(nh, true);
 	}
 }
 
@@ -591,6 +855,9 @@ static struct module module = {
 };
 
 RTE_INIT(init) {
+	event_serializer(GR_EVENT_NEIGH_ADD, neigh_serialize);
+	event_serializer(GR_EVENT_NEIGH_DEL, neigh_serialize);
+	event_serializer(GR_EVENT_NEIGH_UPDATE, neigh_serialize);
 	module_register(&module);
 	nexthop_type_ops_register(GR_NH_T_L3, &l3_nh_ops);
 }

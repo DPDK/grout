@@ -112,16 +112,12 @@ err:
 enum {
 	L3_COL_FAMILY,
 	L3_COL_ADDR,
-	L3_COL_STATE,
-	L3_COL_MAC,
 	L3_COL_FLAGS,
 };
 
 static void add_columns_l3(struct gr_table *table, unsigned *cols) {
 	cols[L3_COL_FAMILY] = gr_table_column(table, "FAMILY", GR_DISP_LEFT);
 	cols[L3_COL_ADDR] = gr_table_column(table, "ADDR", GR_DISP_LEFT);
-	cols[L3_COL_STATE] = gr_table_column(table, "STATE", GR_DISP_LEFT);
-	cols[L3_COL_MAC] = gr_table_column(table, "MAC", GR_DISP_LEFT);
 	cols[L3_COL_FLAGS] = gr_table_column(table, "FLAGS", GR_DISP_STR_ARRAY);
 }
 
@@ -154,9 +150,6 @@ static void fill_table_l3(struct gr_table *table, const unsigned *cols, const vo
 			);
 		else
 			gr_table_cell(table, cols[L3_COL_ADDR], ADDR_F, ADDR_W(l3->af), &l3->addr);
-		gr_table_cell(table, cols[L3_COL_STATE], "%s", gr_nh_state_name(l3->state));
-		if (l3->state == GR_NH_S_REACHABLE)
-			gr_table_cell(table, cols[L3_COL_MAC], ETH_F, &l3->mac);
 	}
 	format_nh_flags(flags, sizeof(flags), l3->flags);
 	if (flags[0] != 0)
@@ -181,9 +174,6 @@ static void fill_object_l3(struct gr_object *o, const void *info) {
 			);
 		else
 			gr_object_field(o, "addr", 0, ADDR_F, ADDR_W(l3->af), &l3->addr);
-		gr_object_field(o, "state", 0, "%s", gr_nh_state_name(l3->state));
-		if (l3->state == GR_NH_S_REACHABLE)
-			gr_object_field(o, "mac", 0, ETH_F, &l3->mac);
 	}
 	format_nh_flags(flags, sizeof(flags), l3->flags);
 	if (flags[0] != 0)
@@ -387,10 +377,6 @@ static cmd_status_t nh_l3_add(struct gr_api_client *c, const struct ec_pnode *p)
 
 	if (arg_iface(c, p, "IFACE", GR_IFACE_TYPE_UNDEF, &req->nh.iface_id) < 0)
 		goto out;
-	if (arg_eth_addr(p, "MAC", &l3->mac) < 0 && errno != ENOENT)
-		goto out;
-	if (arg_str(p, "remote"))
-		l3->flags |= GR_NH_F_REMOTE;
 
 	if (gr_api_client_send_recv(c, GR_NH_ADD, len, req, NULL) < 0)
 		goto out;
@@ -436,19 +422,8 @@ static cmd_status_t nh_del(struct gr_api_client *c, const struct ec_pnode *p) {
 	return CMD_SUCCESS;
 }
 
-static cmd_status_t nh_flush(struct gr_api_client *c, const struct ec_pnode *p) {
-	const char *origin = arg_str(p, "ORIGIN");
-	struct gr_nh_flush_req req = {};
-
-	if (origin == NULL)
-		return CMD_ERROR;
-
-	if (strcmp(origin, "learn") == 0)
-		req.origin = GR_NH_ORIGIN_LEARN;
-	else if (strcmp(origin, "static") == 0)
-		req.origin = GR_NH_ORIGIN_STATIC;
-	else
-		return CMD_ERROR;
+static cmd_status_t nh_flush(struct gr_api_client *c, const struct ec_pnode *) {
+	struct gr_nh_flush_req req = {.origin = GR_NH_ORIGIN_STATIC};
 
 	if (gr_api_client_send_recv(c, GR_NH_FLUSH, sizeof(req), &req, NULL) < 0)
 		return CMD_ERROR;
@@ -619,13 +594,14 @@ static int ctx_init(struct ec_node *root) {
 			ec_node_uint("MAX", 1, UINT32_MAX, 10)
 		),
 		with_help(
-			"Reachable next hop lifetime in seconds after last probe reply received "
-			"before it is marked as STALE.",
+			"Average reachable next hop lifetime in seconds after last probe reply "
+			"received before it is marked as STALE. The actual value is random, "
+			"between 0.5 and 1.5 times the average.",
 			ec_node_uint("LIFE", 1, UINT32_MAX, 10)
 		),
 		with_help(
-			"Duration in seconds after last unreplied probe was sent before it is "
-			"destroyed.",
+			"Duration in seconds before an unreachable neighbor is forgotten, if "
+			"there is no traffic for it.",
 			ec_node_uint("UNREACH", 1, UINT32_MAX, 10)
 		),
 		with_help(
@@ -656,14 +632,12 @@ static int ctx_init(struct ec_node *root) {
 
 	ret = CLI_COMMAND(
 		NEXTHOP_ADD_CTX(root),
-		"l3 iface IFACE [(id ID),(address IP),(mac MAC),(remote)]",
+		"l3 iface IFACE [(id ID),(address IP)]",
 		nh_l3_add,
 		"Add a new L3 nexthop.",
 		with_help("IPv4/6 address.", ec_node_re("IP", IP_ANY_RE)),
-		with_help("Ethernet address.", ec_node_re("MAC", ETH_ADDR_RE)),
 		with_help("Nexthop ID.", ec_node_uint("ID", 1, UINT32_MAX - 1, 10)),
-		with_help("Output interface.", ec_node_dyn("IFACE", complete_iface_names, NULL)),
-		with_help("Mark as remote (EVPN).", ec_node_str("remote", "remote"))
+		with_help("Output interface.", ec_node_dyn("IFACE", complete_iface_names, NULL))
 	);
 	if (ret < 0)
 		return ret;
@@ -708,23 +682,11 @@ static int ctx_init(struct ec_node *root) {
 		return ret;
 	ret = CLI_COMMAND(
 		NEXTHOP_CTX(root),
-		"flush origin ORIGIN",
+		"flush origin static",
 		nh_flush,
 		"Flush all nexthops with the given origin.",
-		with_help(
-			"Nexthop origin.",
-			EC_NODE_OR(
-				"ORIGIN",
-				with_help(
-					"Dynamically learned from ARP/NDP.",
-					ec_node_str("learn", "learn")
-				),
-				with_help(
-					"Statically configured by user.",
-					ec_node_str("static", "static")
-				)
-			)
-		)
+		with_help("Nexthop origin.", ec_node_str("origin", "origin")),
+		with_help("Statically configured by user.", ec_node_str("static", "static"))
 	);
 	if (ret < 0)
 		return ret;

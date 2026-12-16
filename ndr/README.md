@@ -61,8 +61,8 @@ The scenarios must run **without FRR and without ARP/NDP**. All next hops are
 static and every MAC address is hardcoded:
 
 - The `.grcli` file sets a deterministic MAC on each grout port (`interface set
-  port pN mac ...`) and puts the same hardcoded MAC in every next hop (`nexthop
-  add l3 ... mac ...`).
+  port pN mac ...`) and a static neighbor with a hardcoded MAC for every next hop
+  (`neigh add ... mac ... iface ...`).
 
 - The `.py` traffic profile builds every frame with an explicit `Ether(src=...,
   dst=...)`.

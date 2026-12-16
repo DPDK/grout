@@ -165,13 +165,13 @@ ip netns exec host-b ping -c1 -W1 10.0.0.1
 ip netns exec host-b ping -i0.1 -c3 -W1 10.0.0.2
 ip netns exec host-a ping -i0.1 -c3 -W1 10.0.0.3
 
-# -- Wait for remote nexthop to be installed via DPLANE_OP_NEIGH_IP_INSTALL ---
-wait_event -t 10 "nh new:.*addr=10.0.0.2.*flags=.*remote"
+# -- Wait for remote neighbor to be installed via DPLANE_OP_NEIGH_IP_INSTALL ---
+wait_event -t 10 "neigh add: iface=br100 addr=10.0.0.2 .* extern"
 
 arp_suppress_fail() {
 	local msg="$*"
 
-	grcli nexthop show
+	grcli neigh show
 	vtysh -c "show evpn arp-cache vni 100"
 	ip -n evpn-peer neigh show dev br100
 	ip -n evpn-peer neigh show dev vxlan100
@@ -226,6 +226,29 @@ check_arp_suppression host-b host-a 10.0.0.2
 # 2 mac/ip routes exported by grout.
 check_arp_suppression host-a host-b 10.0.0.3
 
+# Remote hosts have a host route. Packets do not go through the control plane.
+grcli -j route get 10.0.0.2 | jq -e '.nexthop.addr == "10.0.0.2"' ||
+	arp_suppress_fail "No host route for EVPN neighbor 10.0.0.2"
+
+# -- Remove an EVPN neighbor that is also a gateway ----------------------------
+grcli nexthop add l3 iface br100 address 10.0.0.2 id 4242
+grcli route add 10.99.0.0/16 via id 4242
+mark_events
+vtysh -N evpn-peer -c "configure terminal" -c "router bgp 65000" \
+	-c "address-family l2vpn evpn" -c "no advertise-all-vni"
+wait_event -t 10 "neigh del: iface=br100 addr=10.0.0.2 .* extern"
+grcli -j nexthop show id 4242 | jq -e '.addr == "10.0.0.2"' ||
+	fail "gateway was deleted along with the EVPN neighbor"
+grcli -j route get 10.99.0.1 | jq -e '.nexthop.addr == "10.0.0.2"' ||
+	fail "route was deleted along with the EVPN neighbor"
+mark_events
+vtysh -N evpn-peer -c "configure terminal" -c "router bgp 65000" \
+	-c "address-family l2vpn evpn" -c "advertise-all-vni"
+wait_event -t 10 "flood add:.*172.16.0.1.*vni=100"
+ip netns exec host-a ping -c1 -W1 10.0.0.4
+wait_event -t 10 "neigh add: iface=br100 addr=10.0.0.2 .* extern"
+grcli nexthop del 4242
+
 # -- Final connectivity check through overlay ----------------------------------
 ip netns exec host-b ping -i0.1 -c3 -W1 10.0.0.2
 ip netns exec host-a ping -i0.1 -c3 -W1 10.0.0.3
@@ -235,18 +258,15 @@ ip netns exec host-a ping -i0.1 -c3 -W1 10.0.0.3
 # The announcement must cross the bridge despite the cached remote nexthop.
 ip -n host-a addr add 10.0.0.99/32 dev x-p1
 ip netns exec host-a ping -I 10.0.0.99 -c1 -W1 10.0.0.4
-wait_event -t 10 "nh new:.*addr=10.0.0.99.*flags=.*remote"
-grcli -j nexthop show type l3 |
-	jq -e 'any(.[]; .addr == "10.0.0.99" and .origin == "zebra" and (.flags | index("remote") != null))' ||
-	arp_suppress_fail "VIP was not installed as a remote neighbor before move"
+wait_event -t 10 "neigh add: iface=br100 addr=10.0.0.99 .* extern"
 ip -n host-a addr del 10.0.0.99/32 dev x-p1
 ip -n host-b addr add 10.0.0.99/32 dev x-p1
 ip netns exec host-b arping -U -c3 -w3 -I x-p1 10.0.0.99
 
 mac=$(ip netns exec host-b cat /sys/class/net/x-p1/address)
 attempts=0
-while ! grcli -j nexthop show type l3 |
-	jq -e --arg mac "$mac" 'any(.[]; .addr == "10.0.0.99" and .origin == "learn" and .mac == $mac)' >/dev/null; do
+while ! grcli -j neigh show learn |
+	jq -e --arg mac "$mac" 'any(.[]; .addr == "10.0.0.99" and .mac == $mac)' >/dev/null; do
 	if [ "$attempts" -ge 10 ]; then
 		arp_suppress_fail "VIP did not become a local neighbor after move"
 	fi
@@ -264,3 +284,20 @@ while ! vtysh -N evpn-peer -c 'show evpn arp-cache vni 100 json' |
 done
 ip netns exec host-a ping -c3 -W1 10.0.0.99 ||
 	arp_suppress_fail "VIP unreachable from former owner's VTEP after move"
+
+# Zebra must forget a local neighbor when it is removed from grout.
+vtysh -c 'show evpn arp-cache vni 100 json' |
+	jq -e '."10.0.0.99" | select(.type == "local")' ||
+	arp_suppress_fail "VIP is not a local neighbor in zebra"
+mark_events
+grcli neigh flush learn
+wait_event "neigh del: iface=br100 addr=10.0.0.99 "
+attempts=0
+while vtysh -c 'show evpn arp-cache vni 100 json' |
+	jq -e '."10.0.0.99" | select(.type == "local" and .state == "active")' >/dev/null; do
+	if [ "$attempts" -ge 10 ]; then
+		arp_suppress_fail "VIP was not removed from zebra"
+	fi
+	sleep 1
+	attempts=$((attempts + 1))
+done

@@ -46,18 +46,24 @@ static int nh4_promote(struct nexthop *nh, uint16_t iface_id) {
 	gr_nh_state_t state = l3->state;
 
 	if (old_iface_id != iface_id) {
+		// The owner of the neighbor has chosen the interface.
+		if (l3->neigh_flags & (GR_NEIGH_F_STATIC | GR_NEIGH_F_EXTERN))
+			return 0;
 		if (nh->ref_count != 1)
 			return errno_set(EBUSY);
+		nexthop_l3_neigh_withdraw(nh);
 		nh->iface_id = iface_id;
 		l3->state = GR_NH_S_NEW;
 		memset(&l3->mac, 0, sizeof(l3->mac));
 	}
 
 	if (rib4_insert(nh->vrf_id, l3->ipv4, 32, GR_NH_ORIGIN_INTERNAL, nh) < 0) {
+		int err = errno;
 		nh->iface_id = old_iface_id;
 		l3->state = state;
 		l3->mac = mac;
-		return -errno;
+		nexthop_l3_neigh_notify(nh);
+		return errno_set(err);
 	}
 
 	l3->snoop_only = false;
@@ -67,7 +73,6 @@ static int nh4_promote(struct nexthop *nh, uint16_t iface_id) {
 		l3->last_request = 0;
 		l3->ucast_probes = 0;
 		l3->bcast_probes = 0;
-		event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 	}
 	return 0;
 }
@@ -121,7 +126,6 @@ static void nh4_resolve_cb(void *obj, uintptr_t, const struct control_queue_drai
 				&(struct gr_nexthop_info_l3) {
 					.af = GR_AF_IP4,
 					.ipv4 = dst,
-					.flags = GR_NH_F_NEIGH,
 				}
 			);
 			if (remote == NULL) {
@@ -175,7 +179,7 @@ static void nh4_resolve_cb(void *obj, uintptr_t, const struct control_queue_drai
 	}
 
 hold:
-	if (l3->state == GR_NH_S_REACHABLE) {
+	if (nexthop_l3_is_resolved(l3)) {
 		// The nexthop may have become reachable while the packet was
 		// passed from the datapath to here. Re-send it to datapath.
 		const struct nexthop_af_ops *ops = nexthop_af_ops_from_mbuf(m);
@@ -190,6 +194,7 @@ hold:
 		if (l3->state != GR_NH_S_PENDING) {
 			arp_output_request_solicit(nh);
 			l3->state = GR_NH_S_PENDING;
+			l3->neigh_flags = GR_NEIGH_F_LEARN;
 			nexthop_l3_ageing_update(nh);
 		}
 		return;
@@ -216,6 +221,18 @@ static bool arp_sender_is_connected(const struct iface *iface, ip4_addr_t sip) {
 	}
 
 	return false;
+}
+
+static void nh4_add_host_route(struct nexthop *nh) {
+	const struct iface *iface = iface_from_id(nh->iface_id);
+	const struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+
+	if (iface == NULL || !arp_sender_is_connected(iface, l3->ipv4))
+		return;
+
+	// There may already be an explicit route for this address.
+	if (nh4_promote(nh, nh->iface_id) < 0)
+		LOG(DEBUG, IP4_F ": %s", &l3->ipv4, strerror(errno));
 }
 
 void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *drain) {
@@ -258,8 +275,6 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			&(struct gr_nexthop_info_l3) {
 				.af = GR_AF_IP4,
 				.ipv4 = sip,
-				.mac = arp->arp_data.arp_sha,
-				.flags = GR_NH_F_NEIGH,
 			}
 		);
 		if (nh == NULL) {
@@ -268,6 +283,7 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			);
 			goto free;
 		}
+		nexthop_l3_neigh_set(nh, &arp->arp_data.arp_sha, GR_NEIGH_F_LEARN);
 		nexthop_info_l3(nh)->snoop_only = snoop_only;
 		// Snoop-only neighbors belong in the neighbor cache, not the FIB.
 		if (!snoop_only
@@ -294,18 +310,10 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			}
 		}
 		// Only refresh a nexthop reachable through the interface the
-		// packet was received on. Never overwrite a local address, a
-		// remote (EVPN) nexthop, or a neighbor reachable through another
-		// interface.
-		if (nh->iface_id == iface->id && !(l3->flags & (GR_NH_F_LOCAL | GR_NH_F_REMOTE))) {
-			l3->last_reply = clock_ns();
-			l3->state = GR_NH_S_REACHABLE;
-			l3->ucast_probes = 0;
-			l3->bcast_probes = 0;
-			l3->mac = arp->arp_data.arp_sha;
-			nexthop_l3_ageing_update(nh);
-			if (nh->origin != GR_NH_ORIGIN_INTERNAL)
-				event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
+		// packet was received on. Never overwrite a local address or a
+		// neighbor with an explicit owner.
+		if (nh->iface_id == iface->id && (l3->neigh_flags & ~GR_NEIGH_F_LEARN) == 0) {
+			nexthop_l3_neigh_set(nh, &arp->arp_data.arp_sha, GR_NEIGH_F_LEARN);
 		}
 	}
 
@@ -332,17 +340,8 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 	}
 
 	// Flush all held packets.
-	if (nh != NULL) {
-		nexthop_l3_hold_queue_foreach (held, nh) {
-			const struct nexthop_af_ops *ops;
-
-			ops = nexthop_af_ops_from_mbuf(held);
-			gr_assert(ops != NULL);
-			if (ops->resubmit(held, nh) < 0)
-				rte_pktmbuf_free(held);
-		}
-		nexthop_l3_hold_queue_reset(nh);
-	}
+	if (nh != NULL)
+		nexthop_l3_hold_queue_resubmit(nh);
 
 free:
 	rte_pktmbuf_free(m);
@@ -354,6 +353,7 @@ static struct nexthop_af_ops nh_ops = {
 	.cleanup_routes = rib4_cleanup,
 	.cleanup_routes_iface = rib4_cleanup_iface_nexthops,
 	.cleanup_learned = rib4_cleanup_learned,
+	.add_host_route = nh4_add_host_route,
 	.resubmit = ip_resubmit_cb,
 };
 

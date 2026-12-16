@@ -75,7 +75,7 @@ custom_target(
 # The list is hardcoded since we can't run grcli during meson configuration.
 grcli_commands = [
   'address', 'affinity', 'capture', 'conntrack', 'dnat44', 'events', 'fdb', 'flood',
-  'graph', 'interface', 'log', 'nexthop', 'route', 'router-advert',
+  'graph', 'interface', 'log', 'neigh', 'nexthop', 'route', 'router-advert',
   'snat44', 'stats', 'trace', 'tunsrc',
 ]
 

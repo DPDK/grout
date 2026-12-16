@@ -15,12 +15,19 @@ grcli address add 172.16.1.1/24 iface p1
 grcli address add fd00:1::1/64 iface p1
 grcli address add 172.16.2.1/24 iface p2
 
-grcli nexthop add l3 iface p0 id 10 address 172.16.0.2 mac 02:00:00:00:00:02
-grcli nexthop add l3 iface p1 id 11 address 172.16.1.2 mac 02:00:00:00:01:02
-grcli nexthop add l3 iface p1 id 12 address 172.16.1.3 mac 02:00:00:00:01:03
-grcli nexthop add l3 iface p1 id 13 address 172.16.1.4 mac 02:00:00:00:01:04
-grcli nexthop add l3 iface p1 id 14 address 172.16.1.5 mac 02:00:00:00:01:05
-grcli nexthop add l3 iface p1 id 16 address fd00:1::2 mac 02:00:00:00:01:02
+grcli nexthop add l3 iface p0 id 10 address 172.16.0.2
+
+grcli neigh add 172.16.0.2 mac 02:00:00:00:00:02 iface p0
+grcli nexthop add l3 iface p1 id 11 address 172.16.1.2
+grcli neigh add 172.16.1.2 mac 02:00:00:00:01:02 iface p1
+grcli nexthop add l3 iface p1 id 12 address 172.16.1.3
+grcli neigh add 172.16.1.3 mac 02:00:00:00:01:03 iface p1
+grcli nexthop add l3 iface p1 id 13 address 172.16.1.4
+grcli neigh add 172.16.1.4 mac 02:00:00:00:01:04 iface p1
+grcli nexthop add l3 iface p1 id 14 address 172.16.1.5
+grcli neigh add 172.16.1.5 mac 02:00:00:00:01:05 iface p1
+grcli nexthop add l3 iface p1 id 16 address fd00:1::2
+grcli neigh add fd00:1::2 mac 02:00:00:00:01:02 iface p1
 grcli nexthop add group id 20 member 10 member 11
 grcli nexthop add group id 21 member 12
 grcli nexthop add group id 22 member 10 member 13 member 14
@@ -68,7 +75,8 @@ grcli nexthop add group id 17 member 10 && fail "blackhole 17 became a group"
 grcli nexthop add blackhole id 10 && fail "nexthop 10 became a blackhole"
 grcli nexthop add group id 10 member 11 && fail "nexthop 10 became a group"
 grcli nexthop add blackhole id 20 && fail "group 20 became a blackhole"
-grcli nexthop add l3 iface p0 id 10 address 172.16.0.2 mac 02:00:00:00:00:03
+grcli nexthop add l3 iface p0 id 10 address 172.16.0.2
+grcli neigh add 172.16.0.2 mac 02:00:00:00:00:03 iface p0
 grcli nexthop del 17
 # Once it is deleted, its ID can be given to a nexthop of another type.
 grcli nexthop add l3 iface p0 id 17 address 172.16.0.7
@@ -78,7 +86,8 @@ has_route 10.0.0.0/24 || fail "route via nexthop 10 deleted"
 check_members 20 '[10,11]'
 
 # A nexthop which no route and no group references.
-grcli nexthop add l3 iface p1 id 15 address 172.16.1.6 mac 02:00:00:00:01:06
+grcli nexthop add l3 iface p1 id 15 address 172.16.1.6
+grcli neigh add 172.16.1.6 mac 02:00:00:00:01:06 iface p1
 grcli nexthop del 15
 has_nexthop 15 && fail "nexthop 15 still present"
 
@@ -126,7 +135,8 @@ has_route 172.16.2.0/24 v1 || fail "connected route of v1 deleted"
 # The nexthops of an interface which no route uses.
 port_add p3
 grcli address add 172.16.3.1/24 iface p3
-grcli nexthop add l3 iface p3 id 18 address 172.16.3.2 mac 02:00:00:00:03:02
+grcli nexthop add l3 iface p3 id 18 address 172.16.3.2
+grcli neigh add 172.16.3.2 mac 02:00:00:00:03:02 iface p3
 grcli interface del p3
 has_nexthop 18 && fail "nexthop 18 still present"
 has_route 10.0.0.0/24 || fail "route via nexthop 10 deleted"

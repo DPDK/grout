@@ -31,7 +31,11 @@ static bool srv6_output_nh_equal(const struct nexthop *a, const struct nexthop *
 	return true;
 }
 
-static int srv6_output_nh_import_info(struct nexthop *nh, const void *info) {
+static int srv6_output_nh_import_info(
+	struct nexthop *nh,
+	const struct gr_nexthop_base * /*old_base*/,
+	const void *info
+) {
 	struct nexthop_info_srv6_output *priv = nexthop_info_srv6_output(nh);
 	const struct gr_nexthop_info_srv6 *pub = info;
 	struct rte_ipv6_addr *seglist, *tmp;
@@ -116,13 +120,13 @@ static struct api_out srv6_tunsrc_set(const void *request, struct api_ctx *ctx) 
 	struct gr_nexthop_info_l3 l3 = {
 		.af = GR_AF_IP6,
 		.flags = GR_NH_F_LOCAL | GR_NH_F_LINK,
-		.state = GR_NH_S_REACHABLE,
 		.ipv6 = req->addr,
 		.prefixlen = 128,
 	};
 
 	if ((nh = nexthop_new(&base, &l3)) == NULL)
 		return api_out(errno, 0, NULL);
+	nexthop_info_l3(nh)->state = GR_NH_S_REACHABLE;
 
 	old_nh = tunsrc_nh;
 	tunsrc_nh = nh;

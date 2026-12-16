@@ -8,6 +8,7 @@
 
 #include <gr_assert.h>
 #include <gr_macro.h>
+#include <gr_neigh.h>
 #include <gr_net_types.h>
 #include <gr_nexthop.h>
 
@@ -47,6 +48,11 @@ static_assert(sizeof(struct nexthop) <= (RTE_CACHE_LINE_MIN_SIZE * 2));
 GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	BASE(gr_nexthop_info_l3);
 
+	// Neighbor, exposed in the API as struct gr_neigh.
+	struct rte_ether_addr mac;
+	gr_nh_state_t state;
+	gr_neigh_flags_t neigh_flags; // Zero when there is no neighbor.
+
 	gr_clock_ns_t last_reply; //!< timestamp when last update was received
 	gr_clock_ns_t last_request;
 	gr_clock_ns_t failed_since;
@@ -63,6 +69,8 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	_Atomic(uint16_t) held_pkts;
 	// State for which the ageing timer is armed, GR_NH_S_NEW when not armed.
 	gr_nh_state_t ageing_state;
+	// Set when GR_EVENT_NEIGH_ADD has been sent without GR_EVENT_NEIGH_DEL since.
+	bool neigh_announced;
 	struct rte_mbuf *held_pkts_head;
 	struct rte_mbuf *held_pkts_tail;
 
@@ -71,17 +79,51 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	// model bypass). Control plane only.
 	vec uint16_t *exposed_iface_ids;
 
-	// Ageing timer. Only allocated for dynamically learned nexthops.
+	// Ageing timer. Only allocated for dynamically learned neighbors.
 	struct event *ageing_ev;
 });
 
-// Arm, rearm or stop the ageing timer of an L3 nexthop according to its
-// origin and current state. The timer is only rearmed when the nexthop state
+// Check if packets can be sent to the MAC address of a neighbor. The last known
+// address of a stale neighbor remains valid until all probes have failed.
+static inline bool nexthop_l3_is_resolved(const struct nexthop_info_l3 *l3) {
+	return l3->state == GR_NH_S_REACHABLE || l3->state == GR_NH_S_STALE;
+}
+
+// Arm, rearm or stop the ageing timer of an L3 nexthop according to the
+// owner and current state of its neighbor. The timer is only rearmed when the nexthop state
 // changes; otherwise the pending timer reschedules it when it fires.
 void nexthop_l3_ageing_update(struct nexthop *);
 
-// Recompute the ageing timers of all learned L3 nexthops.
+// Recompute the ageing timers of all learned neighbors.
 void nexthop_l3_ageing_rearm_all(void);
+
+// Set the MAC address and the owner of a neighbor and mark it as reachable.
+void nexthop_l3_neigh_set(struct nexthop *, const struct rte_ether_addr *, gr_neigh_flags_t);
+
+// Add a static or extern neighbor, or replace an existing one.
+int nexthop_l3_neigh_add(const struct gr_neigh *, bool exist_ok);
+
+// Delete the neighbor held by a nexthop. The nexthop is also destroyed if nothing
+// else uses it.
+void nexthop_l3_neigh_del(struct nexthop *);
+
+// Called when an L3 nexthop is about to be destroyed. If it holds a static or
+// extern neighbor, turn it back into a learned nexthop that only exists for that
+// neighbor and return true.
+bool nexthop_l3_neigh_keep(struct nexthop *);
+
+// Notify that the MAC address, state or flags of a neighbor have changed.
+// The event type depends on the state and on what was sent previously.
+// Does nothing for local addresses and for other nexthop types.
+void nexthop_l3_neigh_notify(struct nexthop *);
+
+// Send GR_EVENT_NEIGH_DEL if the neighbor was announced. Must be called before
+// the interface or address of the nexthop is modified.
+void nexthop_l3_neigh_withdraw(struct nexthop *);
+
+// Fill the public representation of a neighbor.
+// Returns false if the nexthop does not hold a neighbor.
+bool nexthop_l3_to_neigh(const struct nexthop *, struct gr_neigh *);
 
 static inline bool nexthop_l3_hold_queue_full(const struct nexthop *nh) {
 	if (nh->type != GR_NH_T_L3)
@@ -102,6 +144,9 @@ void nexthop_l3_hold_queue_reset(struct nexthop *);
 
 // Empty the hold queue, freeing all mbufs.
 void nexthop_l3_hold_queue_flush(struct nexthop *);
+
+// Send all held packets to the resolved nexthop and empty the hold queue.
+void nexthop_l3_hold_queue_resubmit(struct nexthop *);
 
 // Iterate over all held mbufs. It is safe to mutate/free the mbufs while iterating.
 #define nexthop_l3_hold_queue_foreach(m, nh)                                                       \
@@ -207,13 +252,23 @@ static inline void nexthop_nh_decref(struct nexthop *nh) {
 	nexthop_decref(nh);
 }
 
-// Return the nexthop to the global pool regardless of its refcount.
+// Release the ID of a nexthop. Does nothing if it has none.
+void nexthop_id_put(struct nexthop *);
+
+// Return the nexthop to the global pool, unless it holds a static or extern
+// neighbor, see nexthop_l3_neigh_keep().
 void nexthop_destroy(struct nexthop *);
 
 // Destroy a nexthop even though other nexthops may still reference it: clear
 // those references, then release the one taken by nexthop_new().
 // All routes referencing the nexthop must have been deleted beforehand.
 void nexthop_force_destroy(struct nexthop *);
+
+// Internal and learned nexthops are not reported by the nexthop API.
+// They have no ID and do not generate nexthop events.
+static inline bool nexthop_is_hidden(const struct nexthop *nh) {
+	return nh->origin == GR_NH_ORIGIN_INTERNAL || nh->origin == GR_NH_ORIGIN_LEARN;
+}
 
 // Callback for nh_iter().
 typedef void (*nh_iter_cb_t)(struct nexthop *nh, void *priv);
@@ -236,6 +291,8 @@ struct nexthop_af_ops {
 	void (*cleanup_routes_iface)(uint16_t iface_id, bool notify);
 	// Delete only automatically learned host routes for this nexthop.
 	void (*cleanup_learned)(struct nexthop *);
+	// Insert an internal host route for a nexthop if it is in a connected subnet.
+	void (*add_host_route)(struct nexthop *);
 	// Callback invoked by resolve() to flush held packets when the nexthop becomes
 	// reachable.
 	int (*resubmit)(struct rte_mbuf *, struct nexthop *);
@@ -260,8 +317,13 @@ struct nexthop_type_ops {
 	void (*remove_referrers)(struct nexthop *);
 	void (*free)(struct nexthop *);
 	bool (*equal)(const struct nexthop *, const struct nexthop *);
-	// Copy public info structure to internal info structure.
-	int (*import_info)(struct nexthop *, const void *public_info);
+	// Copy public info structure to internal info structure. The base fields of
+	// the nexthop are already updated, old_base holds their previous values.
+	int (*import_info)(
+		struct nexthop *,
+		const struct gr_nexthop_base *old_base,
+		const void *public_info
+	);
 	// Convert a nexthop to its public representation in the API (including the base fields).
 	struct gr_nexthop *(*to_api)(const struct nexthop *, size_t *len);
 };

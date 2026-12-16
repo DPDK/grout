@@ -22,7 +22,7 @@
 LOG_TYPE("nexthop");
 
 #define DEFAULT_MAX_HELD_PKTS 32
-#define DEFAULT_LIFETIME_REACHABLE (20 * 60)
+#define DEFAULT_LIFETIME_REACHABLE 60
 #define DEFAULT_LIFETIME_UNREACHABLE 60
 #define DEFAULT_UCAST_PROBES 3
 #define DEFAULT_BCAST_PROBES 3
@@ -90,7 +90,7 @@ static struct id_pool *create_idpool(const struct gr_nexthop_config *c) {
 	return pid;
 }
 
-static void nexthop_id_put(struct nexthop *nh) {
+void nexthop_id_put(struct nexthop *nh) {
 	if (nh->nh_id == 0)
 		return;
 
@@ -106,7 +106,7 @@ static int nexthop_id_get(struct nexthop *nh) {
 	int ret;
 
 	// No ID for internal/learned, as we should not let user manipulate them
-	if (nh->origin == GR_NH_ORIGIN_INTERNAL || nh->origin == GR_NH_ORIGIN_LEARN) {
+	if (nexthop_is_hidden(nh)) {
 		nh->nh_id = 0;
 		return 0;
 	}
@@ -348,7 +348,7 @@ struct nexthop *nexthop_new(const struct gr_nexthop_base *base, const void *info
 
 	nexthop_incref(nh);
 
-	if (nh->origin != GR_NH_ORIGIN_INTERNAL)
+	if (!nexthop_is_hidden(nh))
 		event_push(GR_EVENT_NEXTHOP_NEW, nh);
 
 	return nh;
@@ -356,7 +356,7 @@ struct nexthop *nexthop_new(const struct gr_nexthop_base *base, const void *info
 
 int nexthop_update(struct nexthop *nh, const struct gr_nexthop_base *base, const void *info) {
 	const struct nexthop_type_ops *ops = type_ops[base->type];
-	struct gr_nexthop_base backup = nh->base;
+	struct nexthop old = *nh;
 	int ret;
 
 	if (!nexthop_type_valid(base->type))
@@ -390,19 +390,23 @@ int nexthop_update(struct nexthop *nh, const struct gr_nexthop_base *base, const
 
 	// Import type-specific info using callback
 	if (ops != NULL && ops->import_info != NULL) {
-		if ((ret = ops->import_info(nh, info)) < 0)
+		if ((ret = ops->import_info(nh, &old.base, info)) < 0)
 			goto err;
 	}
 
-	if (nh->ref_count > 0 && nh->origin != GR_NH_ORIGIN_INTERNAL)
-		event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
+	if (nh->ref_count > 0) {
+		if (nexthop_is_hidden(&old) && !nexthop_is_hidden(nh))
+			event_push(GR_EVENT_NEXTHOP_NEW, nh);
+		else if (!nexthop_is_hidden(nh))
+			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
+	}
 
 	return 0;
 
 err:
 	if (nh->ref_count == 0)
 		nexthop_id_put(nh); // nexthop was just created, release the ID
-	nh->base = backup;
+	nh->base = old.base;
 	return ret;
 }
 
@@ -509,6 +513,17 @@ static bool iface_nexthops_have_routes(uint16_t iface_id) {
 
 static void nexthop_iface_cleanup(uint32_t /*ev_type*/, const void *data) {
 	const struct iface *iface = data;
+	struct nexthop *nh = NULL;
+
+	// Static and extern neighbors do not outlive their interface.
+	while ((nh = nexthop_next(nh)) != NULL) {
+		if (nh->iface_id != iface->id || nh->type != GR_NH_T_L3)
+			continue;
+		if (nexthop_is_iface_addr(nh))
+			continue;
+		nexthop_l3_neigh_withdraw(nh);
+		nexthop_info_l3(nh)->neigh_flags = 0;
+	}
 
 	if (iface_nexthops_have_routes(iface->id))
 		nexthop_routes_cleanup_iface(iface->id, !gr_config.skip_route_events_on_iface_down);
@@ -520,12 +535,14 @@ void nexthop_destroy(struct nexthop *nh) {
 
 	gr_assert(nh->ref_count == 0);
 
+	if (nexthop_l3_neigh_keep(nh))
+		return;
+
 	gr_nh_type_t t;
 	nexthop_type_ops_foreach (t, ops) {
 		if (ops->unindex != NULL)
 			ops->unindex(nh);
 	}
-	nexthop_id_put(nh);
 
 	rte_rcu_qsbr_synchronize(gr_datapath_rcu(), RTE_QSBR_THRID_INVALID);
 
@@ -534,8 +551,12 @@ void nexthop_destroy(struct nexthop *nh) {
 	// packets already in the control queue may still reference it.
 	control_queue_drain(GR_EVENT_NEXTHOP_DELETE, nh);
 
-	if (nh->origin != GR_NH_ORIGIN_INTERNAL)
+	nexthop_l3_neigh_withdraw(nh);
+	if (!nexthop_is_hidden(nh))
 		event_push(GR_EVENT_NEXTHOP_DELETE, nh);
+
+	// Only release the ID now, subscribers need it to identify the nexthop.
+	nexthop_id_put(nh);
 
 	ops = type_ops[nh->type];
 	if (ops != NULL && ops->free != NULL)

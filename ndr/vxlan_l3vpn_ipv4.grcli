@@ -23,7 +23,8 @@ interface set port p0 mac 02:00:00:00:00:00
 # VTEP. The overlay next hop below reuses this address in the tenant VRF; being
 # in a different VRF is what prevents an encap loop.
 address add 172.16.0.1/24 iface p0
-nexthop add l3 iface p0 id 1 address 172.16.0.2 mac 02:00:00:00:01:00
+nexthop add l3 iface p0 id 1 address 172.16.0.2
+neigh add 172.16.0.2 mac 02:00:00:00:01:00 iface p0
 route add 172.16.0.2/32 via id 1
 
 # Tenant VRF: the overlay/customer routing domain.
@@ -37,11 +38,13 @@ interface add vxlan v100 vni 100 local 172.16.0.1 vrf tenant encap-vrf main mac 
 # Customer side (plain routed port) in the tenant VRF.
 interface set port p1 mac 02:00:00:00:00:01 vrf tenant
 address add 172.16.1.1/24 iface p1
-nexthop add l3 iface p1 id 2 address 172.16.1.2 mac 02:00:00:00:01:01
+nexthop add l3 iface p1 id 2 address 172.16.1.2
+neigh add 172.16.1.2 mac 02:00:00:00:01:01 iface p1
 route add 48.0.0.0/16 via id 2 vrf tenant
 
 # Overlay: EVPN-style remote next hop toward the remote VTEP, carrying the remote
 # router MAC. Its address is the tunnel endpoint (resolved in the main VRF at
 # encap time); traffic routed via it is VXLAN-encaped out p0.
-nexthop add l3 iface v100 id 3 address 172.16.0.2 mac 02:00:00:00:0b:01 remote
+nexthop add l3 iface v100 id 3 address 172.16.0.2
+neigh add 172.16.0.2 mac 02:00:00:00:0b:01 iface v100
 route add 16.0.0.0/16 via id 3 vrf tenant
