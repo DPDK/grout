@@ -452,6 +452,7 @@ rx_bond_offload_process(struct rte_graph *graph, struct rte_node *node, void **,
 		return 0;
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
+	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
 	if (rx == 0)
 		return 0;
 
@@ -499,6 +500,7 @@ uint16_t rx_bond_process(struct rte_graph *graph, struct rte_node *node, void **
 		return 0;
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
+	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
 	if (rx == 0)
 		return 0;
 
@@ -549,6 +551,7 @@ rx_bond_soft_rss_process(struct rte_graph *graph, struct rte_node *node, void **
 		return 0;
 
 	rx = rte_eth_rx_burst(ctx->rxq.port_id, ctx->rxq.queue_id, mbufs, ctx->burst_size);
+	rx_burst_histogram_inc(ctx->rxq.port_id, rx);
 	if (rx == 0)
 		return 0;
 
