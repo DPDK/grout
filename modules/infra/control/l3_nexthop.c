@@ -231,6 +231,130 @@ void nexthop_l3_hold_queue_flush(struct nexthop *nh) {
 	nexthop_l3_hold_queue_reset(nh);
 }
 
+void nexthop_l3_neigh_withdraw(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3)
+		return;
+
+	l3 = nexthop_info_l3(nh);
+	if (!l3->neigh_announced)
+		return;
+
+	l3->neigh_announced = false;
+	event_push(GR_EVENT_NEIGH_DEL, nh);
+}
+
+void nexthop_l3_neigh_notify(struct nexthop *nh) {
+	struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3)
+		return;
+
+	l3 = nexthop_info_l3(nh);
+	if (l3->neigh_flags & GR_NEIGH_F_LOCAL)
+		return;
+
+	switch (l3->state) {
+	case GR_NH_S_NEW:
+	case GR_NH_S_FAILED:
+		nexthop_l3_neigh_withdraw(nh);
+		break;
+	case GR_NH_S_PENDING:
+	case GR_NH_S_STALE:
+		// The last known MAC address remains valid until all probes have failed.
+		if (l3->neigh_announced)
+			event_push(GR_EVENT_NEIGH_UPDATE, nh);
+		break;
+	case GR_NH_S_REACHABLE:
+		if (l3->neigh_announced) {
+			event_push(GR_EVENT_NEIGH_UPDATE, nh);
+		} else {
+			l3->neigh_announced = true;
+			event_push(GR_EVENT_NEIGH_ADD, nh);
+		}
+		break;
+	}
+}
+
+void nexthop_l3_neigh_set(
+	struct nexthop *nh,
+	const struct rte_ether_addr *mac,
+	gr_neigh_flags_t flags
+) {
+	struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
+
+	l3->mac = *mac;
+	l3->neigh_flags = flags;
+	l3->last_reply = clock_ns();
+	l3->ucast_probes = 0;
+	l3->bcast_probes = 0;
+	l3->state = GR_NH_S_REACHABLE;
+
+	nexthop_l3_ageing_update(nh);
+	nexthop_l3_neigh_notify(nh);
+}
+
+bool nexthop_l3_to_neigh(const struct nexthop *nh, struct gr_neigh *neigh) {
+	const struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3)
+		return false;
+
+	l3 = nexthop_info_l3(nh);
+	if (l3->neigh_flags == 0 || l3->neigh_flags & GR_NEIGH_F_LOCAL)
+		return false;
+
+	memset(neigh, 0, sizeof(*neigh));
+	neigh->iface_id = nh->iface_id;
+	neigh->state = l3->state;
+	neigh->flags = l3->neigh_flags;
+	neigh->af = l3->af;
+	neigh->ipv6 = l3->ipv6; // ipv6 encompasses ipv4
+	neigh->mac = l3->mac;
+
+	return true;
+}
+
+static int neigh_serialize(const void *obj, void **buf) {
+	struct gr_neigh *neigh = malloc(sizeof(*neigh));
+
+	if (neigh == NULL)
+		return errno_set(ENOMEM);
+
+	if (!nexthop_l3_to_neigh(obj, neigh)) {
+		free(neigh);
+		return errno_set(EINVAL);
+	}
+	*buf = neigh;
+
+	return sizeof(*neigh);
+}
+
+void nexthop_l3_neigh_update(struct nexthop *old, struct nexthop *nh) {
+	const struct nexthop_info_l3 *old_l3;
+	struct nexthop_info_l3 *l3;
+
+	if (nh->type != GR_NH_T_L3)
+		return;
+
+	old_l3 = nexthop_info_l3(old);
+	l3 = nexthop_info_l3(nh);
+
+	if (!nexthop_equal(old, nh)) {
+		// This is now a different neighbor.
+		nexthop_l3_neigh_withdraw(old);
+		l3->neigh_announced = false;
+	} else if (
+		l3->state == old_l3->state && l3->neigh_flags == old_l3->neigh_flags
+		&& rte_is_same_ether_addr(&l3->mac, &old_l3->mac)
+	) {
+		return;
+	}
+
+	nexthop_l3_neigh_notify(nh);
+}
+
 static bool l3_equal(const struct nexthop *a, const struct nexthop *b) {
 	const struct nexthop_info_l3 *l3_a = nexthop_info_l3(a);
 	const struct nexthop_info_l3 *l3_b = nexthop_info_l3(b);
@@ -305,6 +429,7 @@ l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const
 		// What is known about the previous neighbor does not apply to the new one.
 		memset(&priv.mac, 0, sizeof(priv.mac));
 		priv.state = GR_NH_S_NEW;
+		priv.neigh_flags = 0;
 		priv.last_reply = 0;
 		priv.last_request = 0;
 		priv.ucast_probes = 0;
@@ -315,7 +440,15 @@ l3_import_info(struct nexthop *nh, const struct gr_nexthop_base *old_base, const
 		priv.mac = pub->mac;
 		priv.state = GR_NH_S_REACHABLE;
 		priv.last_reply = clock_ns();
+		if (nh->origin == GR_NH_ORIGIN_LEARN)
+			priv.neigh_flags = GR_NEIGH_F_LEARN;
+		else if (nh->origin == GR_NH_ORIGIN_STATIC)
+			priv.neigh_flags = GR_NEIGH_F_STATIC;
+		else
+			priv.neigh_flags = GR_NEIGH_F_EXTERN;
 	}
+	if (pub->flags & GR_NH_F_LOCAL)
+		priv.neigh_flags = GR_NEIGH_F_LOCAL;
 
 	// Copy new fields in the private info section.
 	priv.ipv6 = pub->ipv6; // ipv6 encompasses ipv4
@@ -414,6 +547,7 @@ static bool l3_age(struct nexthop *nh) {
 			l3->failed_since = now;
 			l3->expired = false;
 			nexthop_l3_hold_queue_flush(nh);
+			nexthop_l3_neigh_notify(nh);
 		} else {
 			if (ops->solicit(nh) < 0)
 				LOG_RATELIMIT(
@@ -612,6 +746,9 @@ static struct module module = {
 };
 
 RTE_INIT(init) {
+	event_serializer(GR_EVENT_NEIGH_ADD, neigh_serialize);
+	event_serializer(GR_EVENT_NEIGH_DEL, neigh_serialize);
+	event_serializer(GR_EVENT_NEIGH_UPDATE, neigh_serialize);
 	module_register(&module);
 	nexthop_type_ops_register(GR_NH_T_L3, &l3_nh_ops);
 }

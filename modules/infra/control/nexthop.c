@@ -350,13 +350,14 @@ struct nexthop *nexthop_new(const struct gr_nexthop_base *base, const void *info
 
 	if (nh->origin != GR_NH_ORIGIN_INTERNAL)
 		event_push(GR_EVENT_NEXTHOP_NEW, nh);
+	nexthop_l3_neigh_notify(nh);
 
 	return nh;
 }
 
 int nexthop_update(struct nexthop *nh, const struct gr_nexthop_base *base, const void *info) {
 	const struct nexthop_type_ops *ops = type_ops[base->type];
-	struct gr_nexthop_base backup = nh->base;
+	struct nexthop old = *nh;
 	int ret;
 
 	if (!nexthop_type_valid(base->type))
@@ -390,19 +391,22 @@ int nexthop_update(struct nexthop *nh, const struct gr_nexthop_base *base, const
 
 	// Import type-specific info using callback
 	if (ops != NULL && ops->import_info != NULL) {
-		if ((ret = ops->import_info(nh, &backup, info)) < 0)
+		if ((ret = ops->import_info(nh, &old.base, info)) < 0)
 			goto err;
 	}
 
-	if (nh->ref_count > 0 && nh->origin != GR_NH_ORIGIN_INTERNAL)
-		event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
+	if (nh->ref_count > 0) {
+		if (nh->origin != GR_NH_ORIGIN_INTERNAL)
+			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
+		nexthop_l3_neigh_update(&old, nh);
+	}
 
 	return 0;
 
 err:
 	if (nh->ref_count == 0)
 		nexthop_id_put(nh); // nexthop was just created, release the ID
-	nh->base = backup;
+	nh->base = old.base;
 	return ret;
 }
 
@@ -533,6 +537,7 @@ void nexthop_destroy(struct nexthop *nh) {
 	// packets already in the control queue may still reference it.
 	control_queue_drain(GR_EVENT_NEXTHOP_DELETE, nh);
 
+	nexthop_l3_neigh_withdraw(nh);
 	if (nh->origin != GR_NH_ORIGIN_INTERNAL)
 		event_push(GR_EVENT_NEXTHOP_DELETE, nh);
 

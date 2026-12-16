@@ -8,6 +8,7 @@
 
 #include <gr_assert.h>
 #include <gr_macro.h>
+#include <gr_neigh.h>
 #include <gr_net_types.h>
 #include <gr_nexthop.h>
 
@@ -47,6 +48,9 @@ static_assert(sizeof(struct nexthop) <= (RTE_CACHE_LINE_MIN_SIZE * 2));
 GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	BASE(gr_nexthop_info_l3);
 
+	// Owner of the MAC address and state. Zero when there is no neighbor.
+	gr_neigh_flags_t neigh_flags;
+
 	gr_clock_ns_t last_reply; //!< timestamp when last update was received
 	gr_clock_ns_t last_request;
 	gr_clock_ns_t failed_since;
@@ -63,6 +67,8 @@ GR_NH_TYPE_INFO(GR_NH_T_L3, nexthop_info_l3, {
 	_Atomic(uint16_t) held_pkts;
 	// State for which the ageing timer is armed, GR_NH_S_NEW when not armed.
 	gr_nh_state_t ageing_state;
+	// Set when GR_EVENT_NEIGH_ADD has been sent without GR_EVENT_NEIGH_DEL since.
+	bool neigh_announced;
 	struct rte_mbuf *held_pkts_head;
 	struct rte_mbuf *held_pkts_tail;
 
@@ -82,6 +88,26 @@ void nexthop_l3_ageing_update(struct nexthop *);
 
 // Recompute the ageing timers of all learned L3 nexthops.
 void nexthop_l3_ageing_rearm_all(void);
+
+// Set the MAC address and the owner of a neighbor and mark it as reachable.
+void nexthop_l3_neigh_set(struct nexthop *, const struct rte_ether_addr *, gr_neigh_flags_t);
+
+// Notify that the MAC address, state or flags of a neighbor have changed.
+// The event type depends on the state and on what was sent previously.
+// Does nothing for local addresses and for other nexthop types.
+void nexthop_l3_neigh_notify(struct nexthop *);
+
+// Send GR_EVENT_NEIGH_DEL if the neighbor was announced. Must be called before
+// the interface or address of the nexthop is modified.
+void nexthop_l3_neigh_withdraw(struct nexthop *);
+
+// Send the neighbor events resulting from a nexthop update.
+// old is a copy of the nexthop before it was modified.
+void nexthop_l3_neigh_update(struct nexthop *old, struct nexthop *nh);
+
+// Fill the public representation of a neighbor.
+// Returns false if the nexthop does not hold a neighbor.
+bool nexthop_l3_to_neigh(const struct nexthop *, struct gr_neigh *);
 
 static inline bool nexthop_l3_hold_queue_full(const struct nexthop *nh) {
 	if (nh->type != GR_NH_T_L3)

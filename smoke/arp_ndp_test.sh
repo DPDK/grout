@@ -149,6 +149,7 @@ grcli interface set port p1 neigh-snoop on
 mark_events
 reply n1 $mac1 ndisc6 -1 -r1 -s fd00:dead::2 fd00:2::1 x-p1
 wait_event "nh new: type=L3 .*iface=p1 .*origin=learn family=ipv6 addr=fd00:dead::2 state=reachable mac=$(stable_mac p1)"
+wait_event "neigh add: iface=p1 addr=fd00:dead::2 mac=$(stable_mac p1) state=reachable learn"
 if grcli route get fd00:dead::2; then fail "snoop-only neighbor installed a /128 route"; fi
 
 # Without neighbor snooping, off-prefix ARP requests for local addresses
@@ -164,6 +165,7 @@ grcli interface set port p1 neigh-snoop on
 mark_events
 ip netns exec n1 arping -U -c1 -w1 -I x-p1 192.168.0.50
 wait_event "nh new: type=L3 .*iface=p1 .*origin=learn family=ipv4 addr=192.168.0.50 state=reachable mac=$(stable_mac p1)"
+wait_event "neigh add: iface=p1 addr=192.168.0.50 mac=$(stable_mac p1) state=reachable learn"
 grcli -j route get 192.168.0.50 | jq -e '.nexthop.iface == "p0"' || fail "snoop-only neighbor installed a /32 route"
 
 # The same behavior applies when the SVI has no IPv4 address at all.
@@ -176,13 +178,19 @@ grcli -j route get 192.168.0.51 | jq -e '.nexthop.iface == "p0"' || fail "snoope
 
 # A connected neighbor takes over the snooped entry and installs a host route.
 ip -n n0 addr add 192.168.0.50/24 dev x-p0
+mark_events
 reply n0 $mac0 arping -c1 -w1 -I x-p0 -s 192.168.0.50 192.168.0.1
+wait_event "neigh del: iface=p1 addr=192.168.0.50 "
+wait_event "neigh add: iface=p0 addr=192.168.0.50 mac=$(stable_mac p0) state=reachable learn"
 grcli -j route get 192.168.0.50 | jq -e '.nexthop.addr == "192.168.0.50" and .nexthop.iface == "p0"' || fail "snooped IPv4 neighbor was not promoted"
 grcli -j nexthop show type l3 | jq -e '.[] | select(.addr == "192.168.0.50" and .iface == "p0")' || fail "snooped IPv4 neighbor is on the wrong interface"
 
 grcli address add fd00:dead::1/64 iface p0
 ip -n n0 -6 addr add fd00:dead::2/64 dev x-p0
+mark_events
 reply n0 $mac0 ndisc6 -1 -r1 -s fd00:dead::2 fd00:dead::1 x-p0
+wait_event "neigh del: iface=p1 addr=fd00:dead::2 "
+wait_event "neigh add: iface=p0 addr=fd00:dead::2 mac=$(stable_mac p0) state=reachable learn"
 grcli -j route get fd00:dead::2 | jq -e '.nexthop.addr == "fd00:dead::2" and .nexthop.iface == "p0"' || fail "snooped IPv6 neighbor was not promoted"
 grcli -j nexthop show type l3 | jq -e '.[] | select(.addr == "fd00:dead::2" and .iface == "p0")' || fail "snooped IPv6 neighbor is on the wrong interface"
 

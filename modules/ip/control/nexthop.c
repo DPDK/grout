@@ -48,16 +48,19 @@ static int nh4_promote(struct nexthop *nh, uint16_t iface_id) {
 	if (old_iface_id != iface_id) {
 		if (nh->ref_count != 1)
 			return errno_set(EBUSY);
+		nexthop_l3_neigh_withdraw(nh);
 		nh->iface_id = iface_id;
 		l3->state = GR_NH_S_NEW;
 		memset(&l3->mac, 0, sizeof(l3->mac));
 	}
 
 	if (rib4_insert(nh->vrf_id, l3->ipv4, 32, GR_NH_ORIGIN_INTERNAL, nh) < 0) {
+		int err = errno;
 		nh->iface_id = old_iface_id;
 		l3->state = state;
 		l3->mac = mac;
-		return -errno;
+		nexthop_l3_neigh_notify(nh);
+		return errno_set(err);
 	}
 
 	l3->snoop_only = false;
@@ -190,6 +193,7 @@ hold:
 		if (l3->state != GR_NH_S_PENDING) {
 			arp_output_request_solicit(nh);
 			l3->state = GR_NH_S_PENDING;
+			l3->neigh_flags = GR_NEIGH_F_LEARN;
 			nexthop_l3_ageing_update(nh);
 		}
 		return;
@@ -298,12 +302,7 @@ void arp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 		// remote (EVPN) nexthop, or a neighbor reachable through another
 		// interface.
 		if (nh->iface_id == iface->id && !(l3->flags & (GR_NH_F_LOCAL | GR_NH_F_REMOTE))) {
-			l3->last_reply = clock_ns();
-			l3->state = GR_NH_S_REACHABLE;
-			l3->ucast_probes = 0;
-			l3->bcast_probes = 0;
-			l3->mac = arp->arp_data.arp_sha;
-			nexthop_l3_ageing_update(nh);
+			nexthop_l3_neigh_set(nh, &arp->arp_data.arp_sha, GR_NEIGH_F_LEARN);
 			if (nh->origin != GR_NH_ORIGIN_INTERNAL)
 				event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 		}
