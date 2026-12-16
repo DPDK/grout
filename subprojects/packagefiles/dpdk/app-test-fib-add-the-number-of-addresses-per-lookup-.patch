@@ -1,0 +1,170 @@
+From d0a26e6319a2ef303157e62689fd92efa94eb6c2 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Tue, 15 Dec 2026 08:09:48 +0100
+Subject: [PATCH dpdk 09/17] app/test-fib: add the number of addresses per
+ lookup call
+
+Add the number of addresses per lookup call (-B, 1 to 64, 64 by
+default), so that one address per call can be measured as well as a
+burst. The FIB, the LPM and the check of their results all use it.
+
+The lookups are now timed as a whole instead of call by call: the two
+reads of the time stamp counter around each call, each behind a full
+barrier, cost about 6 cycles per address in bursts of 64, and more than
+the lookup with one address per call. The figures of every algorithm
+drop by as much.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test-fib/main.c | 51 ++++++++++++++++++++++++++++-----------------
+ 1 file changed, 32 insertions(+), 19 deletions(-)
+
+diff --git a/app/test-fib/main.c b/app/test-fib/main.c
+index 958f435ff7..793eb31204 100644
+--- a/app/test-fib/main.c
++++ b/app/test-fib/main.c
+@@ -86,11 +86,13 @@ static struct {
+ 	uint8_t		rnd_lookup_ips_ratio;
+ 	uint8_t		print_fract;
+ 	uint8_t		lookup_fn;
++	uint32_t	burst;
+ } config = {
+ 	.routes_file = NULL,
+ 	.lookup_ips_file = NULL,
+ 	.nb_routes = DEF_ROUTES_NUM,
+ 	.nb_lookup_ips = DEF_LOOKUP_IPS_NUM,
++	.burst = BURST_SZ,
+ 	.nb_lookup_ips_rnd = 0,
+ 	.nb_routes_per_depth = {0},
+ 	.flags = FIB_V4_DIR_TYPE,
+@@ -624,6 +626,7 @@ print_usage(void)
+ 		"[-e <entry size (valid only for dir and trie fib types): "
+ 		"1/2/4/8 (default 4)>]\n"
+ 		"[-g <number of tbl8's for dir24_8 or trie FIBs>]\n"
++		"[-B <addresses per lookup call, 1 to 64 (default 64)>]\n"
+ 		"[-w <path to the file to dump routing table>]\n"
+ 		"[-u <path to the file to dump ip's for lookup>]\n"
+ 		"[-v <type of lookup function:"
+@@ -671,8 +674,9 @@ parse_opts(int argc, char **argv)
+ {
+ 	int opt;
+ 	char *endptr;
++	uint64_t val;
+ 
+-	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:w:u:sv:")) !=
++	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:w:u:sv:B:")) !=
+ 			-1) {
+ 		switch (opt) {
+ 		case 'f':
+@@ -764,6 +768,17 @@ parse_opts(int argc, char **argv)
+ 				rte_exit(-EINVAL, "Invalid option -g\n");
+ 			}
+ 			break;
++		case 'B':
++			errno = 0;
++			val = strtoull(optarg, &endptr, 10);
++			if ((errno != 0) || (*endptr != '\0') || (val == 0) ||
++			    (val > BURST_SZ)) {
++				print_usage();
++				rte_exit(-EINVAL, "Invalid option -B\n");
++			}
++
++			config.burst = val;
++			break;
+ 		case 'v':
+ 			if ((strcmp(optarg, "s1") == 0) ||
+ 					(strcmp(optarg, "s") == 0)) {
+@@ -925,35 +940,34 @@ run_v4(void)
+ 		}
+ 	}
+ 
+-	acc = 0;
++	/* timed as a whole: a small burst would time the timer */
++	start = rte_rdtsc_precise();
+ 	for (i = 0; i < config.nb_lookup_ips; i += n) {
+-		n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
+-		start = rte_rdtsc_precise();
++		n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+ 		ret = rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, n);
+-		acc += rte_rdtsc_precise() - start;
+ 		if (ret != 0) {
+ 			printf("FIB lookup fails, err %d\n", ret);
+ 			return -ret;
+ 		}
+ 	}
++	acc = rte_rdtsc_precise() - start;
+ 	printf("AVG FIB lookup %.1f\n", (double)acc / (double)i);
+ 
+ 	if (config.flags & CMP_FLAG) {
+-		acc = 0;
++		start = rte_rdtsc_precise();
+ 		for (i = 0; i < config.nb_lookup_ips; i += n) {
+-			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
+-			start = rte_rdtsc_precise();
++			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+ 			ret = rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, n);
+-			acc += rte_rdtsc_precise() - start;
+ 			if (ret != 0) {
+ 				printf("LPM lookup fails, err %d\n", ret);
+ 				return -ret;
+ 			}
+ 		}
++		acc = rte_rdtsc_precise() - start;
+ 		printf("AVG LPM lookup %.1f\n", (double)acc / (double)i);
+ 
+ 		for (i = 0; i < config.nb_lookup_ips; i += n) {
+-			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
++			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+ 			rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, n);
+ 			rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, n);
+ 			for (j = 0; j < n; j++) {
+@@ -1122,38 +1136,37 @@ run_v6(void)
+ 		}
+ 	}
+ 
+-	acc = 0;
++	/* timed as a whole: a small burst would time the timer */
++	start = rte_rdtsc_precise();
+ 	for (i = 0; i < config.nb_lookup_ips; i += n) {
+-		n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
+-		start = rte_rdtsc_precise();
++		n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+ 		ret = rte_fib6_lookup_bulk(fib, &tbl6[i],
+ 			fib_nh, n);
+-		acc += rte_rdtsc_precise() - start;
+ 		if (ret != 0) {
+ 			printf("FIB lookup fails, err %d\n", ret);
+ 			return -ret;
+ 		}
+ 	}
++	acc = rte_rdtsc_precise() - start;
+ 	printf("AVG FIB lookup %.1f\n", (double)acc / (double)i);
+ 
+ 	if (config.flags & CMP_FLAG) {
+-		acc = 0;
++		start = rte_rdtsc_precise();
+ 		for (i = 0; i < config.nb_lookup_ips; i += n) {
+-			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
+-			start = rte_rdtsc_precise();
++			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+ 			ret = rte_lpm6_lookup_bulk_func(lpm,
+ 				&tbl6[i],
+ 				lpm_nh, n);
+-			acc += rte_rdtsc_precise() - start;
+ 			if (ret != 0) {
+ 				printf("LPM lookup fails, err %d\n", ret);
+ 				return -ret;
+ 			}
+ 		}
++		acc = rte_rdtsc_precise() - start;
+ 		printf("AVG LPM lookup %.1f\n", (double)acc / (double)i);
+ 
+ 		for (i = 0; i < config.nb_lookup_ips; i += n) {
+-			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
++			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+ 			rte_fib6_lookup_bulk(fib,
+ 				&tbl6[i],
+ 				fib_nh, n);
+-- 
+2.43.0
+

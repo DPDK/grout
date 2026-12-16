@@ -1,0 +1,2545 @@
+From b58b781a1ca813556a60154f77ad6c3bf27a5678 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Mon, 14 Dec 2026 22:31:34 +0100
+Subject: [PATCH dpdk 13/17] fib: add skips to the path-compressed trie
+
+With groups only, a route takes a group for each byte between the root
+and its end that no other route shares. Below a covering route, an IPv6
+host route takes up to 13 groups with a root of 24 bits, and its lookup
+reads them all.
+
+Add a second kind of node, the skip. It holds the bytes that all the
+routes below a slot have in common. A lookup compares them with the
+address in one step, then goes on with the entry below the skip.
+
+This is the path compression of ART [1], a radix tree whose nodes are
+indexed by a byte, as the groups: a node with a single child is
+removed, and its byte is compared with the key on the way down. ART is
+an index of whole keys: a key that differs from a path is absent, and
+the search stops. A route lookup needs the longest route covering the
+address instead. With groups only, the entries off the path of a chain,
+255 per group, hold the leaf of that route, as a leaf is written to
+every entry its route covers. The skip keeps it as its miss leaf: an
+address that differs gets the leaf of the longest route ending before
+the first byte that differs, and a lookup still never goes back up.
+
+With the keys 10.2.3.4 and 10.2.3.9, here the /32 routes D and E below
+a default route Z, and a root of 16 bits:
+
+    ART                              this patch
+                                     root[0x0a02]
+                                          |
+    [ node, path 0a 02 03 ]  (1)     [ skip 03 ]  miss: Z       (2)
+        | 04       | 09                   | next
+      value      value               [ group ]
+                                       4: D   9: E   others: Z
+
+  10.2.7.4: ART stops at (1), the key is absent; the skip returns Z
+
+  (1) the path is in the header of the node below it, 8 bytes at most:
+      beyond, ART skips bytes without a compare and checks the key at
+      the leaf, which holds it
+  (2) the skip is a node of its own, with its bytes at their place in
+      a 16-byte key and a mask: two 64-bit words to compare, whatever
+      the number of bytes skipped
+
+With a root of 16 bits, a default next hop Z and the routes 10.1.0.0/16
+(A), 10.1.2.0/24 (B), 10.1.2.128/25 (C) and 10.2.3.4/32 (D):
+
+    root[0x0a01]                   root[0x0a02]
+         |                              |
+    [ skip 02 ]  miss: A/16   (3)  [ skip 03 04 ]  miss: Z      (4)
+         | next                         | next
+    [ group ]                         D/32                      (5)
+      0..127:   B/24
+      128..255: C/25
+
+  (3) all the routes below root[0x0a01] share their third byte, 2
+  (4) D shares its third and fourth bytes with no route: one skip
+      instead of two groups
+  (5) the entry below a skip may be a leaf, which holds no key: the
+      skip made the compare that ART makes at a leaf
+
+A route that ends inside a skip, as 10.2.3.0/24 would in (4), does not
+cut it in two: the skip becomes a wide skip, 192 bytes instead of 64,
+with a miss leaf for each of its bytes.
+
+Two kinds of skip rather than one: with 64-byte skips only, a route that
+ends inside a skip cuts it in two, and a lookup reads one more node.
+With 192-byte skips only, each skip takes three cache lines instead of
+one, which slows down the lookups of a large table of /128 SIDs.
+
+The entry of a skip gives its kind in the 2-bit tag and, in bits 2 to
+5, the index of the key byte after it: the lookup goes on without
+reading the header of the skip. These bits need every node aligned on
+64 bytes.
+
+On 1000 /48 and 100k /128 SIDs with a root of 24 bits, the skips take
+the lookup from 1206 to 73 cycles per address and the memory of test-fib
+from 1988 to 280 MB. They cost more than the groups where those stay in
+the cache: 14 to 16 cycles instead of 7 on a router table with uSID,
+until a later patch hides the routes with the next hop of their covering
+route (bursts of 64, medians of 7 runs on a Ryzen 5 PRO 7540U).
+
+A delete may now take nodes: a group left with one branch becomes a
+skip, and two skips merge. The FIB owns a skip for each group and each
+skip of the table of all its routes, and a wide skip for each route
+that can end inside one, so that deletes still never fail.
+
+[1] V. Leis, A. Kemper, T. Neumann, "The adaptive radix tree: ARTful
+    indexing for main-memory databases", ICDE 2013.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_fib_pctrie.c        | 349 ++++++++++++++++--
+ doc/guides/prog_guide/fib_lib.rst |  36 +-
+ lib/fib/pctrie.h                  | 212 +++++++++--
+ lib/fib/pctrie_audit.c            | 176 +++++++--
+ lib/fib/pctrie_pool.c             |  60 +++-
+ lib/fib/pctrie_route.c            | 241 +++++++++++--
+ lib/fib/pctrie_update.c           | 571 ++++++++++++++++++++++++++----
+ lib/fib/rte_fib_pctrie.h          |   6 +-
+ 8 files changed, 1449 insertions(+), 202 deletions(-)
+
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+index 8c012c0dc2..c04e1cb633 100644
+--- a/app/test/test_fib_pctrie.c
++++ b/app/test/test_fib_pctrie.c
+@@ -33,12 +33,18 @@
+ #define GUARD_WORD      (UINT64_C(0x0101010101010101) * GUARD_BYTE)
+ /* More lone routes than a pool of the smallest size holds. */
+ #define LONE_MAX        5000
++/* Lone routes of the tests of the memory of a pool: many chunks of skips. */
++#define GROW_ROUTES     20000
+ #define MAX_ROUTES      512
+ #define RAND_SEED       UINT64_C(88172645463325252)
+ #define BULK_MAX        64
+ /* values of a key byte */
+ #define BYTE_VALUES     (UINT8_MAX + 1)
+ #define POOL_SIZE       (64 * 1024)     /* kB */
++/* The most bytes of a chunk of nodes, of any kind. */
++#define CHUNK_MAX       RTE_MAX3(PCTRIE_GROUPS_PER_CHUNK * sizeof(struct pctrie_group), \
++				 PCTRIE_SKIPS_PER_CHUNK * PCTRIE_SKIP_SIZE, \
++				 PCTRIE_WIDE_SKIPS_PER_CHUNK * PCTRIE_WIDE_SKIP_SIZE)
+ 
+ /* A FIB of either family behind one set of helpers. */
+ struct tfib {
+@@ -265,15 +271,17 @@ tfib_audit(const struct tfib *f, struct pctrie_audit *res)
+ 	return rte_fib_pctrie_audit(f->fib, res);
+ }
+ 
+-/* The table has its canonical shape and holds that many groups. */
++/* The table has its canonical shape and holds that many nodes. */
+ static int
+-tfib_expect(struct tfib *f, uint64_t groups)
++tfib_expect(struct tfib *f, uint64_t groups, uint64_t skips)
+ {
+ 	struct pctrie_audit audit;
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "table audit failed");
+ 	TEST_ASSERT_EQUAL(audit.nb_groups, groups, "%" PRIu64 " groups, expected %" PRIu64,
+ 			  audit.nb_groups, groups);
++	TEST_ASSERT_EQUAL(audit.nb_skips, skips, "%" PRIu64 " skips, expected %" PRIu64,
++			  audit.nb_skips, skips);
+ 	return TEST_SUCCESS;
+ }
+ 
+@@ -284,7 +292,7 @@ tfib_expect_empty(struct tfib *f)
+ 	const struct pctrie_tbl *t = f->dp;
+ 	uint32_t i;
+ 
+-	TEST_ASSERT_SUCCESS(tfib_expect(f, 0), "nodes left");
++	TEST_ASSERT_SUCCESS(tfib_expect(f, 0, 0), "nodes left");
+ 	for (i = 0; i < UINT32_C(1) << t->root_bits; i++)
+ 		TEST_ASSERT_EQUAL(pctrie_load(&t->root[i]), PCTRIE_LEAF(t->def_nh, PCTRIE_NO_ROUTE),
+ 				  "root entry %u holds a route", i);
+@@ -552,8 +560,9 @@ single_route(bool v6, uint8_t root_bits)
+ 					DEF_NH), "FIB create failed");
+ 	for (i = 0; i < RTE_DIM(lens); i++) {
+ 		unsigned int len = lens[i];
+-		unsigned int groups = len > root_bits ?
+-				      (len - root_bits + CHAR_BIT - 1) / CHAR_BIT : 0;
++		bool below_root = len > root_bits;
++		bool skip = below_root && len / CHAR_BIT > root_bits / CHAR_BIT;
++		bool group = below_root && len % CHAR_BIT != 0;
+ 
+ 		if (len > key_bits)
+ 			continue;
+@@ -563,7 +572,7 @@ single_route(bool v6, uint8_t root_bits)
+ 		memcpy(r.key, first, KEY_MAX);
+ 
+ 		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r), "add /%u failed", len);
+-		TEST_ASSERT_SUCCESS(tfib_expect(&f, groups), "groups of a /%u", len);
++		TEST_ASSERT_SUCCESS(tfib_expect(&f, group, skip), "nodes of a /%u", len);
+ 		TEST_ASSERT_EQUAL(tfib_lookup(&f, first), 1, "first address of /%u", len);
+ 		TEST_ASSERT_EQUAL(tfib_lookup(&f, last), 1, "last address of /%u", len);
+ 		memcpy(out, first, KEY_MAX);
+@@ -576,7 +585,7 @@ single_route(bool v6, uint8_t root_bits)
+ 					  "address after /%u", len);
+ 
+ 		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r), "delete /%u failed", len);
+-		TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "empty after /%u", len);
++		TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty after /%u", len);
+ 		TEST_ASSERT_EQUAL(tfib_lookup(&f, first), DEF_NH,
+ 				  "/%u still there", len);
+ 	}
+@@ -611,12 +620,13 @@ test_single_route_root24(void)
+ }
+ 
+ /*
+- * Two routes added to a table: the group count when both are in, and the same
++ * Two routes added to a table: the node counts when both are in, and the same
+  * shape whatever the order they were added in or the one deleted first. The
+  * table is back to what it was at the end.
+  */
+ static int
+-route_pair(struct tfib *f, const struct route *a, const struct route *b, uint64_t groups)
++route_pair(struct tfib *f, const struct route *a, const struct route *b,
++	   uint64_t groups, uint64_t skips)
+ {
+ 	uint64_t start, only_a, only_b, both, d;
+ 	uint8_t first[KEY_MAX], last[KEY_MAX];
+@@ -631,7 +641,9 @@ route_pair(struct tfib *f, const struct route *a, const struct route *b, uint64_
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_add_route(f, a), "add a after b");
+ 	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "a and b");
+-	TEST_ASSERT_EQUAL(audit.nb_groups, groups, "a and b: %" PRIu64 " groups", audit.nb_groups);
++	TEST_ASSERT(audit.nb_groups == groups && audit.nb_skips == skips,
++		    "a and b: %" PRIu64 " groups and %" PRIu64 " skips",
++		    audit.nb_groups, audit.nb_skips);
+ 	both = audit.digest;
+ 
+ 	/* the longest of the two wins on its range, at both ends */
+@@ -662,6 +674,170 @@ route_pair(struct tfib *f, const struct route *a, const struct route *b, uint64_
+ 	return TEST_SUCCESS;
+ }
+ 
++/*
++ * Every way a second route changes the skip of a first one. With a root of
++ * 16 bits, 2001:db8:1111:2222:3333::/80 alone is one skip over 8 bytes.
++ */
++static int
++test_skip_split(void)
++{
++	const struct {
++		struct route r;
++		uint64_t nb_groups, nb_skips, nb_wide;
++		const char *what;
++	} cases[] = {
++		{ route("20010db81111", 48, 2), 0, 1, 1,
++			"ends between two skipped bytes" },
++		{ route("20010db81110", 44, 2), 1, 2, 0,
++			"ends inside a skipped byte and covers the skip" },
++		{ route("20010db811f0", 44, 2), 1, 2, 0,
++			"ends inside a skipped byte, beside the skip" },
++		{ route("20010db8111122223330", 76, 2), 1, 1, 0,
++			"ends inside the last skipped byte and covers the skip" },
++		{ route("20010db81111222233f0", 76, 2), 1, 1, 0,
++			"ends inside the last skipped byte, beside the skip" },
++		{ route("20010c", 22, 2), 1, 1, 0,
++			"ends inside the first skipped byte and covers the skip" },
++		{ route("2001f0", 22, 2), 1, 1, 0,
++			"ends inside the first skipped byte, beside the skip" },
++		{ route("20010db811112299", 64, 2), 1, 2, 0,
++			"differs in a skipped byte and ends right after it" },
++		{ route("20010db811112299000000000001", 112, 2), 1, 3, 0,
++			"differs in a skipped byte and goes further" },
++		{ route("2001ff", 24, 2), 1, 1, 0,
++			"differs in the first skipped byte" },
++		{ route("20010db8111122223344", 80, 2), 1, 1, 0,
++			"differs in the last skipped byte" },
++		{ route("20010db8111122223333aaaa", 96, 2), 0, 1, 1,
++			"goes further than the skip" },
++		{ route("20010db8111122223333aaa0", 92, 2), 1, 1, 1,
++			"goes further than the skip and ends inside a byte" },
++		{ route("2001", 16, 2), 0, 1, 0,
++			"ends on the root slot of the skip" },
++	};
++	const struct route base = route("20010db8111122223333", 80, 1);
++	struct pctrie_audit audit;
++	unsigned int i;
++	struct tfib f;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &base), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "one skip");
++	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &base), "delete failed");
++	for (i = 0; i < RTE_DIM(cases); i++) {
++		TEST_ASSERT_SUCCESS(route_pair(&f, &base, &cases[i].r,
++					       cases[i].nb_groups, cases[i].nb_skips),
++				    "second route %s", cases[i].what);
++		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &base), "add failed");
++		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &cases[i].r), "add failed");
++		TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
++		TEST_ASSERT_EQUAL(audit.nb_wide_skips, cases[i].nb_wide,
++				  "%" PRIu64 " wide skips, second route %s", audit.nb_wide_skips,
++				  cases[i].what);
++		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &cases[i].r), "delete failed");
++		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &base), "delete failed");
++	}
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/* The table has that many wide skips, and routes that can end inside a skip. */
++static int
++expect_wide(struct tfib *f, uint64_t wide, uint64_t inner_ends)
++{
++	struct pctrie_audit audit;
++
++	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "audit failed");
++	TEST_ASSERT_EQUAL(audit.nb_wide_skips, wide, "%" PRIu64 " wide skips, expected %" PRIu64,
++			  audit.nb_wide_skips, wide);
++	TEST_ASSERT_EQUAL(audit.nb_inner_ends, inner_ends,
++			  "%" PRIu64 " inner ends, expected %" PRIu64, audit.nb_inner_ends,
++			  inner_ends);
++	return TEST_SUCCESS;
++}
++
++/* The next hop of key with its byte i set to v. */
++static uint64_t
++lookup_byte(struct tfib *f, const uint8_t *key, unsigned int i, uint8_t v)
++{
++	uint8_t k[KEY_MAX];
++
++	memcpy(k, key, KEY_MAX);
++	k[i] = v;
++	return tfib_lookup(f, k);
++}
++
++/*
++ * A skip inside which routes end is wide, with a miss leaf per byte, and gets
++ * back to one leaf when the last of them goes. With a root of 16 bits, the
++ * host route is one skip over 14 bytes.
++ */
++static int
++test_wide_skip(void)
++{
++	const struct route host = route("20010db8111122223333444455556666", 128, 1);
++	const struct route r64b = route("20010db811112222", 64, 4);
++	const struct route r64 = route("20010db811112222", 64, 3);
++	const struct route r48 = route("20010db81111", 48, 2);
++	const struct route v4host = route("0a010203", 32, 1);
++	const struct route v4r16 = route("0a01", 16, 2);
++	const uint8_t *k = host.key;
++	struct tfib f;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &host), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "host alone");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "host alone");
++
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r48), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "a /48 inside");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 1), "a /48 inside");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r64), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "a /48 and a /64 inside");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 2), "a /48 and a /64 inside");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, k), 1, "host");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 3, 0xb9), DEF_NH, "outside the /48");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 6, 0x23), 2, "in the /48 only");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), 3, "in the /64");
++
++	/* a next hop change rewrites the leaves in place */
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r64b), "next hop change failed");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 2), "/64 changed");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), 4, "in the changed /64");
++
++	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r48), "delete failed");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 1), "the /64 left inside");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 6, 0x23), DEF_NH, "the /48 is gone");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), 4, "in the /64");
++	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r64), "delete failed");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "host alone again");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "host alone again");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), DEF_NH, "the /64 is gone");
++	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &host), "delete failed");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "empty");
++	tfib_free(&f);
++
++	/* IPv4, root of 8 bits: the host route is one skip over 3 bytes */
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 8, POOL_SIZE, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &v4host), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &v4r16), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "IPv4 /16 inside");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 1), "IPv4 /16 inside");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, v4host.key, 1, 2), DEF_NH, "outside the /16");
++	TEST_ASSERT_EQUAL(lookup_byte(&f, v4host.key, 2, 3), 2, "in the /16");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, v4host.key), 1, "IPv4 host");
++	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &v4r16), "delete failed");
++	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "IPv4 host alone");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
+ /*
+  * Routes that differ in the first bit of a byte share one group, the case a
+  * per-route count of nodes gets wrong when it only looks at the parent.
+@@ -669,6 +845,8 @@ route_pair(struct tfib *f, const struct route *a, const struct route *b, uint64_
+ static int
+ siblings(uint8_t root_bits)
+ {
++	/* right below a root of 24 bits, the group needs no skip above it */
++	const uint64_t skips = root_bits == 24 ? 0 : 1;
+ 	const struct route l48 = route("20010db8aa00", 48, 1);
+ 	const struct route r48 = route("20010db8aa80", 48, 2);
+ 	const struct route p40 = route("20010db8aa", 40, 3);
+@@ -680,19 +858,16 @@ siblings(uint8_t root_bits)
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, root_bits, POOL_SIZE, DEF_NH),
+ 			    "FIB create failed");
+-	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, (48 - root_bits) / CHAR_BIT),
+-			    "two /48 under a /40");
+-	TEST_ASSERT_SUCCESS(route_pair(&f, &l32, &r32, (32 - root_bits) / CHAR_BIT),
+-			    "two /32 under a /24");
++	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, 1, 1), "two /48 under a /40");
++	TEST_ASSERT_SUCCESS(route_pair(&f, &l32, &r32, 1, skips), "two /32 under a /24");
+ 	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &p40), "add failed");
+-	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, (48 - root_bits) / CHAR_BIT),
++	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, 1, 1),
+ 			    "two /48 under a /40 route");
+ 	tfib_free(&f);
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, root_bits, POOL_SIZE, DEF_NH),
+ 			    "FIB create failed");
+-	TEST_ASSERT_SUCCESS(route_pair(&f, &l4, &r4, (32 - root_bits) / CHAR_BIT),
+-			    "two IPv4 /32 in a /24");
++	TEST_ASSERT_SUCCESS(route_pair(&f, &l4, &r4, 1, skips), "two IPv4 /32 in a /24");
+ 	tfib_free(&f);
+ 
+ 	return TEST_SUCCESS;
+@@ -1027,7 +1202,9 @@ test_next_hop_change(void)
+ 	TEST_ASSERT_SUCCESS(tfib_add(&f, mid.key, mid.len, 20), "change failed");
+ 	TEST_ASSERT_SUCCESS(tfib_audit(&f, &after), "audit failed");
+ 	TEST_ASSERT_EQUAL(after.nb_groups, before.nb_groups, "groups changed");
++	TEST_ASSERT_EQUAL(after.nb_skips, before.nb_skips, "skips changed");
+ 	TEST_ASSERT_EQUAL(after.nb_free_groups, before.nb_free_groups, "a group was taken");
++	TEST_ASSERT_EQUAL(after.nb_free_skips, before.nb_free_skips, "a skip was taken");
+ 
+ 	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_mid), 20, "new next hop");
+ 	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_top), 1, "covering route changed");
+@@ -1097,8 +1274,8 @@ rib_full(bool v6)
+ 	TEST_ASSERT_EQUAL(ret, -ENOMEM, "add in a full RIB returned %d", ret);
+ 	TEST_ASSERT(n >= 4, "RIB full after %u routes", n);
+ 	TEST_ASSERT_SUCCESS(tfib_audit(&f, &after), "audit failed");
+-	TEST_ASSERT(after.nb_groups == before.nb_groups && after.digest == before.digest,
+-		    "refused add changed the table");
++	TEST_ASSERT(after.nb_groups == before.nb_groups && after.nb_skips == before.nb_skips &&
++		    after.digest == before.digest, "refused add changed the table");
+ 	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), DEF_NH, "refused route is visible");
+ 	for (i = 0; i < n; i++) {
+ 		key[1] = i;
+@@ -1126,9 +1303,9 @@ test_rib_full(void)
+ }
+ 
+ /*
+- * A pool of the smallest size. A refused add leaves the table as it was, next
+- * hop changes and adds that need no node still succeed, deletes never fail,
+- * and the nodes are reused.
++ * A pool of the smallest size: one chunk of groups, one chunk of skips.
++ * A refused add leaves the table as it was, next hop changes and adds that
++ * need no node still succeed, deletes never fail, and the nodes are reused.
+  */
+ static int
+ test_full_pool(void)
+@@ -1148,7 +1325,7 @@ test_full_pool(void)
+ 	g[3] = 1;
+ 	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 2), "add failed");
+ 
+-	/* lone /32 routes, one group each, until the pool refuses */
++	/* lone /32 routes, one skip each, until the pool refuses */
+ 	for (lone = 0; lone < LONE_MAX; lone++) {
+ 		key_set_index(key, 20, lone);
+ 		key[2] = 7;
+@@ -1159,7 +1336,7 @@ test_full_pool(void)
+ 	}
+ 
+ 	TEST_ASSERT_EQUAL(ret, -ENOSPC, "pool never full after %u routes", lone);
+-	TEST_ASSERT(lone > 10, "pool full after %u routes only", lone);
++	TEST_ASSERT(lone > 100, "pool full after %u routes only", lone);
+ 	TEST_ASSERT_SUCCESS(tfib_digest(&f, &before), "audit failed");
+ 	TEST_ASSERT_EQUAL(tfib_add(&f, key, 32, 3), -ENOSPC, "second refusal");
+ 	TEST_ASSERT_SUCCESS(tfib_digest(&f, &after), "audit failed");
+@@ -1175,7 +1352,7 @@ test_full_pool(void)
+ 			    "route inside an existing group refused");
+ 	TEST_ASSERT_EQUAL(tfib_lookup(&f, g), 5, "route not added");
+ 
+-	/* the group disappears with its last route */
++	/* the group becomes a skip, then disappears */
+ 	for (i = 0; i < 3; i++) {
+ 		g[3] = 2 - i;
+ 		TEST_ASSERT_SUCCESS(tfib_del(&f, g, 32), "delete failed");
+@@ -1187,7 +1364,7 @@ test_full_pool(void)
+ 		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 32), "delete failed");
+ 	}
+ 
+-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "empty");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
+ 
+ 	/* the same routes fit again */
+ 	for (again = 0; again < LONE_MAX; again++) {
+@@ -1202,6 +1379,102 @@ test_full_pool(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/*
++ * Groups run out before skips: every group can still become a skip when one
++ * of its two routes is deleted, with no group nor skip left to take.
++ */
++static int
++test_full_pool_groups(void)
++{
++	uint8_t key[KEY_MAX] = {0};
++	unsigned int pairs, i;
++	struct tfib f;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 16,
++					RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH), "FIB create failed");
++
++	/* two /24 that differ in their third byte: one group per pair */
++	key[0] = 10;
++	for (pairs = 0; pairs < 256; pairs++) {
++		key[1] = pairs;
++		key[2] = 0;
++		if (tfib_add(&f, key, 24, 1) != 0)
++			break;
++
++		key[2] = 1;
++		if (tfib_add(&f, key, 24, 2) != 0) {
++			key[2] = 0;
++			TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
++			break;
++		}
++	}
++
++	TEST_ASSERT(pairs > 10 && pairs < 256, "%u pairs fit", pairs);
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, pairs, 0), "one group per pair");
++
++	for (i = 0; i < pairs; i++) {
++		key[1] = i;
++		key[2] = 1;
++		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
++		key[2] = 0;
++		TEST_ASSERT_EQUAL(tfib_lookup(&f, key), 1, "remaining route");
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, pairs), "one skip per route");
++	for (i = 0; i < pairs; i++) {
++		key[1] = i;
++		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * Deletes that each turn a group into a skip, more than a chunk of skips: the
++ * FIB owns a skip for each group, so that no delete lacks one.
++ */
++static int
++test_del_groups_to_skips(void)
++{
++	unsigned int n = 2 * PCTRIE_SKIPS_PER_CHUNK, i;
++	uint8_t key[KEY_MAX] = {0};
++	struct tfib f;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_g2s", false, 16, 0, DEF_NH),
++			    "FIB create failed");
++
++	/* two /24 that differ in their third byte: one group per pair */
++	for (i = 0; i < n; i++) {
++		key_set_index(key, 10, i);
++		key[2] = 0;
++		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 24, 1), "add failed");
++		key[2] = 1;
++		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 24, 2), "add failed");
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, n, 0), "one group per pair");
++	for (i = 0; i < n; i++) {
++		key_set_index(key, 10, i);
++		key[2] = 1;
++		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, n), "one skip per route");
++	for (i = 0; i < n; i++) {
++		key_set_index(key, 10, i);
++		key[2] = 0;
++		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_expect_empty(&f), "empty");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
+ /*
+  * With RTE_FIB_F_LOOKUP_NETWORK_ORDER the lookup addresses are in network
+  * byte order, the routes still in host byte order.
+@@ -1221,7 +1494,7 @@ test_network_order(void)
+ 		RTE_BE32(RTE_IPV4(10, 1, 2, 3)),        /* the /16, in the root */
+ 		RTE_BE32(RTE_IPV4(10, 1, 9, 7)),        /* the /32, in the group */
+ 		RTE_BE32(RTE_IPV4(10, 1, 9, 130)),      /* the /25, in the group */
+-		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),        /* the lone /32 */
++		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),        /* the lone /32, a skip */
+ 		RTE_BE32(RTE_IPV4(11, 0, 0, 1)),        /* no route */
+ 	};
+ 	const uint64_t want[] = { 1, 2, 3, 4, DEF_NH };
+@@ -1365,9 +1638,9 @@ test_pool_grow(void)
+ 			    "FIB create failed");
+ 	TEST_ASSERT_EQUAL(tfib_size(&f), 0, "memory taken before any node is needed");
+ 
+-	/* lone /128 in distinct root slots, one group for each byte below the root */
++	/* lone /128 in distinct root slots, one skip each */
+ 	key_from_hex(key, "20010db8000000000000000000000001");
+-	for (i = 0; i < 1000; i++) {
++	for (i = 0; i < GROW_ROUTES; i++) {
+ 		key_set_index(key, 0x20, i);
+ 		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 1), "add %u refused", i);
+ 		TEST_ASSERT(tfib_size(&f) >= size,
+@@ -1376,19 +1649,19 @@ test_pool_grow(void)
+ 		size = tfib_size(&f);
+ 	}
+ 
+-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 1000 * (128 - 16) / CHAR_BIT), "after the adds");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, GROW_ROUTES), "after the adds");
+ 	TEST_ASSERT(grew > 10, "the memory grew %u times only", grew);
+ 
+-	/* the groups of the routes, and at most one chunk spare */
+-	TEST_ASSERT(size <= (1000 * (128 - 16) / CHAR_BIT + PCTRIE_GROUPS_PER_CHUNK) *
+-		    sizeof(struct pctrie_group), "%" PRIu64 " bytes taken", size);
++	/* the deletes of these skips need no skip: at most one chunk per kind spare */
++	TEST_ASSERT(size <= 2 * GROW_ROUTES * PCTRIE_SKIP_SIZE +
++		    2 * CHUNK_MAX, "%" PRIu64 " bytes taken", size);
+ 
+-	for (i = 0; i < 1000; i++) {
++	for (i = 0; i < GROW_ROUTES; i++) {
+ 		key_set_index(key, 0x20, i);
+ 		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 128), "delete failed");
+ 	}
+ 
+-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "after the deletes");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "after the deletes");
+ 	tfib_free(&f);
+ 
+ 	return TEST_SUCCESS;
+@@ -1598,7 +1871,7 @@ test_short_routes(void)
+ 	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r16), "delete failed");
+ 	TEST_ASSERT_EQUAL(tfib_lookup(&f, a), 1, "wrong next hop");
+ 	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r8), "delete failed");
+-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "empty");
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
+ 	tfib_free(&f);
+ 
+ 	return TEST_SUCCESS;
+@@ -1611,12 +1884,16 @@ static struct unit_test_suite fib_pctrie_tests = {
+ 	.unit_test_cases = {
+ 		TEST_CASE(test_invalid),
+ 		TEST_CASE(test_single_route),
++		TEST_CASE(test_skip_split),
++		TEST_CASE(test_wide_skip),
+ 		TEST_CASE(test_siblings),
+ 		TEST_CASE(test_next_hop_change),
+ 		TEST_CASE(test_network_order),
+ 		TEST_CASE(test_bulk),
+ 		TEST_CASE(test_rib_full),
+ 		TEST_CASE(test_full_pool),
++		TEST_CASE(test_full_pool_groups),
++		TEST_CASE(test_del_groups_to_skips),
+ 		TEST_CASE(test_defaults),
+ 		TEST_CASE(test_pool_grow),
+ 		TEST_CASE(test_short_routes),
+diff --git a/doc/guides/prog_guide/fib_lib.rst b/doc/guides/prog_guide/fib_lib.rst
+index dd9cba85cb..b82900cb89 100644
+--- a/doc/guides/prog_guide/fib_lib.rst
++++ b/doc/guides/prog_guide/fib_lib.rst
+@@ -136,16 +136,29 @@ is configured as the dataplane algorithm on FIB creation.
+ 
+ The address is read as a string of bytes in network order.
+ The first ``root_bits`` bits index a root array,
+-then the lookup goes through groups:
+-arrays of 256 entries indexed by the next byte of the address.
++then the lookup goes through nodes of two kinds:
++
++group
++   An array of 256 entries indexed by the next byte of the address.
++
++skip
++   The address bytes that all the routes below have in common.
++   A lookup compares them in one step; when they differ,
++   it returns the next hop of the longest route ending before the first byte
++   that differs.
++   A route that ends between two of these bytes does not cut the skip:
++   the skip becomes a wide skip, of 192 bytes instead of 64,
++   which keeps that next hop for each of its bytes.
+ 
+ Every entry is 64 bits long and holds either a next hop
+ (the 54-bit next hop ID and the length of the route it belongs to),
+-or a pointer to a group.
++or a pointer to a group or a skip.
+ A next hop is written to every entry its route covers,
+ so a lookup never goes back up.
+ The shape of the structure only depends on the routes:
+ it does not depend on the order of the updates.
++A host route below a covering route costs one skip
++instead of a chain of 256-entry groups.
+ 
+ The configuration is given by ``pctrie`` in ``rte_fib_conf``
+ or ``rte_fib6_conf``, a ``struct rte_fib_pctrie_conf``
+@@ -164,11 +177,20 @@ whose zeroes give the defaults:
+    or 0 for the default, 24 bits.
+    The root array takes 8 bytes per entry.
+ 
+-The FIB takes memory by chunks of 16 groups, about 33 KB,
+-when nodes are needed, up to its limit if any, and keeps it.
+-The FIB owns the nodes of all its routes.
++The FIB takes memory by chunks of 16 groups, 256 skips or 16 wide skips,
++about 33 KB, 16 KB and 3 KB, when nodes are needed,
++up to its limit if any, and keeps it.
++The limit counts the chunks of every kind, full or not:
++an add can fail with ``-ENOSPC`` while another kind has free nodes.
++The FIB owns the nodes of all its routes,
++a skip for each of their groups,
++and a wide skip for each route that can end inside a skip,
++so that a delete never fails, though it may take nodes:
++a group left with one branch becomes a skip,
++and two skips merged around the end of a route make a wide skip.
+ An add leaves the FIB unchanged when the FIB cannot own
+-the nodes of the new route.
++the nodes of the new route and keep free, on top of them,
++the nodes of the largest add, 2 groups, 3 skips and 2 wide skips.
+ It fails with ``-ENOSPC`` when the FIB is at its limit,
+ and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
+ Deletes and next hop changes never fail for lack of memory.
+diff --git a/lib/fib/pctrie.h b/lib/fib/pctrie.h
+index 45fa8fb297..f91ee31aa2 100644
+--- a/lib/fib/pctrie.h
++++ b/lib/fib/pctrie.h
+@@ -13,6 +13,7 @@
+ #include <string.h>
+ 
+ #include <rte_bitops.h>
++#include <rte_branch_prediction.h>
+ #include <rte_byteorder.h>
+ #include <rte_common.h>
+ #include <rte_compat.h>
+@@ -27,13 +28,16 @@
+  *
+  * A key is the address as bytes in network order, 4 or 16 of them. A root
+  * array is indexed by the first root_bits of the key. Below it, each node
+- * consumes one key byte:
++ * consumes whole key bytes:
+  *
+  *   group: 256 slots, one per value of the next key byte
++ *   skip:  the key bytes that all the routes below have in common, and the
++ *          leaf of a key that differs there; a wide skip, inside which
++ *          routes end, holds that leaf for each of its bytes
+  *
+- * A slot holds a 64-bit entry: a leaf, or a pointer to a group. A leaf
+- * carries the next hop of the longest route covering the slot, so a lookup
+- * goes down until it meets a leaf and never goes back up.
++ * A slot holds a 64-bit entry: a leaf, or a pointer to a group or to a skip.
++ * A leaf carries the next hop of the longest route covering the slot, so a
++ * lookup goes down until it meets a leaf and never goes back up.
+  *
+  * An entry is 64 bits long:
+  *
+@@ -41,26 +45,36 @@
+  *   +----------+--------------------------------------------+----+
+  *   | len + 1  |                  next hop                  | 00 |  leaf
+  *   +----------+--------------------------------------------+----+
+- *   |                  address of a group                   | 01 |  group
+- *   +-------------------------------------------------------+----+
++ *   |        address of a group or of a skip         | byte | tt |
++ *   +------------------------------------------------+------+----+
++ *                                                     5    2
++ *
++ * tt is 01 for a group, 10 for a skip and 11 for a wide skip; byte is the
++ * index of the key byte after a skip (modulo 16), 0 for a group.
+  *
+  * The shape of a table only depends on the routes it holds, never on the
+  * order in which they were added or removed.
+  *
+- * Names used throughout: t is a table, p its pool, g a group, e an entry,
+- * depth the depth of a slot in bits (the key bits read before it), byte_idx
+- * the index of a key byte, len the length of a route in bits. A level is one
+- * key byte below the root: a group reads one.
++ * Names used throughout: t is a table, p its pool, g a group, s a skip, e an
++ * entry, depth the depth of a slot in bits (the key bits read before it),
++ * byte_idx the index of a key byte, len the length of a route in bits. A
++ * level is one key byte below the root: a group reads one, a skip several.
+  */
+ 
+ /* Entry type, in the low 2 bits of an entry. */
+ #define PCTRIE_T_LEAF           0
+ #define PCTRIE_T_GROUP          1
++#define PCTRIE_T_SKIP           2
++#define PCTRIE_T_WIDE_SKIP      3
+ #define PCTRIE_TAG_MASK         UINT64_C(3)
+ #define PCTRIE_TAG(e)           ((e) & PCTRIE_TAG_MASK)
++#define PCTRIE_IS_SKIP(e)       (((e) & PCTRIE_T_SKIP) != 0)
+ 
+-/* The address of the node of an entry. */
+-#define PCTRIE_PTR_MASK         (~PCTRIE_TAG_MASK)
++/* The index of the key byte after the skip of an entry, in bits 2 to 5 below its address. */
++#define PCTRIE_BYTE_SHIFT       2
++#define PCTRIE_BYTE_MASK        UINT64_C(0xf)
++#define PCTRIE_BYTE(e)          ((unsigned int)(((e) >> PCTRIE_BYTE_SHIFT) & PCTRIE_BYTE_MASK))
++#define PCTRIE_PTR_MASK         (~(PCTRIE_BYTE_MASK << PCTRIE_BYTE_SHIFT | PCTRIE_TAG_MASK))
+ #define PCTRIE_PTR(e)           ((void *)(uintptr_t)((e) & PCTRIE_PTR_MASK))
+ 
+ /*
+@@ -96,6 +110,8 @@
+ 
+ /* Nodes in a chunk of the pool. */
+ #define PCTRIE_GROUPS_PER_CHUNK         16
++#define PCTRIE_SKIPS_PER_CHUNK          256
++#define PCTRIE_WIDE_SKIPS_PER_CHUNK     16
+ 
+ typedef RTE_ATOMIC(uint64_t) pctrie_slot_t;
+ 
+@@ -103,23 +119,48 @@ typedef RTE_ATOMIC(uint64_t) pctrie_slot_t;
+ struct pctrie_node {
+ 	struct fib_chunk_obj free;      /* used by the chunk allocator */
+ 	uint32_t chunk;                 /* index of its chunk in the pool */
+-	uint8_t kind;                   /* PCTRIE_K_GROUP */
++	uint8_t kind;                   /* PCTRIE_K_GROUP, PCTRIE_K_SKIP or PCTRIE_K_WIDE_SKIP */
++	uint8_t nb_bytes;               /* skip: number of skipped bytes */
++	uint8_t start;                  /* skip: index of its first key byte */
+ };
+ 
+ struct pctrie_group {
+ 	struct pctrie_node hdr;
+-	pctrie_slot_t slots[PCTRIE_GROUP_SLOTS];
++	alignas(RTE_CACHE_LINE_MIN_SIZE) pctrie_slot_t slots[PCTRIE_GROUP_SLOTS];
++};
++
++struct __rte_cache_min_aligned pctrie_skip {
++	struct pctrie_node hdr;
++	/* skipped key bytes, at their place in the key */
++	alignas(8) uint64_t pattern[PCTRIE_KEY_WORDS];
++	/* UINT8_MAX at the place of each skipped byte */
++	uint64_t mask[PCTRIE_KEY_WORDS];
++	pctrie_slot_t next;     /* entry followed when the key matches */
++	/*
++	 * Leaf of a key that does not match: the longest route ending before
++	 * the first byte that differs. A skip only has miss[0]; a wide skip has
++	 * one per key byte, indexed by the index of that byte in the key.
++	 */
++	pctrie_slot_t miss[];
+ };
+ 
++/* Bytes of a skip, and of a wide skip, rounded up to the alignment of the nodes. */
++#define PCTRIE_SKIP_SIZE        (offsetof(struct pctrie_skip, miss) + sizeof(pctrie_slot_t))
++#define PCTRIE_WIDE_SKIP_SIZE   RTE_ALIGN_CEIL(offsetof(struct pctrie_skip, miss) + \
++					       PCTRIE_KEY_MAX * sizeof(pctrie_slot_t), \
++					       RTE_CACHE_LINE_MIN_SIZE)
++
+ /* Kinds of node, the index of the per kind fields of a pool. */
+ enum {
+ 	PCTRIE_K_GROUP,
++	PCTRIE_K_SKIP,
++	PCTRIE_K_WIDE_SKIP,
+ 	PCTRIE_NB_KINDS
+ };
+ 
+ /* Counts of the nodes of one kind. */
+ struct pctrie_node_counts {
+-	uint64_t nb_all;        /* in the table of all its routes */
++	uint64_t nb_all;        /* in the table of all its routes, wide skips as skips */
+ };
+ 
+ /* Nodes of one table, each kind cut from its own chunks. */
+@@ -127,6 +168,11 @@ struct pctrie_pool {
+ 	struct fib_chunks allocs[PCTRIE_NB_KINDS];
+ 	size_t max_size;        /* most bytes of the chunks, 0: no limit */
+ 	struct pctrie_node_counts counts[PCTRIE_NB_KINDS];
++	/*
++	 * routes that can end inside a skip: whole bytes long, below the root,
++	 * with longer routes below them
++	 */
++	uint64_t nb_inner_ends;
+ };
+ 
+ struct pctrie_tbl {
+@@ -140,6 +186,13 @@ struct pctrie_tbl {
+ 	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
+ };
+ 
++/* The first 8 and last 8 bytes of a key, as they are in memory. */
++static inline void
++pctrie_key_words(const uint8_t *key, uint64_t w[PCTRIE_KEY_WORDS])
++{
++	memcpy(w, key, PCTRIE_KEY_MAX);
++}
++
+ /* The index of a key in the root of a table, shift being its root_shift. */
+ static inline uint32_t
+ pctrie_root_index(const uint8_t *key, uint8_t shift)
+@@ -200,20 +253,61 @@ pctrie_slot_publish(pctrie_slot_t *slot, uint64_t e)
+ }
+ 
+ /*
+- * Move a walk one node down: return the entry that the group of the entry e
++ * The index of a key bit in the first byte where two keys differ: d holds
++ * their bits that differ, and is not 0.
++ */
++static inline unsigned int
++pctrie_first_diff_bit(const uint64_t d[PCTRIE_KEY_WORDS])
++{
++#if RTE_BYTE_ORDER == RTE_LITTLE_ENDIAN
++	if (likely(d[0] != 0))
++		return rte_ctz64(d[0]);
++
++	return CHAR_BIT * sizeof(uint64_t) + rte_ctz64(d[1]);
++#else
++	if (likely(d[0] != 0))
++		return rte_clz64(d[0]);
++
++	return CHAR_BIT * sizeof(uint64_t) + rte_clz64(d[1]);
++#endif
++}
++
++/*
++ * Move a walk one node down: return the entry that the node of the entry e
+  * holds for key, whose bytes before *byte_idx are already read, and move
+- * *byte_idx past the byte the group reads.
++ * *byte_idx past the bytes the node reads. A skip that does not match the key
++ * returns the miss leaf of the first byte that differs.
+  */
+ static inline uint64_t
+ pctrie_step(uint64_t e, const uint8_t *key, unsigned int *byte_idx)
+ {
++	uint64_t w[PCTRIE_KEY_WORDS];
++	uint64_t d[PCTRIE_KEY_WORDS];
+ 	const struct pctrie_group *g;
++	const struct pctrie_skip *s;
+ 	const pctrie_slot_t *slot;
+-
+-	g = PCTRIE_PTR(e);
+-	slot = &g->slots[key[*byte_idx]];
+-	(*byte_idx)++;
+-	return pctrie_load(slot);
++	unsigned int byte, wide;
++
++	if (PCTRIE_TAG(e) == PCTRIE_T_GROUP) {
++		g = PCTRIE_PTR(e);
++		slot = &g->slots[key[*byte_idx]];
++		(*byte_idx)++;
++		return pctrie_load(slot);
++	}
++
++	s = PCTRIE_PTR(e);
++	*byte_idx = PCTRIE_BYTE(e);
++	pctrie_key_words(key, w);
++	d[0] = (w[0] ^ s->pattern[0]) & s->mask[0];
++	d[1] = (w[1] ^ s->pattern[1]) & s->mask[1];
++	if ((d[0] | d[1]) != 0) {
++		wide = e & (PCTRIE_T_WIDE_SKIP ^ PCTRIE_T_SKIP);      /* 1 or 0 */
++		byte = pctrie_first_diff_bit(d) / PCTRIE_LEVEL_BITS;  /* index of the key byte */
++		/* byte & -wide: wide ? byte : 0, without a branch */
++		return pctrie_load(&s->miss[byte & -wide]);
++	}
++
++	return pctrie_load(&s->next);
+ }
+ 
+ /*
+@@ -230,7 +324,7 @@ pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
+ }
+ 
+ /*
+- * Leaves, for the writer and the audit.
++ * Leaves and nodes, for the writer and the audit.
+  */
+ 
+ /* A leaf: the next hop of the route of length len, or PCTRIE_NO_ROUTE. */
+@@ -238,6 +332,55 @@ pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
+ 				 ((uint64_t)(nh) << PCTRIE_NH_SHIFT))
+ #define PCTRIE_LEAF_LEN(e)      ((int)((e) >> PCTRIE_LEN_SHIFT) - 1)
+ 
++/* The kind of a node. */
++static inline unsigned int
++pctrie_node_kind(const void *node)
++{
++	const struct pctrie_node *hdr = node;
++
++	return hdr->kind;
++}
++
++/* The slot of the miss leaf of the i-th byte of a skip: one for all its bytes unless it is wide. */
++static inline pctrie_slot_t *
++pctrie_skip_miss_slot(const struct pctrie_skip *s, unsigned int i)
++{
++	struct pctrie_skip *writable = RTE_PTR_UNQUAL(s);
++
++	return &writable->miss[pctrie_node_kind(s) == PCTRIE_K_WIDE_SKIP ? s->hdr.start + i : 0];
++}
++
++/* The miss leaf of the i-th byte of a skip. */
++static inline uint64_t
++pctrie_skip_miss(const struct pctrie_skip *s, unsigned int i)
++{
++	return pctrie_load(pctrie_skip_miss_slot(s, i));
++}
++
++/* Read nb miss leaves of the skip s, from its byte from on. */
++static inline void
++pctrie_skip_miss_read(const struct pctrie_skip *s, unsigned int from, unsigned int nb,
++		      uint64_t *miss)
++{
++	unsigned int i;
++
++	for (i = 0; i < nb; i++)
++		miss[i] = pctrie_skip_miss(s, from + i);
++}
++
++/* The kind of a skip with these nb_bytes miss leaves: wide unless they are all the same. */
++static inline unsigned int
++pctrie_skip_kind(const uint64_t *miss, unsigned int nb_bytes)
++{
++	unsigned int i;
++
++	for (i = 1; i < nb_bytes; i++)
++		if (miss[i] != miss[0])
++			return PCTRIE_K_WIDE_SKIP;
++
++	return PCTRIE_K_SKIP;
++}
++
+ /* A slot of a group at the given depth that a longer route goes through. */
+ static inline bool
+ pctrie_slot_is_branch(uint64_t e, unsigned int depth)
+@@ -264,6 +407,9 @@ pctrie_pool_free(struct pctrie_pool *p);
+ void *
+ pctrie_pool_get(struct pctrie_pool *p, unsigned int kind);
+ 
++void
++pctrie_pool_put(struct pctrie_pool *p, void *node);
++
+ void
+ pctrie_pool_retire(struct pctrie_pool *p, void *node);
+ 
+@@ -302,27 +448,33 @@ pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
+ /* What the unit tests read from a table. */
+ struct pctrie_audit {
+ 	uint64_t nb_groups;             /* groups in the table */
++	uint64_t nb_skips;              /* skips in the table, wide ones included */
++	uint64_t nb_wide_skips;         /* wide skips in the table */
+ 	uint64_t nb_free_groups;        /* groups that can be taken at once */
++	uint64_t nb_free_skips;         /* skips that can be taken at once */
++	uint64_t nb_free_wide_skips;    /* wide skips that can be taken at once */
+ 	uint64_t nb_all_groups;         /* groups of the table of all the routes */
++	uint64_t nb_all_skips;          /* skips of the table of all the routes */
++	uint64_t nb_inner_ends;         /* routes that can end inside a skip */
+ 	uint64_t digest;                /* of the nodes and leaves: equal for two equal tables */
+ };
+ 
+ /*
+  * Walk the whole table and check that it has the shape its definition gives,
+  * that each node is in use and reached from one entry, and that the counts of
+- * the nodes of all the routes, nb_all, recounted from the RIB, are those of its
+- * pool.
++ * the nodes of all the routes, nb_all and nb_inner_ends, recounted from the
++ * RIB, are those of its pool.
+  */
+ int
+ pctrie_table_audit(const struct pctrie_tbl *t, const int64_t nb_all[PCTRIE_NB_KINDS],
+-		   struct pctrie_audit *res);
++		   uint64_t nb_inner_ends, struct pctrie_audit *res);
+ 
+ /*
+  * Walk the whole table of a FIB and check that it has the shape its definition
+- * gives: no group that should be a leaf, leaves consistent with the depth of
+- * their slot, nodes in use and reached from one entry each, node counts equal
+- * to the counters of the pool. The next hops are not compared with the routes:
+- * the tests do it by lookups.
++ * gives: no group that should be a skip, no skip that should be merged or
++ * removed, leaves consistent with the depth of their slot, nodes in use and
++ * reached from one entry each, node counts equal to the counters of the pool.
++ * The next hops are not compared with the routes: the tests do it by lookups.
+  * Returns 0, -ENOMEM, or -EINVAL after logging what is wrong.
+  */
+ __rte_internal
+diff --git a/lib/fib/pctrie_audit.c b/lib/fib/pctrie_audit.c
+index 5d6f8309de..0ec280081c 100644
+--- a/lib/fib/pctrie_audit.c
++++ b/lib/fib/pctrie_audit.c
+@@ -8,6 +8,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include <rte_bitset.h>
+ #include <rte_common.h>
+@@ -43,6 +44,7 @@ struct audit_ctx {
+ /* Constants mixing the entries of a table into its digest. */
+ #define DIGEST_MULT             UINT64_C(0x9e3779b97f4a7c15)
+ #define DIGEST_SHIFT            29
++#define DIGEST_LEN_SHIFT        8
+ 
+ static void
+ audit_mix(struct audit_ctx *ctx, uint64_t v)
+@@ -167,26 +169,115 @@ audit_group(struct audit_ctx *ctx, uint64_t e, unsigned int depth)
+ 	audit_mix(ctx, PCTRIE_T_GROUP);
+ 
+ 	/* the entry, and the node before it is read */
+-	CHECK(ctx, PCTRIE_TAG(e) == PCTRIE_T_GROUP && audit_chunk(ctx, g, PCTRIE_K_GROUP),
++	CHECK(ctx, audit_chunk(ctx, g, PCTRIE_K_GROUP),
+ 	      "group at depth %u not in a chunk of groups", depth);
+ 	CHECK(ctx, depth + PCTRIE_LEVEL_BITS <= key_bits, "group at depth %u", depth);
++	CHECK(ctx, PCTRIE_BYTE(e) == 0,
++	      "group at depth %u with byte %u in its entry", depth, PCTRIE_BYTE(e));
+ 	if (ctx->failed)
+ 		return;
+ 
+ 	CHECK(ctx, audit_once(ctx, g, PCTRIE_K_GROUP), "group at depth %u reached twice", depth);
+ 
+-	/* without a branch, a delete should have compacted it */
++	/* with fewer than two branches, a delete should have compacted it */
+ 	for (i = 0; i < RTE_DIM(g->slots); i++) {
+ 		if (pctrie_slot_is_branch(pctrie_load(&g->slots[i]), depth))
+ 			nb_branches++;
+ 	}
+ 
+-	CHECK(ctx, nb_branches >= 1, "group at depth %u with no branch: should be a leaf",
+-	      depth);
++	CHECK(ctx, nb_branches >= 2,
++	      "group at depth %u with %u branch: should be %s",
++	      depth, nb_branches, nb_branches == 0 ? "a leaf" : "a skip");
+ 
+ 	audit_slots(ctx, g->slots, RTE_DIM(g->slots), depth + PCTRIE_LEVEL_BITS);
+ }
+ 
++/* The skip of the entry e of a slot at a depth, then the entry below it. */
++static void
++audit_skip(struct audit_ctx *ctx, uint64_t e, unsigned int depth)
++{
++	unsigned int key_bits = PCTRIE_LEVEL_BITS * ctx->t->key_len;
++	const struct pctrie_skip *s = PCTRIE_PTR(e);
++	unsigned int end = depth + PCTRIE_LEVEL_BITS * s->hdr.nb_bytes;
++	uint8_t pattern[PCTRIE_KEY_MAX], mask[PCTRIE_KEY_MAX];
++	unsigned int kind = pctrie_node_kind(s);
++	bool wide = kind == PCTRIE_K_WIDE_SKIP;
++	uint64_t miss[PCTRIE_KEY_MAX - 1];
++	unsigned int i;
++	uint64_t next;
++
++	ctx->res.nb_skips++;
++	if (wide)
++		ctx->res.nb_wide_skips++;
++
++	audit_mix(ctx, PCTRIE_T_SKIP | (uint64_t)s->hdr.nb_bytes << DIGEST_LEN_SHIFT);
++
++	/* the entry and the start of the node, before the rest of it is read */
++	CHECK(ctx, (kind == PCTRIE_K_SKIP || wide) && audit_chunk(ctx, s, kind),
++	      "skip at depth %u not in a chunk of skips", depth);
++	CHECK(ctx, s->hdr.nb_bytes >= 1 && end <= key_bits,
++	      "skip of %u bytes at depth %u", s->hdr.nb_bytes, depth);
++	CHECK(ctx, s->hdr.start == depth / PCTRIE_LEVEL_BITS,
++	      "skip at depth %u that starts at byte %u", depth, s->hdr.start);
++	CHECK(ctx, PCTRIE_BYTE(e) == ((end / PCTRIE_LEVEL_BITS) & PCTRIE_BYTE_MASK),
++	      "skip at depth %u with byte %u in its entry", depth, PCTRIE_BYTE(e));
++	CHECK(ctx, (PCTRIE_TAG(e) == PCTRIE_T_WIDE_SKIP) == wide,
++	      "skip at depth %u with tag %u in its entry", depth, (unsigned int)PCTRIE_TAG(e));
++	if (ctx->failed)
++		return;
++
++	CHECK(ctx, audit_once(ctx, s, kind), "skip at depth %u reached twice", depth);
++
++	/* the pattern and the mask, byte by byte: set on the bytes of the skip only */
++	memcpy(pattern, s->pattern, sizeof(pattern));
++	memcpy(mask, s->mask, sizeof(mask));
++	for (i = 0; i < PCTRIE_KEY_MAX; i++) {
++		bool in_skip = i >= depth / PCTRIE_LEVEL_BITS &&
++			       i < end / PCTRIE_LEVEL_BITS;
++
++		CHECK(ctx, mask[i] == (in_skip ? UINT8_MAX : 0),
++		      "skip at depth %u: bad mask at byte %u", depth, i);
++		CHECK(ctx, in_skip || pattern[i] == 0,
++		      "skip at depth %u: pattern set at byte %u, out of the skip", depth, i);
++		if (in_skip)
++			audit_mix(ctx, pattern[i]);
++	}
++
++	/* the miss leaves: the leaf of the longest route ending before each byte */
++	pctrie_skip_miss_read(s, 0, s->hdr.nb_bytes, miss);
++	for (i = 0; i < s->hdr.nb_bytes; i++) {
++		int byte_depth = depth + PCTRIE_LEVEL_BITS * i;
++
++		CHECK(ctx, PCTRIE_TAG(miss[i]) == PCTRIE_T_LEAF,
++		      "skip at depth %u: miss entry of byte %u is not a leaf", depth, i);
++		if (ctx->failed)
++			return;
++
++		CHECK(ctx, PCTRIE_LEAF_LEN(miss[i]) <= byte_depth,
++		      "skip at depth %u: miss leaf of byte %u of a /%d route", depth, i,
++		      PCTRIE_LEAF_LEN(miss[i]));
++		CHECK(ctx, i == 0 || miss[i] == miss[i - 1] ||
++		      PCTRIE_LEAF_LEN(miss[i]) == byte_depth,
++		      "skip at depth %u: miss leaf of byte %u changes with no route ending there",
++		      depth, i);
++		audit_mix(ctx, miss[i]);
++	}
++
++	CHECK(ctx, kind == pctrie_skip_kind(miss, s->hdr.nb_bytes),
++	      "skip at depth %u: %s", depth,
++	      wide ? "wide with one miss leaf" : "not wide with several miss leaves");
++
++	/* the entry below: where the last route of the skip ends, and no other skip */
++	next = pctrie_load(&s->next);
++	CHECK(ctx, PCTRIE_TAG(next) != PCTRIE_T_LEAF || PCTRIE_LEAF_LEN(next) == (int)end,
++	      "skip at depth %u ends after its last route, a /%d", depth,
++	      PCTRIE_LEAF_LEN(next));
++	CHECK(ctx, !PCTRIE_IS_SKIP(next),
++	      "skip at depth %u not merged with the next one", depth);
++
++	audit_slot(ctx, next, end);
++}
++
+ /* The node of the entry e of a slot at a depth, then what is below it. */
+ static void
+ audit_slot(struct audit_ctx *ctx, uint64_t e, unsigned int depth)
+@@ -196,44 +287,73 @@ audit_slot(struct audit_ctx *ctx, uint64_t e, unsigned int depth)
+ 
+ 	if (PCTRIE_TAG(e) == PCTRIE_T_LEAF)
+ 		audit_leaf(ctx, e, depth);
+-	else
++	else if (PCTRIE_TAG(e) == PCTRIE_T_GROUP)
+ 		audit_group(ctx, e, depth);
++	else
++		audit_skip(ctx, e, depth);
+ }
+ 
+ /*
+- * The groups found by the walk against the counter of the pool, and that
+- * counter against the count made again from the RIB, nb_all.
++ * The nodes found by the walk against the counters of the pool, and those
++ * counters against the counts made again from the RIB, nb_all and
++ * nb_inner_ends.
+  */
+ static void
+-audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS])
++audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
++	     uint64_t nb_inner_ends)
+ {
+ 	const struct pctrie_pool *p = &ctx->t->pool;
+ 	const uint64_t nb_all_groups = p->counts[PCTRIE_K_GROUP].nb_all;
+-	const struct fib_chunks *groups = &p->allocs[PCTRIE_K_GROUP];
++	const uint64_t nb_all_skips = p->counts[PCTRIE_K_SKIP].nb_all;
+ 	const struct pctrie_audit *res = &ctx->res;
++	/* the nodes of each kind found in the table */
++	const uint64_t nb_found[PCTRIE_NB_KINDS] = {
++		[PCTRIE_K_GROUP] = res->nb_groups,
++		[PCTRIE_K_SKIP] = res->nb_skips - res->nb_wide_skips,
++		[PCTRIE_K_WIDE_SKIP] = res->nb_wide_skips,
++	};
++	/* the nodes of each kind the pool owns at least, for all the routes */
++	const uint64_t nb_needed[PCTRIE_NB_KINDS] = {
++		[PCTRIE_K_GROUP] = nb_all_groups,
++		[PCTRIE_K_SKIP] = nb_all_groups + nb_all_skips,
++		[PCTRIE_K_WIDE_SKIP] = p->nb_inner_ends,
++	};
++	unsigned int kind;
+ 
+-	/* the counter of all the routes matches the RIB */
+-	CHECK(ctx, nb_all[PCTRIE_K_GROUP] == (int64_t)nb_all_groups,
+-	      "%" PRId64 " groups for all the routes of the RIB, %" PRIu64 " counted",
+-	      nb_all[PCTRIE_K_GROUP], nb_all_groups);
++	/* the counters of all the routes match the RIB */
++	CHECK(ctx, nb_all[PCTRIE_K_GROUP] == (int64_t)nb_all_groups &&
++	      nb_all[PCTRIE_K_SKIP] == (int64_t)nb_all_skips,
++	      "%" PRId64 " groups and %" PRId64 " skips for all the routes of the RIB, "
++	      "%" PRIu64 " and %" PRIu64 " counted", nb_all[PCTRIE_K_GROUP],
++	      nb_all[PCTRIE_K_SKIP], nb_all_groups, nb_all_skips);
++	CHECK(ctx, nb_inner_ends == p->nb_inner_ends,
++	      "%" PRIu64 " routes can end inside a skip, %" PRIu64 " counted",
++	      nb_inner_ends, p->nb_inner_ends);
++	CHECK(ctx, res->nb_wide_skips <= p->nb_inner_ends,
++	      "%" PRIu64 " wide skips for %" PRIu64 " routes that can end inside a skip",
++	      res->nb_wide_skips, p->nb_inner_ends);
+ 
+ 	/* the table holds all the routes */
+-	CHECK(ctx, res->nb_groups == nb_all_groups,
+-	      "%" PRIu64 " groups in the table, %" PRIu64 " counted",
+-	      res->nb_groups, nb_all_groups);
+-
+-	/* the groups found are those in use, and enough are owned */
+-	CHECK(ctx, res->nb_groups == pool_used_count(p, PCTRIE_K_GROUP),
+-	      "%" PRIu64 " groups in the table, %" PRIu64 " counted by the pool",
+-	      res->nb_groups, pool_used_count(p, PCTRIE_K_GROUP));
+-	CHECK(ctx, fib_chunks_obj_count(groups) >= nb_all_groups,
+-	      "%" PRIu64 " groups owned for %" PRIu64 " groups of all the routes: "
+-	      "updates may fail", fib_chunks_obj_count(groups), nb_all_groups);
++	CHECK(ctx, res->nb_groups == nb_all_groups && res->nb_skips == nb_all_skips,
++	      "%" PRIu64 " groups and %" PRIu64 " skips in the table, %"
++	      PRIu64 " and %" PRIu64 " counted",
++	      res->nb_groups, res->nb_skips, nb_all_groups, nb_all_skips);
++
++	/* of each kind: the nodes found are those in use, and enough are owned */
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++) {
++		CHECK(ctx, nb_found[kind] == pool_used_count(p, kind),
++		      "%" PRIu64 " nodes of kind %u in the table, %" PRIu64
++		      " counted by the pool", nb_found[kind], kind, pool_used_count(p, kind));
++		CHECK(ctx, fib_chunks_obj_count(&p->allocs[kind]) >= nb_needed[kind],
++		      "%" PRIu64 " nodes of kind %u owned, %" PRIu64
++		      " needed for all the routes: updates may fail",
++		      fib_chunks_obj_count(&p->allocs[kind]), kind, nb_needed[kind]);
++	}
+ }
+ 
+ int
+ pctrie_table_audit(const struct pctrie_tbl *t, const int64_t nb_all[PCTRIE_NB_KINDS],
+-		   struct pctrie_audit *res)
++		   uint64_t nb_inner_ends, struct pctrie_audit *res)
+ {
+ 	struct audit_ctx ctx = { .t = t, .digest = res != NULL };
+ 	const struct pctrie_pool *p = &t->pool;
+@@ -257,9 +377,13 @@ pctrie_table_audit(const struct pctrie_tbl *t, const int64_t nb_all[PCTRIE_NB_KI
+ 		audit_free_nodes(&ctx, kind);
+ 
+ 	ctx.res.nb_free_groups = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_GROUP]);
++	ctx.res.nb_free_skips = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_SKIP]);
++	ctx.res.nb_free_wide_skips = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_WIDE_SKIP]);
+ 	ctx.res.nb_all_groups = p->counts[PCTRIE_K_GROUP].nb_all;
++	ctx.res.nb_all_skips = p->counts[PCTRIE_K_SKIP].nb_all;
++	ctx.res.nb_inner_ends = p->nb_inner_ends;
+ 
+-	audit_counts(&ctx, nb_all);
++	audit_counts(&ctx, nb_all, nb_inner_ends);
+ 
+ 	if (res != NULL)
+ 		*res = ctx.res;
+diff --git a/lib/fib/pctrie_pool.c b/lib/fib/pctrie_pool.c
+index b1cce6cae2..35f4cf4893 100644
+--- a/lib/fib/pctrie_pool.c
++++ b/lib/fib/pctrie_pool.c
+@@ -12,8 +12,14 @@
+ 
+ #include "pctrie.h"
+ 
+-static void
+-pool_put(struct pctrie_pool *p, void *node)
++/* The most nodes of each kind one add takes. */
++#define MAX_GROUPS_PER_ADD      2
++#define MAX_SKIPS_PER_ADD       3
++#define MAX_WIDE_SKIPS_PER_ADD  2
++
++/* A node no lookup can reach is free again at once. */
++void
++pctrie_pool_put(struct pctrie_pool *p, void *node)
+ {
+ 	struct pctrie_node *hdr = node;
+ 
+@@ -71,18 +77,38 @@ pool_alloc_chunk(struct pctrie_pool *p, unsigned int kind)
+ void
+ pctrie_pool_retire(struct pctrie_pool *p, void *node)
+ {
+-	pool_put(p, node);
++	pctrie_pool_put(p, node);
+ }
+ 
+ /*
+- * The nodes of that kind the pool owns, free or in the table, so that no
+- * update ever lacks one: those of the table of all the routes. An add only
+- * adds groups, and a delete or a next hop change takes none.
++ * The fewest nodes of that kind the pool must own, free or in the table, so
++ * that no delete and no next hop change ever lacks one.
++ *
++ * Deletes leave a subset of the routes. Whatever the subset, its table never
++ * has more:
++ *
++ *   groups      than the table of all the routes
++ *   skips       than the groups and the skips of that table together: a
++ *               delete may turn a group into a skip
++ *   wide skips  than the routes that can end inside a skip: each wide skip
++ *               holds the end of one, and no two hold the same
++ *
++ * The pool owns that much for all the routes, where a wide skip counts as a
++ * skip, plus what one add takes before the nodes it replaces are removed,
++ * which covers what one delete takes.
+  */
+ static uint64_t
+ pool_min_node_count(const struct pctrie_pool *p, unsigned int kind)
+ {
+-	return p->counts[kind].nb_all;
++	uint64_t groups = p->counts[PCTRIE_K_GROUP].nb_all;
++
++	if (kind == PCTRIE_K_GROUP)
++		return groups + MAX_GROUPS_PER_ADD;
++
++	if (kind == PCTRIE_K_WIDE_SKIP)
++		return p->nb_inner_ends + MAX_WIDE_SKIPS_PER_ADD;
++
++	return groups + p->counts[PCTRIE_K_SKIP].nb_all + MAX_SKIPS_PER_ADD;
+ }
+ 
+ /* The first kind of node the pool owns too few of, or PCTRIE_NB_KINDS. */
+@@ -134,15 +160,31 @@ pctrie_pool_init(struct pctrie_pool *p, int socket_id, size_t max_size)
+ 			.obj_size = sizeof(struct pctrie_group),
+ 			.objs_per_chunk = PCTRIE_GROUPS_PER_CHUNK,
+ 		},
++		[PCTRIE_K_SKIP] = {
++			.socket_id = socket_id,
++			.obj_size = PCTRIE_SKIP_SIZE,
++			.objs_per_chunk = PCTRIE_SKIPS_PER_CHUNK,
++		},
++		[PCTRIE_K_WIDE_SKIP] = {
++			.socket_id = socket_id,
++			.obj_size = PCTRIE_WIDE_SKIP_SIZE,
++			.objs_per_chunk = PCTRIE_WIDE_SKIPS_PER_CHUNK,
++		},
+ 	};
+ 	unsigned int kind;
+ 	int ret;
+ 
+ 	/* the chunk allocator gives objects by their link: a node starts with it */
+ 	RTE_BUILD_BUG_ON(offsetof(struct pctrie_node, free) != 0);
+-	RTE_BUILD_BUG_ON(~PCTRIE_PTR_MASK >= alignof(struct pctrie_group));
++	RTE_BUILD_BUG_ON(~PCTRIE_PTR_MASK >= RTE_CACHE_LINE_MIN_SIZE);
++	RTE_BUILD_BUG_ON(PCTRIE_SKIP_SIZE != RTE_CACHE_LINE_MIN_SIZE);
++	RTE_BUILD_BUG_ON(PCTRIE_WIDE_SKIP_SIZE != 3 * RTE_CACHE_LINE_MIN_SIZE);
++	RTE_BUILD_BUG_ON(sizeof(struct pctrie_group) !=
++			 RTE_CACHE_LINE_MIN_SIZE + PCTRIE_GROUP_SLOTS * sizeof(pctrie_slot_t));
+ 	RTE_BUILD_BUG_ON(RTE_FIB_PCTRIE_MIN_SIZE * PCTRIE_BYTES_PER_KB <
+-			 PCTRIE_GROUPS_PER_CHUNK * sizeof(struct pctrie_group));
++			 PCTRIE_GROUPS_PER_CHUNK * sizeof(struct pctrie_group) +
++			 PCTRIE_SKIPS_PER_CHUNK * PCTRIE_SKIP_SIZE +
++			 PCTRIE_WIDE_SKIPS_PER_CHUNK * PCTRIE_WIDE_SKIP_SIZE);
+ 
+ 	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++) {
+ 		ret = fib_chunks_init(&p->allocs[kind], &chunks_conf[kind]);
+diff --git a/lib/fib/pctrie_route.c b/lib/fib/pctrie_route.c
+index 15b83db9c7..94e338f353 100644
+--- a/lib/fib/pctrie_route.c
++++ b/lib/fib/pctrie_route.c
+@@ -156,6 +156,21 @@ rib_next(const struct rib *r, void *last)
+ 				RTE_RIB6_GET_NXT_ALL);
+ }
+ 
++/* The routes covered by a route and by no other route between: its children. */
++static void *
++rib_next_child(const struct rib *r, const struct route *rt, void *last)
++{
++	struct rte_ipv6_addr ip;
++
++	if (r->v6 == NULL)
++		return rte_rib_get_nxt(r->v4, key_to_ip4(rt->key), rt->len, last,
++				       RTE_RIB_GET_NXT_COVER);
++
++	memcpy(ip.a, rt->key, sizeof(ip.a));
++
++	return rte_rib6_get_nxt(r->v6, &ip, rt->len, last, RTE_RIB6_GET_NXT_COVER);
++}
++
+ /* What the RIB tells about one slot on the path of a key. */
+ struct path_below {
+ 	/*
+@@ -163,6 +178,7 @@ struct path_below {
+ 	 * depth of the slot, within it, or -1 for none.
+ 	 */
+ 	int len;
++	uint8_t key[PCTRIE_KEY_MAX];    /* a key with that common prefix, when len is not -1 */
+ };
+ 
+ /* The slots of a route of length len: those on its path from the root. */
+@@ -188,16 +204,22 @@ rib_path(const struct rib *r, const uint8_t *key, unsigned int depth, unsigned i
+ 	if (r->v6 == NULL) {
+ 		rte_rib_get_below_path(r->v4, key_to_ip4(key), depth, PCTRIE_LEVEL_BITS, nb_slots,
+ 				       below4);
+-		for (i = 0; i < nb_slots; i++)
++		for (i = 0; i < nb_slots; i++) {
+ 			below[i].len = below4[i].depth;
++			if (below4[i].depth != RIB_BELOW_NONE)
++				pctrie_key_from_ip4(below[i].key, rte_cpu_to_be_32(below4[i].ip));
++		}
+ 
+ 		return;
+ 	}
+ 
+ 	memcpy(ip.a, key, sizeof(ip.a));
+ 	rte_rib6_get_below_path(r->v6, &ip, depth, PCTRIE_LEVEL_BITS, nb_slots, below6);
+-	for (i = 0; i < nb_slots; i++)
++	for (i = 0; i < nb_slots; i++) {
+ 		below[i].len = below6[i].depth;
++		if (below6[i].depth != RIB_BELOW_NONE)
++			memcpy(below[i].key, below6[i].ip.a, sizeof(below6[i].ip.a));
++	}
+ }
+ 
+ /*
+@@ -205,15 +227,135 @@ rib_path(const struct rib *r, const uint8_t *key, unsigned int depth, unsigned i
+  * the pool then owns the nodes the update takes, and its writes never fail.
+  *
+  * Take the routes within a slot that are strictly longer than its depth (a
+- * multiple of 8, from the root bits on). With none, the slot is a leaf, else
+- * a group. Adding or deleting a route only changes the slots on its path.
++ * multiple of 8, from the root bits on). With none, the slot is a leaf. If
++ * they do not all share the next byte, or one ends inside it, the slot is a
++ * group. Else the slot is part of a skip, and starts one when it is a root
++ * slot or when the slot above is not part of a skip. The common prefix of the
++ * routes below a slot, read from the RIB, tells all.
++ * Adding or deleting a route only changes the slots on its path and the slots
++ * that followed them in a skip.
+  */
+ 
++/*
++ * Count the skips that the route key/len starts off its path, with below[]
++ * read from the RIB without the route.
++ *
++ * When the routes below a slot of the path all share the next byte, the slot
++ * is part of a skip. If the route ends inside that byte, or has another
++ * value for it, the slot becomes a group and the skip is cut there: the slot
++ * after it, on the path of the other routes, starts a skip of its own when
++ * those routes share the byte after too.
++ */
++static int64_t
++cut_skips_count(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
++		unsigned int len, const struct path_below *below)
++{
++	unsigned int depth = t->root_bits;
++	struct path_below next;
++	int64_t nb_skips = 0;
++	unsigned int i;
++
++	for (i = 0; depth < len; i++, depth += PCTRIE_LEVEL_BITS) {
++		const uint8_t *below_key = below[i].key;
++
++		if (below[i].len < (int)depth + PCTRIE_LEVEL_BITS)
++			continue;
++
++		if (len >= depth + PCTRIE_LEVEL_BITS &&
++		    below_key[depth / PCTRIE_LEVEL_BITS] == key[depth / PCTRIE_LEVEL_BITS])
++			continue;
++
++		rib_path(r, below_key, depth + PCTRIE_LEVEL_BITS, 1, &next);
++		if (next.len >= (int)depth + 2 * PCTRIE_LEVEL_BITS)
++			nb_skips++;
++	}
++
++	return nb_skips;
++}
++
++/*
++ * The node the i-th slot of a path, at that depth, starts: a group, a skip, or
++ * PCTRIE_NB_KINDS for a leaf or a slot inside a skip.
++ */
++static unsigned int
++path_slot_kind(const struct path_below *below, unsigned int i, unsigned int depth)
++{
++	if (below[i].len < (int)depth + PCTRIE_LEVEL_BITS)
++		return PCTRIE_K_GROUP;
++
++	/* below the root or a group */
++	if (i == 0 || below[i - 1].len < (int)depth)
++		return PCTRIE_K_SKIP;
++
++	return PCTRIE_NB_KINDS;
++}
++
++/* Count in nb_nodes[] the nodes of the nb_slots slots of a path. */
++static void
++count_slots(const struct pctrie_tbl *t, const struct path_below *below, unsigned int nb_slots,
++	    int64_t nb_nodes[PCTRIE_NB_KINDS])
++{
++	unsigned int depth = t->root_bits;
++	unsigned int i, kind;
++
++	memset(nb_nodes, 0, PCTRIE_NB_KINDS * sizeof(*nb_nodes));
++	for (i = 0; i < nb_slots && below[i].len >= 0; i++, depth += PCTRIE_LEVEL_BITS) {
++		kind = path_slot_kind(below, i, depth);
++		if (kind != PCTRIE_NB_KINDS)
++			nb_nodes[kind]++;
++	}
++}
++
++/*
++ * The number of leading bits that a and b share, at most max. Their first
++ * from bits, a multiple of 8, are known to be the same.
++ */
++static unsigned int
++common_bits(const uint8_t *a, const uint8_t *b, unsigned int from, unsigned int max)
++{
++	unsigned int n, nb_same;
++	uint8_t x;
++
++	for (n = from; n < max; n += PCTRIE_LEVEL_BITS) {
++		x = a[n / PCTRIE_LEVEL_BITS] ^ b[n / PCTRIE_LEVEL_BITS];
++		if (x != 0) {
++			/* the bits shared in this byte: the leading zeroes of x, a byte */
++			nb_same = rte_clz32(x) - (32 - CHAR_BIT);
++			return RTE_MIN(n + nb_same, max);
++		}
++	}
++
++	return max;
++}
++
++/*
++ * Turn below[], read from a RIB without the route key/len, into what the RIB
++ * tells with it: the route is within the slots above its end, where it only
++ * shortens the prefix that the routes below have in common.
++ */
++static void
++path_add_route(const struct pctrie_tbl *t, const uint8_t *key, unsigned int len,
++	       unsigned int nb_slots, struct path_below *below)
++{
++	unsigned int depth = t->root_bits;
++	unsigned int i;
++
++	for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
++		if (below[i].len < 0) {
++			below[i].len = len;
++			memcpy(below[i].key, key, sizeof(below[i].key));
++		} else {
++			below[i].len = common_bits(key, below[i].key, depth,
++						   RTE_MIN(len, (unsigned int)below[i].len));
++		}
++	}
++}
++
+ /*
+  * Count the nodes of the slots on the path of the route key/len, the i-th one
+  * at depth root_bits + 8 * i, in one walk of a RIB that does not hold the
+- * route: in nb_without[] with the routes of the RIB, in nb_with[] with the
+- * route too.
++ * route: in nb_without[] with the routes of the RIB, counting out the skips
++ * the route would start off its path, and in nb_with[] with the route too.
+  */
+ static void
+ count_path_nodes(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+@@ -222,48 +364,88 @@ count_path_nodes(const struct pctrie_tbl *t, const struct rib *r, const uint8_t
+ {
+ 	unsigned int nb_slots = path_slot_count(t, len);
+ 	struct path_below below[PCTRIE_KEY_MAX];
+-	unsigned int depth = t->root_bits;
+-	unsigned int i;
+ 
+-	memset(nb_without, 0, PCTRIE_NB_KINDS * sizeof(*nb_without));
+-	memset(nb_with, 0, PCTRIE_NB_KINDS * sizeof(*nb_with));
+ 	rib_path(r, key, t->root_bits, nb_slots, below);
+-	for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
+-		nb_without[PCTRIE_K_GROUP] += below[i].len >= 0;
+-		/* the route goes on below the slots above its end */
+-		nb_with[PCTRIE_K_GROUP] += below[i].len >= 0 || depth < len;
+-	}
++	count_slots(t, below, nb_slots, nb_without);
++	nb_without[PCTRIE_K_SKIP] -= cut_skips_count(t, r, key, len, below);
++	path_add_route(t, key, len, nb_slots, below);
++	count_slots(t, below, nb_slots, nb_with);
++}
++
++/*
++ * The length of a route that can end inside a skip: whole bytes, below the
++ * root, above a full key.
++ */
++static bool
++is_inner_len(const struct pctrie_tbl *t, unsigned int len)
++{
++	return len > t->root_bits && len < PCTRIE_LEVEL_BITS * t->key_len &&
++	       len % PCTRIE_LEVEL_BITS == 0;
++}
++
++/*
++ * A route that can end inside a skip: of a length is_inner_len() accepts,
++ * with longer routes below it. A wide skip holds at least one such end.
++ */
++static bool
++is_inner_end(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt)
++{
++	return is_inner_len(t, rt->len) && rib_next_child(r, rt, NULL) != NULL;
+ }
+ 
+ /*
+- * Count again from the RIB the nodes of the table of all the routes: every
+- * slot on the path of a route is a group. The RIB gives its routes in the
+- * order of their prefixes: the routes that go through a slot follow each
+- * other, and the slot is counted once.
++ * The inner ends there are with the route rt of the RIB and not without it:
++ * the route, and its parent when rt is all the parent has below it.
++ */
++static uint64_t
++inner_ends_count(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt)
++{
++	void *child = rib_next_child(r, rt, NULL);
++	uint64_t nb = is_inner_len(t, rt->len) && child != NULL;
++	struct route parent;
++
++	if (child == NULL && rib_parent(r, rt->node, &parent) && is_inner_len(t, parent.len) &&
++	    rib_next_child(r, &parent, NULL) == rt->node &&
++	    rib_next_child(r, &parent, rt->node) == NULL)
++		nb++;
++
++	return nb;
++}
++
++/*
++ * Count again from the RIB the nodes of the table of all the routes. The RIB
++ * gives its routes in the order of their prefixes: the routes that go through
++ * a slot follow each other, and the slot is counted once.
+  */
+ static void
+ all_nodes_recount(const struct pctrie_tbl *t, const struct rib *r,
+-		  int64_t nb_nodes[PCTRIE_NB_KINDS])
++		  int64_t nb_nodes[PCTRIE_NB_KINDS], uint64_t *nb_inner_ends)
+ {
+ 	/* the key of the route that last counted the i-th slot of a path */
+ 	uint8_t last[PCTRIE_KEY_MAX][PCTRIE_KEY_MAX];
+ 	bool counted[PCTRIE_KEY_MAX] = { false };
+-	unsigned int i, depth, nb_slots;
++	struct path_below below[PCTRIE_KEY_MAX];
++	unsigned int i, depth, kind, nb_slots;
+ 	struct route rt;
+ 	void *node;
+ 
+ 	memset(nb_nodes, 0, PCTRIE_NB_KINDS * sizeof(*nb_nodes));
++	*nb_inner_ends = 0;
+ 	for (node = rib_next(r, NULL); node != NULL; node = rib_next(r, node)) {
+ 		rib_route(r, node, &rt);
++		*nb_inner_ends += is_inner_end(t, r, &rt);
+ 		nb_slots = path_slot_count(t, rt.len);
++		rib_path(r, rt.key, t->root_bits, nb_slots, below);
+ 		depth = t->root_bits;
+-		for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
++		for (i = 0; i < nb_slots && below[i].len >= 0; i++, depth += PCTRIE_LEVEL_BITS) {
+ 			if (counted[i] && memcmp(last[i], rt.key, depth / PCTRIE_LEVEL_BITS) == 0)
+ 				continue;
+ 
+ 			counted[i] = true;
+ 			memcpy(last[i], rt.key, depth / PCTRIE_LEVEL_BITS);
+-			nb_nodes[PCTRIE_K_GROUP]++;
++			kind = path_slot_kind(below, i, depth);
++			if (kind != PCTRIE_NB_KINDS)
++				nb_nodes[kind]++;
+ 		}
+ 	}
+ }
+@@ -300,6 +482,7 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+ 	  uint8_t len, uint64_t nh)
+ {
+ 	int64_t nodes_before[PCTRIE_NB_KINDS], nodes_after[PCTRIE_NB_KINDS];
++	uint64_t nb_inner_ends;
+ 	struct route rt;
+ 	void *node;
+ 	int ret;
+@@ -321,11 +504,15 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+ 		return -rte_errno;
+ 
+ 	all_nodes_update(t, nodes_before, nodes_after);
++	rib_route(r, node, &rt);
++	nb_inner_ends = inner_ends_count(t, r, &rt);
++	t->pool.nb_inner_ends += nb_inner_ends;
+ 
+ 	/* own the nodes of the route */
+ 	if (path_slot_count(t, len) != 0) {
+ 		ret = pctrie_pool_reserve(&t->pool);
+ 		if (ret != 0) {
++			t->pool.nb_inner_ends -= nb_inner_ends;
+ 			all_nodes_update(t, nodes_after, nodes_before);
+ 			rib_remove(r, key, len);
+ 			return ret;
+@@ -343,6 +530,7 @@ route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+ 	  uint8_t len)
+ {
+ 	int64_t nodes_before[PCTRIE_NB_KINDS], nodes_after[PCTRIE_NB_KINDS];
++	uint64_t nb_inner_ends;
+ 	struct route rt;
+ 	void *node;
+ 
+@@ -353,9 +541,11 @@ route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+ 	rib_route(r, node, &rt);
+ 	pctrie_del(t, key, len, leaf_above(t, r, &rt));
+ 
++	nb_inner_ends = inner_ends_count(t, r, &rt);
+ 	rib_remove(r, key, len);
+ 	count_path_nodes(t, r, key, len, nodes_after, nodes_before);
+ 	all_nodes_update(t, nodes_before, nodes_after);
++	t->pool.nb_inner_ends -= nb_inner_ends;
+ 
+ 	return 0;
+ }
+@@ -435,10 +625,11 @@ static int
+ route_audit(const struct pctrie_tbl *t, const struct rib *r, struct pctrie_audit *res)
+ {
+ 	int64_t nb_all[PCTRIE_NB_KINDS];
++	uint64_t nb_inner_ends;
+ 
+-	all_nodes_recount(t, r, nb_all);
++	all_nodes_recount(t, r, nb_all, &nb_inner_ends);
+ 
+-	return pctrie_table_audit(t, nb_all, res);
++	return pctrie_table_audit(t, nb_all, nb_inner_ends, res);
+ }
+ 
+ RTE_EXPORT_INTERNAL_SYMBOL(rte_fib_pctrie_audit)
+diff --git a/lib/fib/pctrie_update.c b/lib/fib/pctrie_update.c
+index 6df54a0237..1e1b269bbc 100644
+--- a/lib/fib/pctrie_update.c
++++ b/lib/fib/pctrie_update.c
+@@ -5,6 +5,7 @@
+ #include <limits.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include <rte_common.h>
+ #include <rte_debug.h>
+@@ -14,6 +15,26 @@
+ /* The entry of a group. */
+ #define GROUP_ENTRY(g)  ((uint64_t)(uintptr_t)(g) | PCTRIE_T_GROUP)
+ 
++/* The entry that points to the skip s. */
++static inline uint64_t
++skip_entry(const struct pctrie_skip *s)
++{
++	unsigned int end = s->hdr.start + s->hdr.nb_bytes;
++	uint64_t byte, tag;
++
++	byte = (uint64_t)(end & PCTRIE_BYTE_MASK) << PCTRIE_BYTE_SHIFT;
++	tag = pctrie_node_kind(s) == PCTRIE_K_WIDE_SKIP ? PCTRIE_T_WIDE_SKIP : PCTRIE_T_SKIP;
++
++	return (uint64_t)(uintptr_t)s | byte | tag;
++}
++
++/* The key bytes skipped by a skip that starts at key byte byte_idx. */
++static inline const uint8_t *
++skip_bytes(const struct pctrie_skip *s, unsigned int byte_idx)
++{
++	return (const uint8_t *)s->pattern + byte_idx;
++}
++
+ /* A group whose slots all hold the entry fill. */
+ static struct pctrie_group *
+ group_new(struct pctrie_pool *p, uint64_t fill)
+@@ -27,6 +48,69 @@ group_new(struct pctrie_pool *p, uint64_t fill)
+ 	return g;
+ }
+ 
++/*
++ * The entry of a new skip over the nb_bytes key bytes found at bytes, which
++ * sit at key byte byte_idx: miss[i] when the key first differs at the i-th of
++ * them, next when it matches. The skip is wide unless all its miss leaves are
++ * the same.
++ */
++static uint64_t
++skip_new(struct pctrie_pool *p, const uint8_t *bytes, unsigned int byte_idx,
++	 unsigned int nb_bytes, const uint64_t *miss, uint64_t next)
++{
++	unsigned int kind = pctrie_skip_kind(miss, nb_bytes);
++	uint8_t pattern[PCTRIE_KEY_MAX] = {0};
++	uint8_t mask[PCTRIE_KEY_MAX] = {0};
++	struct pctrie_skip *s;
++	unsigned int i;
++
++	RTE_ASSERT(nb_bytes >= 1 && byte_idx + nb_bytes <= PCTRIE_KEY_MAX);
++	memcpy(pattern + byte_idx, bytes, nb_bytes);
++	memset(mask + byte_idx, UINT8_MAX, nb_bytes);
++	s = pctrie_pool_get(p, kind);
++	memcpy(s->pattern, pattern, sizeof(s->pattern));
++	memcpy(s->mask, mask, sizeof(s->mask));
++	s->hdr.nb_bytes = nb_bytes;
++	s->hdr.start = byte_idx;
++	for (i = 0; i < (kind == PCTRIE_K_WIDE_SKIP ? nb_bytes : 1); i++)
++		pctrie_slot_init(pctrie_skip_miss_slot(s, i), miss[i]);
++
++	pctrie_slot_init(&s->next, next);
++
++	return skip_entry(s);
++}
++
++/*
++ * The entry of a skip over the nb_bytes key bytes found at bytes, at key byte
++ * byte_idx, whose miss leaves are miss. When next is a skip too, both become
++ * one, with the miss leaves of next after the others: *merged is then next,
++ * to retire once the entry is published.
++ */
++static uint64_t
++skip_merged(struct pctrie_pool *p, const uint8_t *bytes, unsigned int nb_bytes,
++	    unsigned int byte_idx, const uint64_t *miss, uint64_t next,
++	    struct pctrie_skip **merged)
++{
++	uint64_t all_miss[PCTRIE_KEY_MAX];
++	uint8_t all_bytes[PCTRIE_KEY_MAX];
++	struct pctrie_skip *s2 = NULL;
++	unsigned int nb_next = 0;
++
++	memcpy(all_bytes, bytes, nb_bytes);
++	memcpy(all_miss, miss, nb_bytes * sizeof(*miss));
++	if (PCTRIE_IS_SKIP(next)) {
++		s2 = PCTRIE_PTR(next);
++		nb_next = s2->hdr.nb_bytes;
++		memcpy(all_bytes + nb_bytes, skip_bytes(s2, byte_idx + nb_bytes), nb_next);
++		pctrie_skip_miss_read(s2, 0, nb_next, all_miss + nb_bytes);
++		next = pctrie_load(&s2->next);
++	}
++
++	*merged = s2;
++
++	return skip_new(p, all_bytes, byte_idx, nb_bytes + nb_next, all_miss, next);
++}
++
+ /*
+  * Writing a route in the slots it covers.
+  */
+@@ -38,10 +122,14 @@ block_end(uint32_t i, unsigned int bits)
+ 	return (i | ((UINT32_C(1) << bits) - 1)) + 1;
+ }
+ 
++static void leaf_write_skip(struct pctrie_tbl *t, pctrie_slot_t *slot, struct pctrie_skip *s,
++			    unsigned int depth, unsigned int from, int len, uint64_t leaf);
++
+ /*
+  * Write leaf, the leaf of a route of length len, in the slots first to
+  * end - 1 of an array of slots and in all that is below them. Every leaf
+- * found there is replaced unless it belongs to a route longer than len.
++ * found there, and every miss leaf of a skip, is replaced unless it belongs
++ * to a route longer than len.
+  *
+  * The array has 1 << bits slots at the given depth, indexed by the last bits
+  * of the key before that depth.
+@@ -51,26 +139,36 @@ block_end(uint32_t i, unsigned int bits)
+  * len. The block is stepped over at once.
+  *
+  * Each slot is written on its own: a lookup sees the old or the new leaf.
++ * No node is taken: a skip below the route keeps its kind, as its miss
++ * leaves stay all the same, or stay different.
+  */
+ static void
+-leaf_write_slots(pctrie_slot_t *slots, uint32_t first, uint32_t end, unsigned int depth,
+-		 unsigned int bits, int len, uint64_t leaf)
++leaf_write_slots(struct pctrie_tbl *t, pctrie_slot_t *slots, uint32_t first, uint32_t end,
++		 unsigned int depth, unsigned int bits, int len, uint64_t leaf)
+ {
+ 	uint32_t i = first;
+ 
+ 	while (i < end) {
+-		uint64_t e = pctrie_load(&slots[i]);
++		pctrie_slot_t *leaf_slot = &slots[i];
++		uint64_t e = pctrie_load(leaf_slot);
++		struct pctrie_skip *s = NULL;
+ 		int owner_len;
+ 
+ 		if (PCTRIE_TAG(e) == PCTRIE_T_GROUP) {
+ 			struct pctrie_group *g = PCTRIE_PTR(e);
+ 
+-			leaf_write_slots(g->slots, 0, RTE_DIM(g->slots), depth + PCTRIE_LEVEL_BITS,
+-					 PCTRIE_LEVEL_BITS, len, leaf);
++			leaf_write_slots(t, g->slots, 0, RTE_DIM(g->slots),
++					 depth + PCTRIE_LEVEL_BITS, PCTRIE_LEVEL_BITS, len, leaf);
+ 			i++;
+ 			continue;
+ 		}
+ 
++		if (PCTRIE_IS_SKIP(e)) {
++			s = PCTRIE_PTR(e);
++			leaf_slot = pctrie_skip_miss_slot(s, 0);
++			e = pctrie_load(leaf_slot);
++		}
++
+ 		owner_len = PCTRIE_LEAF_LEN(e);
+ 		if (owner_len > len) {
+ 			/* the route that owns the leaf covers the whole array */
+@@ -81,16 +179,65 @@ leaf_write_slots(pctrie_slot_t *slots, uint32_t first, uint32_t end, unsigned in
+ 			continue;
+ 		}
+ 
+-		pctrie_slot_publish(&slots[i], leaf);
++		if (s != NULL)
++			leaf_write_skip(t, &slots[i], s, depth, 0, len, leaf);
++		else
++			pctrie_slot_publish(leaf_slot, leaf);
++
+ 		i++;
+ 	}
+ }
+ 
+ /* Write a leaf below a slot at the given depth. */
+ static void
+-leaf_write(pctrie_slot_t *slot, unsigned int depth, int len, uint64_t leaf)
++leaf_write(struct pctrie_tbl *t, pctrie_slot_t *slot, unsigned int depth, int len, uint64_t leaf)
+ {
+-	leaf_write_slots(slot, 0, 1, depth, 0, len, leaf);
++	leaf_write_slots(t, slot, 0, 1, depth, 0, len, leaf);
++}
++
++/*
++ * Rewrite with leaf the miss leaves of the skip s, found in slot at depth,
++ * from its byte from on, and the leaves below it, that belong to a route of
++ * length len or shorter. When a route starts or stops ending inside the
++ * skip, the leaves no longer fit its kind: a skip of the other kind replaces
++ * it, which the pool owns.
++ */
++static void
++leaf_write_skip(struct pctrie_tbl *t, pctrie_slot_t *slot, struct pctrie_skip *s,
++		unsigned int depth, unsigned int from, int len, uint64_t leaf)
++{
++	unsigned int byte_idx = depth / PCTRIE_LEVEL_BITS;
++	uint64_t miss[PCTRIE_KEY_MAX - 1];
++	unsigned int i, nb_written;
++	bool below = true;
++	uint64_t e;
++
++	pctrie_skip_miss_read(s, 0, s->hdr.nb_bytes, miss);
++	for (i = from; i < s->hdr.nb_bytes; i++) {
++		/* a longer route ends there, and it covers all that follows */
++		if (PCTRIE_LEAF_LEN(miss[i]) > len) {
++			below = false;
++			break;
++		}
++
++		miss[i] = leaf;
++	}
++
++	if (below)
++		leaf_write(t, &s->next, depth + PCTRIE_LEVEL_BITS * s->hdr.nb_bytes, len, leaf);
++
++	if (pctrie_skip_kind(miss, s->hdr.nb_bytes) == pctrie_node_kind(s)) {
++		nb_written = pctrie_node_kind(s) == PCTRIE_K_WIDE_SKIP ? s->hdr.nb_bytes : 1;
++		for (i = from; i < nb_written; i++)
++			if (miss[i] != pctrie_load(pctrie_skip_miss_slot(s, i)))
++				pctrie_slot_publish(pctrie_skip_miss_slot(s, i), miss[i]);
++		return;
++	}
++
++	e = skip_new(&t->pool, skip_bytes(s, byte_idx), byte_idx, s->hdr.nb_bytes, miss,
++		     pctrie_load(&s->next));
++	pctrie_slot_publish(slot, e);
++	pctrie_pool_retire(&t->pool, s);
+ }
+ 
+ /*
+@@ -98,13 +245,13 @@ leaf_write(pctrie_slot_t *slot, unsigned int depth, int len, uint64_t leaf)
+  * inside its byte covers.
+  */
+ static void
+-leaf_write_group(struct pctrie_group *g, const uint8_t *key, unsigned int len,
+-		 unsigned int depth, uint64_t leaf)
++leaf_write_group(struct pctrie_tbl *t, struct pctrie_group *g, const uint8_t *key,
++		 unsigned int len, unsigned int depth, uint64_t leaf)
+ {
+ 	unsigned int first = key[depth / PCTRIE_LEVEL_BITS];
+ 	unsigned int end = first + (1u << (depth + PCTRIE_LEVEL_BITS - len));
+ 
+-	leaf_write_slots(g->slots, first, end, depth + PCTRIE_LEVEL_BITS, PCTRIE_LEVEL_BITS,
++	leaf_write_slots(t, g->slots, first, end, depth + PCTRIE_LEVEL_BITS, PCTRIE_LEVEL_BITS,
+ 			 len, leaf);
+ }
+ 
+@@ -114,7 +261,7 @@ leaf_write_root(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint
+ {
+ 	uint32_t first = len != 0 ? pctrie_root_index(key, t->root_shift) : 0;
+ 
+-	leaf_write_slots(t->root, first, first + (UINT32_C(1) << (t->root_bits - len)),
++	leaf_write_slots(t, t->root, first, first + (UINT32_C(1) << (t->root_bits - len)),
+ 			 t->root_bits, t->root_bits, len, leaf);
+ }
+ 
+@@ -124,34 +271,199 @@ leaf_write_root(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint
+ 
+ /*
+  * The entry of a slot at the given depth that only holds the route key/len,
+- * longer than depth: a group for each key byte the route reads from there
+- * on, each in the slot of the key byte in the group above. inherit is the
+- * leaf of the addresses the route does not cover.
++ * longer than depth: a skip over its whole bytes, then a group when it ends
++ * inside a byte. inherit is the leaf of the addresses the route does not
++ * cover.
+  */
+ static uint64_t
+ branch_new(struct pctrie_pool *p, const uint8_t *key, unsigned int len,
+ 	   unsigned int depth, uint64_t inherit, uint64_t leaf)
+ {
+-	unsigned int byte_idx = (len - 1) / PCTRIE_LEVEL_BITS;
+-	struct pctrie_group *g;
+-	unsigned int first, i;
++	unsigned int byte_idx = depth / PCTRIE_LEVEL_BITS;
++	unsigned int nb_bytes = len / PCTRIE_LEVEL_BITS - byte_idx;
++	uint64_t miss[PCTRIE_KEY_MAX - 1];
++	uint64_t below = leaf;
++	unsigned int i;
++
++	if (len % PCTRIE_LEVEL_BITS != 0) {
++		unsigned int first = key[len / PCTRIE_LEVEL_BITS];
++		unsigned int end = first + (1u << (PCTRIE_LEVEL_BITS - len % PCTRIE_LEVEL_BITS));
++		struct pctrie_group *g = group_new(p, inherit);
++
++		for (i = first; i < end; i++)
++			pctrie_slot_init(&g->slots[i], leaf);
++
++		below = GROUP_ENTRY(g);
++	}
++
++	if (nb_bytes == 0)
++		return below;
++
++	for (i = 0; i < nb_bytes; i++)
++		miss[i] = inherit;
++
++	return skip_new(p, key + byte_idx, byte_idx, nb_bytes, miss, below);
++}
++
++/*
++ * Number of leading bytes of a skip at the given depth that the route key/len
++ * follows.
++ */
++static unsigned int
++skip_matched_count(const struct pctrie_skip *s, const uint8_t *key, unsigned int len,
++		   unsigned int depth)
++{
++	const uint8_t *bytes = skip_bytes(s, depth / PCTRIE_LEVEL_BITS);
++	unsigned int nb_matched = 0;
++
++	while (nb_matched < s->hdr.nb_bytes &&
++	       len >= depth + PCTRIE_LEVEL_BITS * (nb_matched + 1) &&
++	       key[depth / PCTRIE_LEVEL_BITS + nb_matched] == bytes[nb_matched])
++		nb_matched++;
++
++	return nb_matched;
++}
++
++/* Where the route key/len leaves the skip s found at depth. */
++struct split_pos {
++	struct pctrie_skip *s;
++	const uint8_t *bytes;           /* the bytes of s */
++	unsigned int nb_matched;        /* bytes of s the route follows */
++	unsigned int split_depth;       /* depth of the split byte */
++	unsigned int split_idx;         /* index of the split byte in the key */
++	unsigned int nb_rest;           /* bytes of s after the split byte */
++};
+ 
+-	/* the group of the last byte of the route: the slots it covers */
+-	g = group_new(p, inherit);
+-	first = key[byte_idx];
+-	for (i = first; i < first + (1u << (PCTRIE_LEVEL_BITS * (byte_idx + 1) - len)); i++)
++/*
++ * The entry that follows the split byte: a skip over the bytes of s after it,
++ * with their miss leaves, or the entry s leads to when there is none.
++ */
++static uint64_t
++split_after(struct pctrie_pool *p, const struct split_pos *sp)
++{
++	uint64_t next = pctrie_load(&sp->s->next);
++	uint64_t miss[PCTRIE_KEY_MAX - 1];
++
++	if (sp->nb_rest == 0)
++		return next;
++
++	pctrie_skip_miss_read(sp->s, sp->nb_matched + 1, sp->nb_rest, miss);
++
++	return skip_new(p, sp->bytes + sp->nb_matched + 1, sp->split_idx + 1, sp->nb_rest, miss,
++			next);
++}
++
++/*
++ * The route ends inside the split byte: it covers some slots of the group g
++ * that replaces the byte, maybe the slot of the old path, and then what the
++ * shorter routes held below that slot.
++ */
++static void
++skip_split_inside(struct pctrie_tbl *t, struct pctrie_group *g, const struct split_pos *sp,
++		  const uint8_t *key, unsigned int len, uint64_t leaf)
++{
++	uint8_t old_byte = sp->bytes[sp->nb_matched];
++	unsigned int first = key[sp->split_idx];
++	unsigned int last = first + (1u << (sp->split_depth + PCTRIE_LEVEL_BITS - len)) - 1;
++	unsigned int i;
++
++	for (i = first; i <= last; i++)
+ 		pctrie_slot_init(&g->slots[i], leaf);
+ 
+-	/* a group for each byte above, up to the byte at depth */
+-	while (byte_idx > depth / PCTRIE_LEVEL_BITS) {
+-		uint64_t below = GROUP_ENTRY(g);
++	pctrie_slot_init(&g->slots[old_byte], split_after(&t->pool, sp));
++	if (first <= old_byte && old_byte <= last)
++		leaf_write(t, &g->slots[old_byte], sp->split_depth + PCTRIE_LEVEL_BITS, len, leaf);
++}
++
++/*
++ * The route has another value for the split byte: the group g that replaces
++ * the byte leads to the old path and to the route.
++ */
++static void
++skip_split_fork(struct pctrie_pool *p, struct pctrie_group *g, const struct split_pos *sp,
++		const uint8_t *key, unsigned int len, uint64_t leaf)
++{
++	uint64_t miss = pctrie_skip_miss(sp->s, sp->nb_matched);
++	uint64_t branch;
++
++	pctrie_slot_init(&g->slots[sp->bytes[sp->nb_matched]], split_after(p, sp));
++	branch = branch_new(p, key, len, sp->split_depth + PCTRIE_LEVEL_BITS, miss, leaf);
++	pctrie_slot_init(&g->slots[key[sp->split_idx]], branch);
++}
++
++/*
++ * The route key/len follows the first nb_matched bytes of the skip s found in
++ * a slot at the given depth, then leaves it at the split byte, inside which
++ * it ends or which it does not follow. Replace the skip by a skip over the
++ * matched bytes if any, a group for the split byte and a skip over the bytes
++ * after it if any.
++ */
++static void
++skip_split(struct pctrie_tbl *t, pctrie_slot_t *slot, struct pctrie_skip *s,
++	   const uint8_t *key, unsigned int len, unsigned int depth,
++	   unsigned int nb_matched, uint64_t leaf)
++{
++	struct split_pos sp = {
++		.s = s,
++		.bytes = skip_bytes(s, depth / PCTRIE_LEVEL_BITS),
++		.nb_matched = nb_matched,
++		.split_depth = depth + PCTRIE_LEVEL_BITS * nb_matched,
++		.split_idx = depth / PCTRIE_LEVEL_BITS + nb_matched,
++		.nb_rest = s->hdr.nb_bytes - nb_matched - 1,
++	};
++	uint64_t miss[PCTRIE_KEY_MAX - 1];
++	struct pctrie_pool *p = &t->pool;
++	struct pctrie_group *g;
++	uint64_t e;
++
++	g = group_new(p, pctrie_skip_miss(s, nb_matched));
++	if (len < sp.split_depth + PCTRIE_LEVEL_BITS)
++		skip_split_inside(t, g, &sp, key, len, leaf);
++	else
++		skip_split_fork(p, g, &sp, key, len, leaf);
++
++	e = GROUP_ENTRY(g);
++	if (nb_matched > 0) {
++		pctrie_skip_miss_read(s, 0, nb_matched, miss);
++		e = skip_new(p, sp.bytes, depth / PCTRIE_LEVEL_BITS, nb_matched, miss, e);
++	}
++
++	pctrie_slot_publish(slot, e);
++	pctrie_pool_retire(p, s);
++}
+ 
+-		byte_idx--;
+-		g = group_new(p, inherit);
+-		pctrie_slot_init(&g->slots[key[byte_idx]], below);
++/*
++ * The route key/len follows all the bytes of the skip s found in a slot at
++ * the given depth, which leads to the leaf of the route ending with it, and
++ * goes further: replace the skip by a skip that also covers the whole bytes
++ * of the route, then a group when it ends inside a byte.
++ */
++static void
++skip_extend(struct pctrie_tbl *t, pctrie_slot_t *slot, struct pctrie_skip *s,
++	    const uint8_t *key, unsigned int len, unsigned int depth, uint64_t leaf)
++{
++	unsigned int end = depth + PCTRIE_LEVEL_BITS * s->hdr.nb_bytes;
++	uint64_t below = pctrie_load(&s->next);
++	uint64_t miss[PCTRIE_KEY_MAX - 1];
++	struct pctrie_pool *p = &t->pool;
++	struct pctrie_skip *branch;
++	uint64_t e;
++
++	/* what the route takes below the old end: a group, a skip, or both */
++	e = branch_new(p, key, len, end, below, leaf);
++	if (!PCTRIE_IS_SKIP(e)) {
++		pctrie_slot_publish(&s->next, e);
++		return;
+ 	}
+ 
+-	return GROUP_ENTRY(g);
++	pctrie_skip_miss_read(s, 0, s->hdr.nb_bytes, miss);
++	e = skip_merged(p, skip_bytes(s, depth / PCTRIE_LEVEL_BITS), s->hdr.nb_bytes,
++			depth / PCTRIE_LEVEL_BITS, miss, e, &branch);
++	pctrie_slot_publish(slot, e);
++	pctrie_pool_retire(p, s);
++
++	/* no lookup ever reached it */
++	pctrie_pool_put(p, branch);
+ }
+ 
+ /* Add the route key/len, or change its next hop: the pool owns its nodes. */
+@@ -171,11 +483,10 @@ pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t
+ 	depth = t->root_bits;
+ 	for (;;) {
+ 		uint64_t e = pctrie_load(slot);
+-		struct pctrie_group *g;
+ 
+ 		if (len == depth) {
+ 			/* the route ends at this slot */
+-			leaf_write(slot, depth, len, leaf);
++			leaf_write(t, slot, depth, len, leaf);
+ 			return;
+ 		}
+ 
+@@ -184,14 +495,41 @@ pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t
+ 			return;
+ 		}
+ 
+-		g = PCTRIE_PTR(e);
+-		if (len < depth + PCTRIE_LEVEL_BITS) {
+-			leaf_write_group(g, key, len, depth, leaf);
+-			return;
+-		}
++		if (PCTRIE_TAG(e) == PCTRIE_T_GROUP) {
++			struct pctrie_group *g = PCTRIE_PTR(e);
+ 
+-		slot = &g->slots[key[depth / PCTRIE_LEVEL_BITS]];
+-		depth += PCTRIE_LEVEL_BITS;
++			if (len < depth + PCTRIE_LEVEL_BITS) {
++				leaf_write_group(t, g, key, len, depth, leaf);
++				return;
++			}
++
++			slot = &g->slots[key[depth / PCTRIE_LEVEL_BITS]];
++			depth += PCTRIE_LEVEL_BITS;
++		} else {
++			struct pctrie_skip *s = PCTRIE_PTR(e);
++			unsigned int nb_matched = skip_matched_count(s, key, len, depth);
++			unsigned int end = depth + PCTRIE_LEVEL_BITS * s->hdr.nb_bytes;
++
++			if (len == depth + PCTRIE_LEVEL_BITS * nb_matched &&
++			    nb_matched < s->hdr.nb_bytes) {
++				/* the route ends between two bytes of the skip */
++				leaf_write_skip(t, slot, s, depth, nb_matched, len, leaf);
++				return;
++			}
++
++			if (nb_matched < s->hdr.nb_bytes) {
++				skip_split(t, slot, s, key, len, depth, nb_matched, leaf);
++				return;
++			}
++
++			if (len > end && PCTRIE_TAG(pctrie_load(&s->next)) == PCTRIE_T_LEAF) {
++				skip_extend(t, slot, s, key, len, depth, leaf);
++				return;
++			}
++
++			slot = &s->next;
++			depth = end;
++		}
+ 	}
+ }
+ 
+@@ -200,28 +538,109 @@ pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t
+  */
+ 
+ /*
+- * After a delete below it, remove the group of a slot at the given depth when
+- * no route goes through it any more. Return false when the slot keeps its
+- * group: the groups above it keep theirs too.
++ * After a delete below it, give back to the group g of a slot at the given
++ * depth the shape its routes call for: left with one branch it becomes a
++ * skip, with none it disappears. Return false when the slot keeps it.
++ */
++static bool
++group_compact(struct pctrie_pool *p, pctrie_slot_t *slot, struct pctrie_group *g,
++	      unsigned int depth)
++{
++	unsigned int nb_branches = 0, branch = 0, i;
++	struct pctrie_skip *merged = NULL;
++	uint64_t entry, inherited;
++	uint8_t byte;
++
++	for (i = 0; i < RTE_DIM(g->slots); i++) {
++		if (!pctrie_slot_is_branch(pctrie_load(&g->slots[i]), depth))
++			continue;
++
++		nb_branches++;
++		if (nb_branches == 2)
++			return false;
++
++		branch = i;
++	}
++
++	if (nb_branches == 0) {
++		/* every slot holds the same inherited leaf */
++		entry = pctrie_load(&g->slots[0]);
++	} else {
++		/* any other slot holds the inherited leaf */
++		inherited = pctrie_load(&g->slots[branch ^ 1]);
++		byte = branch;
++		entry = skip_merged(p, &byte, 1, depth / PCTRIE_LEVEL_BITS, &inherited,
++				    pctrie_load(&g->slots[branch]), &merged);
++	}
++
++	pctrie_slot_publish(slot, entry);
++	pctrie_pool_retire(p, g);
++	if (merged != NULL)
++		pctrie_pool_retire(p, merged);
++
++	return true;
++}
++
++/*
++ * The same for the skip s of a slot: followed by a skip it is merged with it,
++ * and when its last route is gone it ends with the longest route ending
++ * inside it, or disappears with none. Return false when the slot keeps it.
++ */
++static bool
++skip_compact(struct pctrie_pool *p, pctrie_slot_t *slot, struct pctrie_skip *s,
++	     unsigned int depth)
++{
++	unsigned int end = depth + PCTRIE_LEVEL_BITS * s->hdr.nb_bytes;
++	unsigned int byte_idx = depth / PCTRIE_LEVEL_BITS;
++	const uint8_t *bytes = skip_bytes(s, byte_idx);
++	uint64_t next = pctrie_load(&s->next);
++	uint64_t miss[PCTRIE_KEY_MAX - 1];
++	struct pctrie_skip *merged = NULL;
++	unsigned int nb_bytes;
++	uint64_t entry;
++	int last;
++
++	if (PCTRIE_IS_SKIP(next)) {
++		pctrie_skip_miss_read(s, 0, s->hdr.nb_bytes, miss);
++		entry = skip_merged(p, bytes, s->hdr.nb_bytes, byte_idx, miss, next, &merged);
++	} else if (PCTRIE_TAG(next) == PCTRIE_T_LEAF && PCTRIE_LEAF_LEN(next) < (int)end) {
++		/* the route the skip ended with is gone */
++		last = PCTRIE_LEAF_LEN(next);
++		if (last <= (int)depth) {
++			entry = pctrie_skip_miss(s, 0);
++		} else {
++			nb_bytes = (last - depth) / PCTRIE_LEVEL_BITS;
++			pctrie_skip_miss_read(s, 0, nb_bytes, miss);
++			entry = skip_new(p, bytes, byte_idx, nb_bytes, miss, next);
++		}
++	} else {
++		return false;
++	}
++
++	pctrie_slot_publish(slot, entry);
++	pctrie_pool_retire(p, s);
++	if (merged != NULL)
++		pctrie_pool_retire(p, merged);
++
++	return true;
++}
++
++/*
++ * After a delete below it, give back to a slot at the given depth the shape
++ * its routes call for. Return false when the slot keeps its node: the nodes
++ * above it keep their shape too.
+  */
+ static bool
+ slot_compact(struct pctrie_tbl *t, pctrie_slot_t *slot, unsigned int depth)
+ {
+ 	uint64_t e = pctrie_load(slot);
+-	struct pctrie_group *g;
+-	unsigned int i;
+ 
+-	if (PCTRIE_TAG(e) != PCTRIE_T_GROUP)
+-		return true;
++	if (PCTRIE_TAG(e) == PCTRIE_T_GROUP)
++		return group_compact(&t->pool, slot, PCTRIE_PTR(e), depth);
+ 
+-	g = PCTRIE_PTR(e);
+-	for (i = 0; i < RTE_DIM(g->slots); i++)
+-		if (pctrie_slot_is_branch(pctrie_load(&g->slots[i]), depth))
+-			return false;
++	if (PCTRIE_IS_SKIP(e))
++		return skip_compact(&t->pool, slot, PCTRIE_PTR(e), depth);
+ 
+-	/* every slot holds the same inherited leaf */
+-	pctrie_slot_publish(slot, pctrie_load(&g->slots[0]));
+-	pctrie_pool_retire(&t->pool, g);
+ 	return true;
+ }
+ 
+@@ -240,8 +659,8 @@ void
+ pctrie_del(struct pctrie_tbl *t, const uint8_t *key, unsigned int len,
+ 	   uint64_t parent)
+ {
++	unsigned int nb_slots = 0, depth, nb_matched;
+ 	struct path_slot path[PCTRIE_KEY_MAX + 1];
+-	unsigned int nb_slots = 0, depth;
+ 	pctrie_slot_t *slot;
+ 
+ 	if (len <= t->root_bits) {
+@@ -253,32 +672,50 @@ pctrie_del(struct pctrie_tbl *t, const uint8_t *key, unsigned int len,
+ 	depth = t->root_bits;
+ 	for (;;) {
+ 		uint64_t e = pctrie_load(slot);
+-		struct pctrie_group *g;
+ 
+ 		path[nb_slots].slot = slot;
+ 		path[nb_slots].depth = depth;
+ 		nb_slots++;
+ 		if (len == depth) {
+-			leaf_write(slot, depth, len, parent);
++			leaf_write(t, slot, depth, len, parent);
+ 			break;
+ 		}
+ 
+-		if (PCTRIE_TAG(e) != PCTRIE_T_GROUP) {
++		if (PCTRIE_TAG(e) == PCTRIE_T_GROUP) {
++			struct pctrie_group *g = PCTRIE_PTR(e);
++
++			if (len < depth + PCTRIE_LEVEL_BITS) {
++				leaf_write_group(t, g, key, len, depth, parent);
++				break;
++			}
++
++			slot = &g->slots[key[depth / PCTRIE_LEVEL_BITS]];
++			depth += PCTRIE_LEVEL_BITS;
++		} else if (PCTRIE_IS_SKIP(e)) {
++			struct pctrie_skip *s = PCTRIE_PTR(e);
++
++			nb_matched = skip_matched_count(s, key, len, depth);
++			if (len == depth + PCTRIE_LEVEL_BITS * nb_matched &&
++			    nb_matched < s->hdr.nb_bytes) {
++				/* the route ends between two bytes of the skip */
++				leaf_write_skip(t, slot, s, depth, nb_matched, len, parent);
++				break;
++			}
++
++			if (nb_matched < s->hdr.nb_bytes) {
++				RTE_ASSERT(0);
++				return;
++			}
++
++			slot = &s->next;
++			depth += PCTRIE_LEVEL_BITS * s->hdr.nb_bytes;
++		} else {
+ 			RTE_ASSERT(0);
+ 			return;
+ 		}
+-
+-		g = PCTRIE_PTR(e);
+-		if (len < depth + PCTRIE_LEVEL_BITS) {
+-			leaf_write_group(g, key, len, depth, parent);
+-			break;
+-		}
+-
+-		slot = &g->slots[key[depth / PCTRIE_LEVEL_BITS]];
+-		depth += PCTRIE_LEVEL_BITS;
+ 	}
+ 
+-	/* from the deepest slot up, while a group disappears */
++	/* from the deepest slot up, while a node changes */
+ 	while (nb_slots > 0) {
+ 		nb_slots--;
+ 		if (!slot_compact(t, path[nb_slots].slot, path[nb_slots].depth))
+diff --git a/lib/fib/rte_fib_pctrie.h b/lib/fib/rte_fib_pctrie.h
+index 83cb5cd2dd..0b9b236fc2 100644
+--- a/lib/fib/rte_fib_pctrie.h
++++ b/lib/fib/rte_fib_pctrie.h
+@@ -33,8 +33,10 @@ struct rte_fib_pctrie_conf {
+ 	/**
+ 	 * Limit, in kB, of the memory of the nodes of the FIB: at least
+ 	 * RTE_FIB_PCTRIE_MIN_SIZE, or 0 for none. The memory is taken by
+-	 * chunks of nodes, when nodes are needed. The root array, the RIB
+-	 * and the metadata of the FIB are not part of it.
++	 * chunks of nodes of one kind, when nodes are needed. The limit
++	 * counts the chunks, full or not: an add can fail with -ENOSPC
++	 * while the chunks of another kind have free nodes. The root
++	 * array, the RIB and the metadata of the FIB are not part of it.
+ 	 * Without a limit, the FIB takes what its routes need from the EAL
+ 	 * heap. A limit keeps memory of that heap for its other users.
+ 	 */
+-- 
+2.43.0
+

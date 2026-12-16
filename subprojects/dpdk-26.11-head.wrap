@@ -10,7 +10,24 @@ diff_files =
 	dpdk/hash-do-not-wait-for-readers-when-replacing-data.patch,
 	dpdk/hash-do-not-wait-for-readers-with-the-writer-lock-he.patch,
 	dpdk/hash-fix-double-free-on-delete-with-RCU.patch,
-	dpdk/fib-expose-tbl8-usage-statistics.patch
+	dpdk/fib-expose-tbl8-usage-statistics.patch,
+	dpdk/app-test-fib-fix-lookups-past-the-end-of-the-address.patch,
+	dpdk/rcu-add-deferred-free-list.patch,
+	dpdk/fib-add-a-chunk-allocator.patch,
+	dpdk/rib-add-a-query-of-the-routes-below-a-prefix.patch,
+	dpdk/fib-add-path-compressed-trie.patch,
+	dpdk/fib-add-lookups-of-the-path-compressed-trie.patch,
+	dpdk/fib-add-routes-to-the-path-compressed-trie.patch,
+	dpdk/fib-delete-routes-from-the-path-compressed-trie.patch,
+	dpdk/app-test-fib-add-the-number-of-addresses-per-lookup-.patch,
+	dpdk/app-test-fib-size-the-LPM-from-the-number-of-tbl8-as.patch,
+	dpdk/app-test-fib-add-path-compressed-trie.patch,
+	dpdk/fib-audit-the-path-compressed-trie-in-the-unit-tests.patch,
+	dpdk/fib-add-skips-to-the-path-compressed-trie.patch,
+	dpdk/fib-support-RCU-in-the-path-compressed-trie.patch,
+	dpdk/fib-look-up-IPv4-addresses-from-the-root-and-one-gro.patch,
+	dpdk/fib-hide-routes-with-the-next-hop-of-their-covering-.patch,
+	dpdk/fib-give-the-unused-path-compressed-trie-memory-back.patch
 
 [provide]
 dependency_names = libdpdk-26.11-head

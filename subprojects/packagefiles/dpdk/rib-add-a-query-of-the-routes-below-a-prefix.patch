@@ -1,0 +1,625 @@
+From 1b17f9393fcee58b02536e27f1f3a8fd0b1558d7 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Mon, 14 Dec 2026 22:31:27 +0100
+Subject: [PATCH dpdk 04/17] rib: add a query of the routes below a prefix
+
+To count the nodes a set of routes takes, the path-compressed trie FIB
+added in the next patches needs, for each byte boundary on the path of
+a route, the longest prefix that the routes strictly longer than that
+boundary have in common. The RIB tree holds it: it is the prefix of the
+first node below the boundary, or the boundary itself when the node at
+the boundary has routes on both sides of the next bit. The public API
+only gives the routes below a prefix one by one, with rte_rib_get_nxt().
+
+Add rte_rib_get_below_path() and rte_rib6_get_below_path() as internal
+functions, the IPv4 one in a new internal header. They answer for
+several prefixes of one address, ip/depth, ip/(depth + step) and so on,
+in a single walk of the tree, as the top of the nodes within a prefix is
+at or below the top of the nodes within the previous one. For each
+prefix they give the depth of that common prefix and an address with
+it, or RIB_BELOW_NONE when no route is strictly longer.
+
+For example, with the routes 10.0.0.0/8, 10.1.2.0/24, 10.1.3.0/24 and
+10.9.0.0/16, the query of 10.1.2.0 from depth 8 by steps of 8 gives:
+
+  10.0.0.0/8:   12, 10.0.0.0   (10.1 and 10.9 share 12 bits)
+  10.1.0.0/16:  23, 10.1.2.0   (10.1.2 and 10.1.3 share 23 bits)
+  10.1.2.0/24:  RIB_BELOW_NONE
+
+Test a single route, routes above others and branch nodes, and check
+that one walk for all the prefixes of an address gives what one walk for
+each prefix gives.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_rib.c     | 130 ++++++++++++++++++++++++++++++++++++++++
+ app/test/test_rib6.c    | 124 ++++++++++++++++++++++++++++++++++++++
+ lib/rib/rib6_internal.h |  30 ++++++++++
+ lib/rib/rib_internal.h  |  42 +++++++++++++
+ lib/rib/rte_rib.c       |  60 +++++++++++++++++++
+ lib/rib/rte_rib6.c      |  62 +++++++++++++++++++
+ 6 files changed, 448 insertions(+)
+ create mode 100644 lib/rib/rib_internal.h
+
+diff --git a/app/test/test_rib.c b/app/test/test_rib.c
+index a4a683140d..78ebc3d163 100644
+--- a/app/test/test_rib.c
++++ b/app/test/test_rib.c
+@@ -3,8 +3,11 @@
+  * Copyright(c) 2019 Intel Corporation
+  */
+ 
++#define ALLOW_INTERNAL_API
++
+ #include "test.h"
+ 
++#include <limits.h>
+ #include <stdio.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+@@ -12,6 +15,8 @@
+ #include <rte_ip.h>
+ #include <rte_rib.h>
+ 
++#include "rib_internal.h"
++
+ typedef int32_t (*rte_rib_test)(void);
+ 
+ static int32_t test_create_invalid(void);
+@@ -24,6 +29,8 @@ static int32_t test_tree_traversal(void);
+ 
+ #define MAX_DEPTH 32
+ #define MAX_RULES (1 << 22)
++/* more than the nodes of test_get_below: its routes and their branches */
++#define BELOW_MAX_NODES 16
+ 
+ /*
+  * Check that rte_rib_create fails gracefully for incorrect user input
+@@ -323,6 +330,128 @@ test_tree_traversal(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/* What the RIB tells about the one prefix ip/depth. */
++static struct rte_rib_below
++below_one(const struct rte_rib *rib, uint32_t ip, uint8_t depth)
++{
++	struct rte_rib_below below;
++
++	rte_rib_get_below_path(rib, ip, depth, 1, 1, &below);
++	return below;
++}
++
++/* One walk of the tree for every prefix of an address tells what one walk for each tells. */
++static int32_t
++below_path_ok(struct rte_rib *rib, uint32_t ip)
++{
++	struct rte_rib_below all[MAX_DEPTH + 1], bytes[MAX_DEPTH / CHAR_BIT];
++	struct rte_rib_below one;
++	unsigned int depth, i;
++
++	rte_rib_get_below_path(rib, ip, 0, 1, RTE_DIM(all), all);
++	for (depth = 0; depth < RTE_DIM(all); depth++) {
++		one = below_one(rib, ip, depth);
++		RTE_TEST_ASSERT(all[depth].depth == one.depth &&
++				(one.depth == RIB_BELOW_NONE || all[depth].ip == one.ip),
++				"prefix of %u bits: not the answer of one walk\n", depth);
++	}
++
++	/* a byte at a time */
++	rte_rib_get_below_path(rib, ip, CHAR_BIT, CHAR_BIT, RTE_DIM(bytes), bytes);
++	for (i = 0; i < RTE_DIM(bytes); i++) {
++		depth = CHAR_BIT * (i + 1);
++		RTE_TEST_ASSERT(bytes[i].depth == all[depth].depth &&
++				(bytes[i].depth == RIB_BELOW_NONE || bytes[i].ip == all[depth].ip),
++				"prefix of %u bits: differs with a step of 8\n", depth);
++	}
++
++	return TEST_SUCCESS;
++}
++
++static int32_t
++below_paths_ok(struct rte_rib *rib)
++{
++	static const uint32_t ips[] = {
++		RTE_IPV4(10, 1, 2, 129), RTE_IPV4(10, 1, 2, 1),
++		RTE_IPV4(10, 1, 130, 7), RTE_IPV4(10, 1, 64, 0),
++		RTE_IPV4(10, 2, 0, 0), RTE_IPV4(11, 0, 0, 0), 0,
++	};
++	unsigned int i;
++
++	for (i = 0; i < RTE_DIM(ips); i++)
++		RTE_TEST_ASSERT(below_path_ok(rib, ips[i]) == TEST_SUCCESS,
++				"address %u\n", i);
++	return TEST_SUCCESS;
++}
++
++/*
++ * The common prefix of the routes strictly longer than a prefix, within it:
++ * the depth of a single route, of a route above others, of a branch.
++ */
++static int32_t
++test_get_below(void)
++{
++	struct rte_rib_conf config = { .max_nodes = BELOW_MAX_NODES };
++	struct rte_rib_below below;
++	struct rte_rib *rib;
++
++	rib = rte_rib_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib != NULL, "Failed to create RIB\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 0, 0, 0), 8).depth == RIB_BELOW_NONE,
++			"empty RIB\n");
++
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 0, 0), 16) != NULL, "insert\n");
++	below = below_one(rib, RTE_IPV4(10, 0, 0, 0), 8);
++	RTE_TEST_ASSERT(below.depth == 16 && below.ip == RTE_IPV4(10, 1, 0, 0),
++			"one route below\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 1, 0, 0), 16).depth == RIB_BELOW_NONE,
++			"the route itself is not strictly longer\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 2, 0, 0), 16).depth == RIB_BELOW_NONE,
++			"no route within another prefix\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(11, 0, 0, 0), 8).depth == RIB_BELOW_NONE,
++			"no route within another prefix\n");
++	RTE_TEST_ASSERT(below_one(rib, 0, 0).depth == 16, "whole space\n");
++	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "one route\n");
++
++	/* a /24 below the /16: they share 16 bits */
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 2, 0), 24) != NULL, "insert\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 0, 0, 0), 8).depth == 16,
++			"route above another\n");
++	below = below_one(rib, RTE_IPV4(10, 1, 0, 0), 16);
++	RTE_TEST_ASSERT(below.depth == 24 && below.ip == RTE_IPV4(10, 1, 2, 0),
++			"one route below a route\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 1, 0, 0), 12).depth == 16,
++			"routes below a shorter prefix\n");
++
++	/* a /24 that differs in bit 17: two routes on both sides below the /16 */
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 130, 0), 24) != NULL, "insert\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 1, 0, 0), 16).depth == 16,
++			"routes on both sides\n");
++	below = below_one(rib, RTE_IPV4(10, 1, 128, 0), 17);
++	RTE_TEST_ASSERT(below.depth == 24 && below.ip == RTE_IPV4(10, 1, 130, 0),
++			"one side only\n");
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 2, 128), 25) != NULL, "insert\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 1, 2, 0), 24).depth == 25,
++			"one bit longer\n");
++	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 0, 0, 0), 8) != NULL, "insert\n");
++	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "routes above others\n");
++	rte_rib_remove(rib, RTE_IPV4(10, 0, 0, 0), 8);
++
++	/* without the /16, a branch node sits at 16 bits */
++	rte_rib_remove(rib, RTE_IPV4(10, 1, 0, 0), 16);
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 1, 0, 0), 16).depth == 16,
++			"branch at the prefix\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 0, 0, 0), 8).depth == 16,
++			"branch below the prefix\n");
++	RTE_TEST_ASSERT(below_one(rib, RTE_IPV4(10, 1, 2, 128), 32).depth == RIB_BELOW_NONE,
++			"nothing below a host\n");
++	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "branch\n");
++
++	rte_rib_free(rib);
++
++	return TEST_SUCCESS;
++}
++
+ static struct unit_test_suite rib_tests = {
+ 	.suite_name = "rib autotest",
+ 	.setup = NULL,
+@@ -334,6 +463,7 @@ static struct unit_test_suite rib_tests = {
+ 		TEST_CASE(test_get_fn),
+ 		TEST_CASE(test_basic),
+ 		TEST_CASE(test_tree_traversal),
++		TEST_CASE(test_get_below),
+ 		TEST_CASES_END()
+ 	}
+ };
+diff --git a/app/test/test_rib6.c b/app/test/test_rib6.c
+index 0295a9640c..7a9f0a2b30 100644
+--- a/app/test/test_rib6.c
++++ b/app/test/test_rib6.c
+@@ -3,12 +3,17 @@
+  * Copyright(c) 2019 Intel Corporation
+  */
+ 
++#define ALLOW_INTERNAL_API
++
++#include <limits.h>
+ #include <stdio.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <rte_ip6.h>
+ #include <rte_rib6.h>
+ 
++#include "rib6_internal.h"
++
+ #include "test.h"
+ 
+ typedef int32_t (*rte_rib6_test)(void);
+@@ -23,6 +28,8 @@ static int32_t test_tree_traversal(void);
+ 
+ #define MAX_DEPTH 128
+ #define MAX_RULES (1 << 22)
++/* more than the nodes of test_get_below: its routes and their branches */
++#define BELOW_MAX_NODES 16
+ 
+ /*
+  * Check that rte_rib6_create fails gracefully for incorrect user input
+@@ -322,6 +329,122 @@ test_tree_traversal(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/* What the RIB tells about the one prefix ip/depth. */
++static struct rte_rib6_below
++below_one(const struct rte_rib6 *rib, const struct rte_ipv6_addr *ip, uint8_t depth)
++{
++	struct rte_rib6_below below;
++
++	rte_rib6_get_below_path(rib, ip, depth, 1, 1, &below);
++	return below;
++}
++
++/* One walk of the tree for every prefix of an address tells what one walk for each tells. */
++static int32_t
++below_path_ok(struct rte_rib6 *rib, const struct rte_ipv6_addr *ip)
++{
++	struct rte_rib6_below all[MAX_DEPTH + 1], bytes[MAX_DEPTH / CHAR_BIT];
++	struct rte_rib6_below one;
++	unsigned int depth, i;
++
++	rte_rib6_get_below_path(rib, ip, 0, 1, RTE_DIM(all), all);
++	for (depth = 0; depth < RTE_DIM(all); depth++) {
++		one = below_one(rib, ip, depth);
++		RTE_TEST_ASSERT(all[depth].depth == one.depth &&
++				(one.depth == RIB_BELOW_NONE ||
++				 rte_ipv6_addr_eq(&all[depth].ip, &one.ip)),
++				"prefix of %u bits: not the answer of one walk\n", depth);
++	}
++
++	/* a byte at a time */
++	rte_rib6_get_below_path(rib, ip, CHAR_BIT, CHAR_BIT, RTE_DIM(bytes), bytes);
++	for (i = 0; i < RTE_DIM(bytes); i++) {
++		depth = CHAR_BIT * (i + 1);
++		RTE_TEST_ASSERT(bytes[i].depth == all[depth].depth &&
++				(bytes[i].depth == RIB_BELOW_NONE ||
++				 rte_ipv6_addr_eq(&bytes[i].ip, &all[depth].ip)),
++				"prefix of %u bits: differs with a step of 8\n", depth);
++	}
++
++	return TEST_SUCCESS;
++}
++
++static int32_t
++below_paths_ok(struct rte_rib6 *rib)
++{
++	static const struct rte_ipv6_addr ips[] = {
++		RTE_IPV6(0x2001, 0xdb8, 0x0200, 0, 0, 0, 0, 1),
++		RTE_IPV6(0x2001, 0xdb8, 0x0200, 0, 0, 0, 0, 2),
++		RTE_IPV6(0x2001, 0xdb8, 0x8200, 0, 0, 0, 0, 0),
++		RTE_IPV6(0x2001, 0xdb8, 0x4000, 0, 0, 0, 0, 0),
++		RTE_IPV6(0x2001, 0xdb9, 0, 0, 0, 0, 0, 0),
++		RTE_IPV6(0x3000, 0, 0, 0, 0, 0, 0, 0),
++		RTE_IPV6(0, 0, 0, 0, 0, 0, 0, 0),
++	};
++	unsigned int i;
++
++	for (i = 0; i < RTE_DIM(ips); i++)
++		RTE_TEST_ASSERT(below_path_ok(rib, &ips[i]) == TEST_SUCCESS,
++				"address %u\n", i);
++	return TEST_SUCCESS;
++}
++
++/*
++ * The common prefix of the routes strictly longer than a prefix, within it:
++ * the depth of a single route, of a route above others, of a branch.
++ */
++static int32_t
++test_get_below(void)
++{
++	struct rte_ipv6_addr host = RTE_IPV6(0x2001, 0xdb8, 0x0200, 0, 0, 0, 0, 1);
++	struct rte_ipv6_addr a = RTE_IPV6(0x2001, 0xdb8, 0x0200, 0, 0, 0, 0, 0);
++	struct rte_ipv6_addr b = RTE_IPV6(0x2001, 0xdb8, 0x8200, 0, 0, 0, 0, 0);
++	struct rte_ipv6_addr p32 = RTE_IPV6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0);
++	struct rte_ipv6_addr p8 = RTE_IPV6(0x2000, 0, 0, 0, 0, 0, 0, 0);
++	struct rte_rib6_conf config = { .max_nodes = BELOW_MAX_NODES };
++	struct rte_rib6_below below;
++	struct rte_rib6 *rib;
++
++	rib = rte_rib6_create(__func__, SOCKET_ID_ANY, &config);
++	RTE_TEST_ASSERT(rib != NULL, "Failed to create RIB\n");
++	RTE_TEST_ASSERT(below_one(rib, &p8, 8).depth == RIB_BELOW_NONE, "empty RIB\n");
++
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &p32, 32) != NULL, "insert\n");
++	below = below_one(rib, &p8, 8);
++	RTE_TEST_ASSERT(below.depth == 32 && rte_ipv6_addr_eq(&below.ip, &p32),
++			"one route below\n");
++	RTE_TEST_ASSERT(below_one(rib, &p32, 32).depth == RIB_BELOW_NONE,
++			"the route itself is not strictly longer\n");
++	RTE_TEST_ASSERT(below_one(rib, &b, 40).depth == RIB_BELOW_NONE,
++			"no route within another prefix\n");
++
++	/* two /48 below the /32 that differ in bit 33 */
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &a, 48) != NULL, "insert\n");
++	below = below_one(rib, &p32, 32);
++	RTE_TEST_ASSERT(below.depth == 48 && rte_ipv6_addr_eq(&below.ip, &a),
++			"one route below a route\n");
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &b, 48) != NULL, "insert\n");
++	RTE_TEST_ASSERT(below_one(rib, &p32, 32).depth == 32, "routes on both sides\n");
++	RTE_TEST_ASSERT(below_one(rib, &p8, 8).depth == 32, "route above others\n");
++	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "route above others\n");
++
++	/* without the /32, a branch node sits at 32 bits */
++	rte_rib6_remove(rib, &p32, 32);
++	RTE_TEST_ASSERT(below_one(rib, &p32, 32).depth == 32, "branch at the prefix\n");
++	RTE_TEST_ASSERT(below_one(rib, &p8, 8).depth == 32, "branch below the prefix\n");
++	RTE_TEST_ASSERT(rte_rib6_insert(rib, &host, 128) != NULL, "insert\n");
++	below = below_one(rib, &a, 48);
++	RTE_TEST_ASSERT(below.depth == 128 && rte_ipv6_addr_eq(&below.ip, &host),
++			"host below a route\n");
++	RTE_TEST_ASSERT(below_one(rib, &host, 128).depth == RIB_BELOW_NONE,
++			"nothing below a host\n");
++	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "branch and host\n");
++
++	rte_rib6_free(rib);
++
++	return TEST_SUCCESS;
++}
++
+ static struct unit_test_suite rib6_tests = {
+ 	.suite_name = "rib6 autotest",
+ 	.setup = NULL,
+@@ -333,6 +456,7 @@ static struct unit_test_suite rib6_tests = {
+ 		TEST_CASE(test_get_fn),
+ 		TEST_CASE(test_basic),
+ 		TEST_CASE(test_tree_traversal),
++		TEST_CASE(test_get_below),
+ 		TEST_CASES_END()
+ 	}
+ };
+diff --git a/lib/rib/rib6_internal.h b/lib/rib/rib6_internal.h
+index 6d5218a08f..b21aa8206e 100644
+--- a/lib/rib/rib6_internal.h
++++ b/lib/rib/rib6_internal.h
+@@ -8,7 +8,11 @@
+ #include <stdbool.h>
+ 
+ #include <rte_compat.h>
++#include <rte_ip6.h>
+ 
++#include "rib_internal.h"
++
++struct rte_rib6;
+ struct rte_rib6_node;
+ 
+ __rte_internal
+@@ -19,4 +23,30 @@ __rte_internal
+ struct rte_rib6_node *
+ rte_rib6_get_parent(const struct rte_rib6_node *node);
+ 
++/* What rte_rib6_get_below_path() tells about one prefix of an address. */
++struct rte_rib6_below {
++	/*
++	 * Depth of the longest prefix that the routes strictly longer than the
++	 * prefix, within it, have in common, or RIB_BELOW_NONE if there is no
++	 * such route.
++	 */
++	int depth;
++	/*
++	 * An address with that common prefix, when depth is not RIB_BELOW_NONE:
++	 * it may be the address of none of the routes.
++	 */
++	struct rte_ipv6_addr ip;
++};
++
++/*
++ * Tell about nb_prefixes prefixes of the address ip, ip/depth,
++ * ip/(depth + step) and so on, in one walk of the tree: below[i] for the i-th
++ * one. depth + step * (nb_prefixes - 1) is at most 128.
++ */
++__rte_internal
++void
++rte_rib6_get_below_path(const struct rte_rib6 *rib,
++			const struct rte_ipv6_addr *ip, uint8_t depth, uint8_t step,
++			unsigned int nb_prefixes, struct rte_rib6_below *below);
++
+ #endif /* RIB6_INTERNAL_H */
+diff --git a/lib/rib/rib_internal.h b/lib/rib/rib_internal.h
+new file mode 100644
+index 0000000000..2f7ffb325e
+--- /dev/null
++++ b/lib/rib/rib_internal.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#ifndef RIB_INTERNAL_H
++#define RIB_INTERNAL_H
++
++#include <stdint.h>
++
++#include <rte_compat.h>
++
++struct rte_rib;
++
++/* The depth of struct rte_rib_below and rte_rib6_below when no route is below the prefix. */
++#define RIB_BELOW_NONE  (-1)
++
++/* What rte_rib_get_below_path() tells about one prefix of an address. */
++struct rte_rib_below {
++	/*
++	 * Depth of the longest prefix that the routes strictly longer than the
++	 * prefix, within it, have in common, or RIB_BELOW_NONE if there is no
++	 * such route.
++	 */
++	int depth;
++	/*
++	 * An address with that common prefix, when depth is not RIB_BELOW_NONE:
++	 * it may be the address of none of the routes.
++	 */
++	uint32_t ip;
++};
++
++/*
++ * Tell about nb_prefixes prefixes of the address ip, ip/depth,
++ * ip/(depth + step) and so on, in one walk of the tree: below[i] for the i-th
++ * one. depth + step * (nb_prefixes - 1) is at most 32.
++ */
++__rte_internal
++void
++rte_rib_get_below_path(const struct rte_rib *rib, uint32_t ip, uint8_t depth,
++		       uint8_t step, unsigned int nb_prefixes, struct rte_rib_below *below);
++
++#endif /* RIB_INTERNAL_H */
+diff --git a/lib/rib/rte_rib.c b/lib/rib/rte_rib.c
+index 34cfbd1ed4..822fe934be 100644
+--- a/lib/rib/rte_rib.c
++++ b/lib/rib/rte_rib.c
+@@ -17,6 +17,7 @@
+ 
+ #include <rte_rib.h>
+ 
++#include "rib_internal.h"
+ #include "rib_log.h"
+ 
+ RTE_LOG_REGISTER_DEFAULT(rib_logtype, INFO);
+@@ -154,6 +155,65 @@ __rib_lookup_exact(struct rte_rib *rib, uint32_t ip, uint8_t depth)
+ 	return NULL;
+ }
+ 
++/* The top of the nodes within ip/depth, searched from the node cur down. */
++static struct rte_rib_node *
++first_node_within(struct rte_rib_node *cur, uint32_t ip, uint8_t depth)
++{
++	while (cur != NULL && cur->depth < depth) {
++		if (!is_covered(ip, cur->ip, cur->depth))
++			return NULL;
++
++		cur = get_nxt_node(cur, ip);
++	}
++
++	if (cur == NULL || !is_covered(ip, cur->ip, depth))
++		return NULL;
++
++	return cur;
++}
++
++/*
++ * The depth of struct rte_rib_below from the top of the nodes within ip/depth,
++ * and in *ip an address with that prefix.
++ */
++static int
++below_len(const struct rte_rib_node *cur, uint8_t depth, uint32_t *ip)
++{
++	const struct rte_rib_node *below = cur;
++
++	if (cur->depth == depth) {
++		/* routes on both sides of the next bit share depth bits only */
++		if (cur->left != NULL && cur->right != NULL) {
++			*ip = cur->ip;
++			return depth;
++		}
++
++		below = cur->left != NULL ? cur->left : cur->right;
++		if (below == NULL)
++			return RIB_BELOW_NONE;
++	}
++
++	/* the routes below a node all extend its prefix */
++	*ip = below->ip;
++	return below->depth;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(rte_rib_get_below_path)
++void
++rte_rib_get_below_path(const struct rte_rib *rib, uint32_t ip, uint8_t depth,
++		       uint8_t step, unsigned int nb_prefixes, struct rte_rib_below *below)
++{
++	struct rte_rib_node *cur = rib->tree;
++	unsigned int i;
++
++	/* the top of the nodes within a prefix is at or below the previous one */
++	for (i = 0; i < nb_prefixes; i++, depth += step) {
++		cur = first_node_within(cur, ip, depth);
++		below[i].depth = cur != NULL ?
++				 below_len(cur, depth, &below[i].ip) : RIB_BELOW_NONE;
++	}
++}
++
+ RTE_EXPORT_SYMBOL(rte_rib_lookup_exact)
+ struct rte_rib_node *
+ rte_rib_lookup_exact(struct rte_rib *rib, uint32_t ip, uint8_t depth)
+diff --git a/lib/rib/rte_rib6.c b/lib/rib/rte_rib6.c
+index 808aac79ce..2dbfaf0136 100644
+--- a/lib/rib/rte_rib6.c
++++ b/lib/rib/rte_rib6.c
+@@ -432,6 +432,68 @@ rte_rib6_node_has_children(const struct rte_rib6_node *node)
+ 	return node->left != NULL || node->right != NULL;
+ }
+ 
++/* The top of the nodes within ip/depth, searched from the node cur down. */
++static struct rte_rib6_node *
++first_node_within(struct rte_rib6_node *cur, const struct rte_ipv6_addr *ip,
++		  uint8_t depth)
++{
++	while (cur != NULL && cur->depth < depth) {
++		if (!rte_ipv6_addr_eq_prefix(ip, &cur->ip, cur->depth))
++			return NULL;
++
++		cur = get_nxt_node(cur, ip);
++	}
++
++	if (cur == NULL || !rte_ipv6_addr_eq_prefix(ip, &cur->ip, depth))
++		return NULL;
++
++	return cur;
++}
++
++/*
++ * The depth of struct rte_rib6_below from the top of the nodes within ip/depth,
++ * and in *ip an address with that prefix.
++ */
++static int
++below_len(const struct rte_rib6_node *cur, uint8_t depth,
++	  struct rte_ipv6_addr *ip)
++{
++	const struct rte_rib6_node *below = cur;
++
++	if (cur->depth == depth) {
++		/* routes on both sides of the next bit share depth bits only */
++		if (cur->left != NULL && cur->right != NULL) {
++			*ip = cur->ip;
++			return depth;
++		}
++
++		below = cur->left != NULL ? cur->left : cur->right;
++		if (below == NULL)
++			return RIB_BELOW_NONE;
++	}
++
++	/* the routes below a node all extend its prefix */
++	*ip = below->ip;
++	return below->depth;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(rte_rib6_get_below_path)
++void
++rte_rib6_get_below_path(const struct rte_rib6 *rib,
++			const struct rte_ipv6_addr *ip, uint8_t depth, uint8_t step,
++			unsigned int nb_prefixes, struct rte_rib6_below *below)
++{
++	struct rte_rib6_node *cur = rib->tree;
++	unsigned int i;
++
++	/* the top of the nodes within a prefix is at or below the previous one */
++	for (i = 0; i < nb_prefixes; i++, depth += step) {
++		cur = first_node_within(cur, ip, depth);
++		below[i].depth = cur != NULL ?
++				 below_len(cur, depth, &below[i].ip) : RIB_BELOW_NONE;
++	}
++}
++
+ RTE_EXPORT_INTERNAL_SYMBOL(rte_rib6_get_parent)
+ struct rte_rib6_node *
+ rte_rib6_get_parent(const struct rte_rib6_node *node)
+-- 
+2.43.0
+

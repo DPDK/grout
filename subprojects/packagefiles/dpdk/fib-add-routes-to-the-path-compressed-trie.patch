@@ -1,0 +1,1954 @@
+From 508fac051ceb8370c43d7277d2ddd1facc16a12a Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Mon, 14 Dec 2026 22:31:27 +0100
+Subject: [PATCH dpdk 07/17] fib: add routes to the path-compressed trie
+
+An add writes the leaf of the route to the entries it covers. When an
+entry already belongs to a longer route, nothing changes in the aligned
+block of the entries that route covers, so the update skips the block
+at once. Each leaf keeps the length of its route for that purpose: an
+update rewrites the entries of a route without asking the RIB.
+
+DIR24_8 and TRIE keep no such length: an update installs the next hop
+into the gaps between the more specific routes of the RIB. Here a route
+cannot overwrite a longer one, whatever the entries it walks.
+
+A route that ends below a leaf needs new groups. They are built aside,
+filled while no lookup can reach them, and published by one release
+store to the entry that held the leaf.
+
+Adding 10.1.0.0/20 (E) and 10.3.0.0/24 (F) to the example of the
+previous patches, with a root of 16 bits:
+
+    root[0x0a01]                    root[0x0a03]
+         |                               |
+    [ group ]                (1)    [ group ]                 (3)
+      2:      group below             0:      F/24
+      0..15:  E/20                    others: Z
+      others: A/16
+         |
+    [ group ]                (2)
+      0..127:   B/24
+      128..255: C/25
+
+  (1) E is written to the entries 0 to 15, except entry 2, which leads
+      to longer routes
+  (2) the entries below entry 2 all belong to routes longer than E:
+      the update skips the block of B at once
+  (3) root[0x0a03] held the leaf Z; the new group is filled with Z and
+      F, then one store to the root entry publishes it
+
+The FIB owns the nodes that the table of all its routes takes, and
+takes them before it writes: the writes then never fail, and the table
+never needs to be rolled back. To count them, an add asks the RIB, with
+rte_rib_get_below_path(), which slots on the path of the route have
+longer routes below them before it inserts the route: with the route,
+every slot above its end has one. The count only depends on the set of
+routes: it cannot drift.
+
+For the two routes above:
+
+  route  slots on its path  longer routes there  groups it adds
+    E    root[0x0a01]       B, C                 0
+    F    root[0x0a03]       none                 1
+
+The memory of the nodes is taken by chunks of 16 groups, about 33 KB,
+when nodes are needed, up to max_size if set. Chunks of 32 groups do not
+make the adds measurably faster. A FIB keeps its chunks until it is
+freed, as DIR24_8 and TRIE hold the tbl8 groups and the RIB its nodes
+from their creation.
+
+An add that needs memory leaves the RIB and the table unchanged when it
+cannot get it: it fails with -ENOSPC at the limit, or with -ENOMEM when
+a chunk cannot be taken from the EAL heap. A next hop change takes no
+node and never fails. A next hop that does not fit the 54 bits of a
+leaf is refused with -EINVAL. The delete comes in the next patch: until
+then it returns -ENOTSUP.
+
+Test the adds and the next hop changes against a brute force longest
+match and against a DIR24_8 or TRIE FIB, with a full RIB and with a
+pool at its smallest size. The long cases run in the new
+fib_pctrie_stress_autotest.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_fib_pctrie.c        | 890 +++++++++++++++++++++++++++++-
+ doc/guides/prog_guide/fib_lib.rst |   9 +
+ lib/fib/meson.build               |   2 +
+ lib/fib/pctrie.c                  |   4 +-
+ lib/fib/pctrie.h                  |  43 +-
+ lib/fib/pctrie_pool.c             | 103 +++-
+ lib/fib/pctrie_route.c            | 322 +++++++++++
+ lib/fib/pctrie_update.c           | 194 +++++++
+ lib/fib/rte_fib.c                 |   1 +
+ lib/fib/rte_fib6.c                |   1 +
+ 10 files changed, 1547 insertions(+), 22 deletions(-)
+ create mode 100644 lib/fib/pctrie_route.c
+ create mode 100644 lib/fib/pctrie_update.c
+
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+index 0e15ad7de8..24b996481e 100644
+--- a/app/test/test_fib_pctrie.c
++++ b/app/test/test_fib_pctrie.c
+@@ -3,17 +3,21 @@
+  */
+ 
+ #include <errno.h>
++#include <limits.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <string.h>
+ 
+ #include <rte_byteorder.h>
++#include <rte_debug.h>
+ #include <rte_errno.h>
+ #include <rte_fib.h>
+ #include <rte_fib6.h>
+ #include <rte_fib_pctrie.h>
+ #include <rte_ip.h>
+ #include <rte_ip6.h>
++#include <rte_random.h>
+ 
+ #include "pctrie.h"
+ #include "test.h"
+@@ -25,15 +29,56 @@
+ /* What a lookup must leave after the next hops it writes. */
+ #define GUARD_BYTE      0xa5
+ #define GUARD_WORD      (UINT64_C(0x0101010101010101) * GUARD_BYTE)
++/* More lone routes than a pool of the smallest size holds. */
++#define LONE_MAX        5000
++#define MAX_ROUTES      512
++#define RAND_SEED       UINT64_C(88172645463325252)
++#define BULK_MAX        64
++/* values of a key byte */
++#define BYTE_VALUES     (UINT8_MAX + 1)
+ #define POOL_SIZE       (64 * 1024)     /* kB */
+ 
+ /* A FIB of either family behind one set of helpers. */
+ struct tfib {
+ 	bool v6;
++	unsigned int key_len;
+ 	void *fib;
+ 	void *dp;
+ };
+ 
++struct route {
++	uint8_t key[KEY_MAX];
++	uint8_t len;
++	bool in;
++	uint64_t nh;
++};
++
++/* Address bytes from hexadecimal digits, two per byte, the rest is zero. */
++static void
++key_from_hex(uint8_t *key, const char *hex)
++{
++	size_t len = strlen(hex);
++	unsigned int i, v;
++	int ret;
++
++	RTE_VERIFY(len % 2 == 0 && len <= 2 * KEY_MAX);
++	memset(key, 0, KEY_MAX);
++	for (i = 0; i < len / 2; i++) {
++		ret = sscanf(hex + 2 * i, "%2x", &v);
++		RTE_VERIFY(ret == 1);
++		key[i] = v;
++	}
++}
++
++static struct route
++route(const char *hex, uint8_t len, uint64_t nh)
++{
++	struct route r = { .len = len, .nh = nh };
++
++	key_from_hex(r.key, hex);
++	return r;
++}
++
+ static uint32_t
+ to_ip4(const uint8_t *key)
+ {
+@@ -53,6 +98,7 @@ tfib_create_conf(struct tfib *f, const char *name, bool v6,
+ 		pconf = &defaults;
+ 
+ 	f->v6 = v6;
++	f->key_len = v6 ? 16 : 4;
+ 	if (!v6) {
+ 		struct rte_fib_conf conf = {
+ 			.type = RTE_FIB_PCTRIE,
+@@ -117,6 +163,19 @@ tfib_refused(const struct rte_fib_pctrie_conf *pconf, uint64_t def_nh)
+ 	return ret4 == -EINVAL && ret6 == -EINVAL;
+ }
+ 
++static int
++tfib_add(struct tfib *f, const uint8_t *key, uint8_t len, uint64_t nh)
++{
++	struct rte_ipv6_addr a;
++
++	if (!f->v6)
++		return rte_fib_add(f->fib, to_ip4(key), len, nh);
++
++	memcpy(a.a, key, sizeof(a.a));
++
++	return rte_fib6_add(f->fib, &a, len, nh);
++}
++
+ static uint64_t
+ tfib_lookup(struct tfib *f, const uint8_t *key)
+ {
+@@ -135,10 +194,210 @@ tfib_lookup(struct tfib *f, const uint8_t *key)
+ 	return nh;
+ }
+ 
++/* The next hops of n keys, up to BULK_MAX, looked up with one call. */
++static void
++tfib_lookup_bulk(struct tfib *f, uint8_t (*key)[KEY_MAX], uint64_t *nh,
++		 unsigned int n)
++{
++	struct rte_ipv6_addr a[BULK_MAX];
++	uint32_t ip[BULK_MAX];
++	unsigned int i;
++
++	for (i = 0; i < n; i++) {
++		ip[i] = to_ip4(key[i]);
++		memcpy(a[i].a, key[i], sizeof(a[i].a));
++	}
++
++	if (!f->v6)
++		rte_fib_lookup_bulk(f->fib, ip, nh, n);
++	else
++		rte_fib6_lookup_bulk(f->fib, a, nh, n);
++}
++
++static int
++tfib_add_route(struct tfib *f, const struct route *r)
++{
++	return tfib_add(f, r->key, r->len, r->nh);
++}
++
++/* Memory taken from the system for the nodes of a FIB. */
++static uint64_t
++tfib_size(const struct tfib *f)
++{
++	const struct pctrie_tbl *t = f->dp;
++	uint64_t size = 0;
++	unsigned int kind;
++
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
++		size += fib_chunks_count(&t->pool.allocs[kind]) *
++			fib_chunks_chunk_size(&t->pool.allocs[kind]);
++	return size;
++}
++
++/* The groups in the table of a FIB: those its pool owns that are not free. */
++static uint64_t
++tfib_groups(const struct tfib *f)
++{
++	const struct pctrie_tbl *t = f->dp;
++	const struct fib_chunks *ga = &t->pool.allocs[PCTRIE_K_GROUP];
++
++	return fib_chunks_obj_count(ga) - fib_chunks_free_obj_count(ga);
++}
++
++/* The table holds that many groups. */
++static int
++tfib_expect(struct tfib *f, uint64_t groups)
++{
++	TEST_ASSERT_EQUAL(tfib_groups(f), groups, "%" PRIu64 " groups, expected %" PRIu64,
++			  tfib_groups(f), groups);
++	return TEST_SUCCESS;
++}
++
++/* tbl8 groups of the DIR24_8 and TRIE FIBs that the results are compared with */
++#define REF_TBL8        (1 << 14)
++
++/* A FIB of the type that IPv4 or IPv6 had so far: DIR24_8 or TRIE. */
++static int
++tfib_create_ref(struct tfib *f, const char *name, bool v6, uint64_t def_nh)
++{
++	f->v6 = v6;
++	f->key_len = v6 ? 16 : 4;
++	f->dp = NULL;
++	if (!v6) {
++		struct rte_fib_conf conf = {
++			.type = RTE_FIB_DIR24_8,
++			.default_nh = def_nh,
++			.max_routes = 1 << 16,
++			.dir24_8 = {
++				.nh_sz = RTE_FIB_DIR24_8_8B,
++				.num_tbl8 = REF_TBL8,
++			},
++		};
++
++		f->fib = rte_fib_create(name, SOCKET_ID_ANY, &conf);
++	} else {
++		struct rte_fib6_conf conf = {
++			.type = RTE_FIB6_TRIE,
++			.default_nh = def_nh,
++			.max_routes = 1 << 16,
++			.trie = {
++				.nh_sz = RTE_FIB6_TRIE_8B,
++				.num_tbl8 = REF_TBL8,
++			},
++		};
++
++		f->fib = rte_fib6_create(name, SOCKET_ID_ANY, &conf);
++	}
++
++	return f->fib != NULL ? 0 : -rte_errno;
++}
++
++static bool
++covers(const struct route *r, const uint8_t *a)
++{
++	return rte_ipv6_addr_eq_prefix((const struct rte_ipv6_addr *)r->key,
++				       (const struct rte_ipv6_addr *)a, r->len);
++}
++
++/* Next hop of the longest route of the set that covers a. */
++static uint64_t
++longest(const struct route *routes, unsigned int n, const uint8_t *a,
++	uint64_t def_nh)
++{
++	uint64_t nh = def_nh;
++	unsigned int i;
++	int len = -1;
++
++	for (i = 0; i < n; i++) {
++		const struct route *r = &routes[i];
++
++		if (r->in && r->len > len && covers(r, a)) {
++			len = r->len;
++			nh = r->nh;
++		}
++	}
++
++	return nh;
++}
++
++/* The mask of a bit of a key in its byte: bit 0 is the highest bit of the first byte. */
++static inline uint8_t
++key_bit_mask(unsigned int bit)
++{
++	return 0x80 >> (bit % CHAR_BIT);
++}
++
++/* Clear the bits of a key of key_len bytes after its first len bits. */
++static void
++key_truncate(uint8_t *key, unsigned int len, unsigned int key_len)
++{
++	unsigned int bit;
++
++	for (bit = len; bit < CHAR_BIT * key_len; bit++)
++		key[bit / CHAR_BIT] &= ~key_bit_mask(bit);
++}
++
++/* Draw the bytes of a key among few values, so that keys often share their bytes. */
++static void
++key_random(uint8_t *key, unsigned int key_len)
++{
++	static const uint8_t alphabet[] = { 0, 1, 2, 128, 255 };
++	unsigned int i;
++
++	for (i = 0; i < key_len; i++)
++		key[i] = alphabet[rte_rand() % RTE_DIM(alphabet)];
++}
++
++/*
++ * The first two bytes of the key of the i-th route of a test: BYTE_VALUES
++ * routes for each value of the first byte, from base on.
++ */
++static void
++key_set_index(uint8_t *key, uint8_t base, unsigned int i)
++{
++	key[0] = base + i / BYTE_VALUES;
++	key[1] = i % BYTE_VALUES;
++}
++
++/* First and last address of a prefix. */
++static void
++prefix_range(const struct route *r, unsigned int key_len, uint8_t *first,
++	     uint8_t *last)
++{
++	unsigned int bit;
++
++	memset(first, 0, KEY_MAX);
++	memset(last, 0, KEY_MAX);
++	memcpy(first, r->key, key_len);
++	memcpy(last, r->key, key_len);
++	for (bit = r->len; bit < CHAR_BIT * key_len; bit++) {
++		first[bit / CHAR_BIT] &= ~key_bit_mask(bit);
++		last[bit / CHAR_BIT] |= key_bit_mask(bit);
++	}
++}
++
++/* Add delta (1 or -1) to an address; false when it wraps around. */
++static bool
++key_step(uint8_t *key, unsigned int key_len, int delta)
++{
++	/* the value of a byte that wrapped around: the carry goes on to the byte before */
++	const uint8_t wrapped = delta > 0 ? 0x00 : 0xff;
++	int i;
++
++	for (i = key_len - 1; i >= 0; i--) {
++		key[i] += delta;
++		if (key[i] != wrapped)
++			return true;
++	}
++
++	return false;
++}
++
+ static int
+ test_invalid(void)
+ {
+ 	struct rte_fib_pctrie_conf pconf = { .max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1 };
++	uint8_t key[KEY_MAX] = {10};
+ 	struct tfib f;
+ 
+ 	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with too small a pool");
+@@ -159,6 +418,16 @@ test_invalid(void)
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 0, POOL_SIZE, DEF_NH),
+ 			    "FIB create failed");
++	TEST_ASSERT_EQUAL(tfib_add(&f, key, 8, PCTRIE_MAX_NH + 1), -EINVAL,
++			  "next hop too large accepted");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), DEF_NH, "refused route is visible");
++	TEST_ASSERT_SUCCESS(tfib_add(&f, key, 8, PCTRIE_MAX_NH),
++			    "largest next hop refused");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), PCTRIE_MAX_NH, "largest next hop");
++	TEST_ASSERT_SUCCESS(tfib_add(&f, key, 8, PCTRIE_MAX_NH),
++			    "same route and next hop refused");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), PCTRIE_MAX_NH, "route lost");
++
+ 	TEST_ASSERT_EQUAL(rte_fib_select_lookup(f.fib,
+ 						RTE_FIB_LOOKUP_DIR24_8_SCALAR_MACRO), -EINVAL,
+ 			  "DIR24_8 lookup selected");
+@@ -166,6 +435,487 @@ test_invalid(void)
+ 			    "default lookup refused");
+ 	tfib_free(&f);
+ 
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 0, POOL_SIZE, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_EQUAL(tfib_add(&f, key, 8, PCTRIE_MAX_NH + 1), -EINVAL,
++			  "next hop too large accepted");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), DEF_NH, "refused route is visible");
++	TEST_ASSERT_SUCCESS(tfib_add(&f, key, 8, PCTRIE_MAX_NH),
++			    "largest next hop refused");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), PCTRIE_MAX_NH, "largest next hop");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * One route alone, of every length around the root bits and the ends of the
++ * address: its node count, the addresses at both ends of its range and the
++ * ones right outside.
++ */
++static int
++single_route(bool v6, uint8_t root_bits)
++{
++	unsigned int key_bits = v6 ? 128 : 32;
++	const unsigned int lens[] = { 0, 1, root_bits - 1, root_bits, root_bits + 1,
++		root_bits + 7, root_bits + 8, root_bits + 9, key_bits - 9,
++		key_bits - 8, key_bits - 1, key_bits };
++	uint8_t first[KEY_MAX], last[KEY_MAX], out[KEY_MAX];
++	struct route r;
++	unsigned int i;
++	struct tfib f;
++
++	for (i = 0; i < RTE_DIM(lens); i++) {
++		unsigned int len = lens[i];
++		unsigned int groups = len > root_bits ?
++				      (len - root_bits + CHAR_BIT - 1) / CHAR_BIT : 0;
++
++		if (len > key_bits)
++			continue;
++
++		TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, root_bits, POOL_SIZE,
++						DEF_NH), "FIB create failed");
++		r = route("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a", len, 1);
++		prefix_range(&r, f.key_len, first, last);
++		memcpy(r.key, first, KEY_MAX);
++
++		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r), "add /%u failed", len);
++		TEST_ASSERT_SUCCESS(tfib_expect(&f, groups), "groups of a /%u", len);
++		TEST_ASSERT_EQUAL(tfib_lookup(&f, first), 1, "first address of /%u", len);
++		TEST_ASSERT_EQUAL(tfib_lookup(&f, last), 1, "last address of /%u", len);
++		memcpy(out, first, KEY_MAX);
++		if (key_step(out, f.key_len, -1))
++			TEST_ASSERT_EQUAL(tfib_lookup(&f, out), DEF_NH,
++					  "address before /%u", len);
++		memcpy(out, last, KEY_MAX);
++		if (key_step(out, f.key_len, 1))
++			TEST_ASSERT_EQUAL(tfib_lookup(&f, out), DEF_NH,
++					  "address after /%u", len);
++		tfib_free(&f);
++	}
++
++	return TEST_SUCCESS;
++}
++
++static int
++test_single_route(void)
++{
++	static const uint8_t roots[] = { 8, 16 };
++	unsigned int i;
++
++	for (i = 0; i < RTE_DIM(roots); i++) {
++		TEST_ASSERT_SUCCESS(single_route(false, roots[i]),
++				    "IPv4, root of %u bits", roots[i]);
++		TEST_ASSERT_SUCCESS(single_route(true, roots[i]),
++				    "IPv6, root of %u bits", roots[i]);
++	}
++
++	return TEST_SUCCESS;
++}
++
++static int
++test_single_route_root24(void)
++{
++	TEST_ASSERT_SUCCESS(single_route(false, 24), "IPv4, root of 24 bits");
++	TEST_ASSERT_SUCCESS(single_route(true, 24), "IPv6, root of 24 bits");
++	return TEST_SUCCESS;
++}
++
++/* A dense set of prefixes: few byte values, half of the lengths on a byte. */
++static unsigned int
++gen_routes(struct route *routes, unsigned int n, unsigned int key_len)
++{
++	unsigned int i, j;
++
++	memset(routes, 0, n * sizeof(*routes));
++	for (i = 0; i < n; i++) {
++		struct route *r = &routes[i];
++		/* 45 lengths in 100 end on a byte, the others anywhere */
++		bool on_byte = rte_rand() % 100 < 45;
++
++		r->len = on_byte ? CHAR_BIT * (1 + rte_rand() % key_len) :
++			 rte_rand() % (CHAR_BIT * key_len + 1);
++		r->nh = 1 + rte_rand() % 3;
++		key_random(r->key, key_len);
++		key_truncate(r->key, r->len, key_len);
++
++		for (j = 0; j < i; j++) {
++			if (routes[j].len == r->len &&
++			    memcmp(routes[j].key, r->key, KEY_MAX) == 0) {
++				/* same prefix twice: draw this one again */
++				i--;
++				break;
++			}
++		}
++	}
++
++	return n;
++}
++
++/* Addresses looked up after each operation, the first ones next to a route. */
++#define PROBES          16
++#define PROBES_NEAR     6
++
++/*
++ * Random adds and next hop changes. Every lookup, alone or in bulk, returns
++ * the longest match found by brute force.
++ */
++static int
++random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops)
++{
++	static struct route routes[MAX_ROUTES];
++
++	/* the probes, then the same in the reverse order */
++	uint8_t a[2 * PROBES][KEY_MAX];
++	uint64_t want[2 * PROBES], nh[2 * PROBES];
++	unsigned int op, probe;
++	struct tfib f;
++
++	gen_routes(routes, n, v6 ? 16 : 4);
++
++	/* no limit: the memory grows during the operations */
++	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_random", v6, root_bits, 0,
++					DEF_NH), "FIB create failed");
++
++	for (op = 0; op < ops; op++) {
++		struct route *r = &routes[rte_rand() % n];
++
++		/* few next hops: many routes have the one above them */
++		r->nh = 1 + rte_rand() % 3;
++		TEST_ASSERT_SUCCESS(tfib_add_route(&f, r), "add failed");
++		r->in = true;
++
++		for (probe = 0; probe < PROBES; probe++) {
++			uint8_t *key = a[probe];
++
++			memset(key, 0, KEY_MAX);
++			if (probe < PROBES_NEAR) {
++				/* next to a route */
++				memcpy(key, routes[rte_rand() % n].key, f.key_len);
++				key[f.key_len - 1] ^= rte_rand() & 1;
++			} else {
++				key_random(key, f.key_len);
++			}
++
++			want[probe] = longest(routes, n, key, DEF_NH);
++			TEST_ASSERT_EQUAL(tfib_lookup(&f, key), want[probe],
++					  "lookup differs from the longest match");
++			memcpy(a[2 * PROBES - 1 - probe], key, KEY_MAX);
++			want[2 * PROBES - 1 - probe] = want[probe];
++		}
++
++		/* one bulk lookup, the walks of any length mixed */
++		tfib_lookup_bulk(&f, a, nh, 2 * PROBES - 1);
++		for (probe = 0; probe < 2 * PROBES - 1; probe++)
++			TEST_ASSERT_EQUAL(nh[probe], want[probe],
++					  "bulk lookup differs from the longest match");
++	}
++
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++static int
++test_random_ipv4(void)
++{
++	rte_srand(RAND_SEED);
++	TEST_ASSERT_SUCCESS(random_ops(false, 8, 400, 20000), "root 8");
++	TEST_ASSERT_SUCCESS(random_ops(false, 16, 400, 20000), "root 16");
++	TEST_ASSERT_SUCCESS(random_ops(false, 24, 200, 6000), "root 24");
++
++	return TEST_SUCCESS;
++}
++
++static int
++test_random_ipv6(void)
++{
++	rte_srand(RAND_SEED);
++	TEST_ASSERT_SUCCESS(random_ops(true, 8, 300, 10000), "root 8");
++	TEST_ASSERT_SUCCESS(random_ops(true, 16, 400, 20000), "root 16");
++	TEST_ASSERT_SUCCESS(random_ops(true, 24, 200, 6000), "root 24");
++
++	return TEST_SUCCESS;
++}
++
++/* A short run of the same, for the fast tests. */
++static int
++test_random_quick(void)
++{
++	rte_srand(RAND_SEED);
++	TEST_ASSERT_SUCCESS(random_ops(false, 8, 200, 1500), "IPv4, root 8");
++	TEST_ASSERT_SUCCESS(random_ops(true, 16, 200, 1500), "IPv6, root 16");
++	TEST_ASSERT_SUCCESS(random_ops(false, 24, 200, 1000), "IPv4, root 24");
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * The same random updates applied to this FIB and to a DIR24_8 or TRIE FIB
++ * give the same next hops.
++ */
++static int
++cross_check(bool v6, unsigned int n, unsigned int ops)
++{
++	static struct route routes[MAX_ROUTES];
++	unsigned int op, probe;
++	uint8_t key[KEY_MAX];
++	struct tfib f, ref;
++
++	gen_routes(routes, n, v6 ? 16 : 4);
++	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_cross", v6, 16, 0, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_create_ref(&ref, "pctrie_cross_ref", v6, DEF_NH),
++			    "reference FIB create failed");
++
++	for (op = 0; op < ops; op++) {
++		struct route *r = &routes[rte_rand() % n];
++
++		/* few next hops: many routes have the one above them */
++		r->nh = 1 + rte_rand() % 3;
++		TEST_ASSERT_SUCCESS(tfib_add_route(&f, r), "add failed");
++		TEST_ASSERT_SUCCESS(tfib_add_route(&ref, r), "reference add failed");
++		r->in = true;
++
++		for (probe = 0; probe < PROBES; probe++) {
++			memset(key, 0, KEY_MAX);
++			if (probe % 2 == 0) {
++				/* next to a route */
++				memcpy(key, routes[rte_rand() % n].key, f.key_len);
++				key[f.key_len - 1] ^= rte_rand() & 1;
++			} else {
++				key_random(key, f.key_len);
++			}
++
++			TEST_ASSERT_EQUAL(tfib_lookup(&f, key), tfib_lookup(&ref, key),
++					  "next hop differs from DIR24_8 or TRIE after %u updates",
++					  op);
++		}
++	}
++
++	tfib_free(&f);
++	tfib_free(&ref);
++
++	return TEST_SUCCESS;
++}
++
++static int
++test_cross_check(void)
++{
++	rte_srand(RAND_SEED);
++	TEST_ASSERT_SUCCESS(cross_check(false, 200, 3000), "IPv4");
++	TEST_ASSERT_SUCCESS(cross_check(true, 200, 3000), "IPv6");
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * A next hop change rewrites the leaves of the route in place: no node is
++ * taken nor removed, and the routes below keep theirs.
++ */
++static int
++test_next_hop_change(void)
++{
++	const struct route host = route("20010db8111100000000000000000001", 128, 4);
++	const struct route low = route("20010db8111122223333", 80, 3);
++	const struct route mid = route("20010db81111", 48, 2);
++	const struct route top = route("20010db8", 32, 1);
++	uint8_t in_top[KEY_MAX], in_mid[KEY_MAX];
++	uint64_t groups;
++	struct tfib f;
++
++	key_from_hex(in_top, "20010db8ffff");
++	key_from_hex(in_mid, "20010db81111ffff");
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &top), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &mid), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &low), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &host), "add failed");
++	groups = tfib_groups(&f);
++
++	TEST_ASSERT_SUCCESS(tfib_add(&f, mid.key, mid.len, 20), "change failed");
++	TEST_ASSERT_EQUAL(tfib_groups(&f), groups, "a group was taken or removed");
++
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_mid), 20, "new next hop");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_top), 1, "covering route changed");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, low.key), 3, "route below changed");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, host.key), 4, "host route below changed");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/* The RIB of the FIB refuses a route: the add fails and leaves the table as it was. */
++static int
++rib_full(bool v6)
++{
++	struct rte_fib_pctrie_conf pconf = { .root_bits = 8 };
++	struct rte_fib6_conf conf6 = {
++		.type = RTE_FIB6_PCTRIE,
++		.default_nh = DEF_NH,
++		.max_routes = 4,
++		.pctrie = pconf,
++	};
++	struct rte_fib_conf conf = {
++		.type = RTE_FIB_PCTRIE,
++		.default_nh = DEF_NH,
++		.max_routes = 4,
++		.pctrie = pconf,
++	};
++	struct tfib f = { .v6 = v6, .key_len = v6 ? 16 : 4 };
++	uint8_t key[KEY_MAX] = {10};
++	uint64_t groups = 0;
++	unsigned int n, i;
++	int ret = 0;
++
++	if (v6) {
++		f.fib = rte_fib6_create(__func__, SOCKET_ID_ANY, &conf6);
++		TEST_ASSERT_NOT_NULL(f.fib, "FIB create failed");
++		f.dp = rte_fib6_get_dp(f.fib);
++	} else {
++		f.fib = rte_fib_create(__func__, SOCKET_ID_ANY, &conf);
++		TEST_ASSERT_NOT_NULL(f.fib, "FIB create failed");
++		f.dp = rte_fib_get_dp(f.fib);
++	}
++
++	/* host routes that share no more than their first byte */
++	for (n = 0; n < 64; n++) {
++		key[1] = n;
++		key[f.key_len - 1] = 1;
++		groups = tfib_groups(&f);
++		ret = tfib_add(&f, key, CHAR_BIT * f.key_len, 100 + n);
++		if (ret != 0)
++			break;
++	}
++
++	TEST_ASSERT_EQUAL(ret, -ENOMEM, "add in a full RIB returned %d", ret);
++	TEST_ASSERT(n >= 4, "RIB full after %u routes", n);
++	TEST_ASSERT_EQUAL(tfib_groups(&f), groups, "refused add changed the table");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), DEF_NH, "refused route is visible");
++	for (i = 0; i < n; i++) {
++		key[1] = i;
++		TEST_ASSERT_EQUAL(tfib_lookup(&f, key), 100 + i, "route %u lost", i);
++	}
++
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++static int
++test_rib_full(void)
++{
++	TEST_ASSERT_SUCCESS(rib_full(false), "IPv4");
++	TEST_ASSERT_SUCCESS(rib_full(true), "IPv6");
++	return TEST_SUCCESS;
++}
++
++/*
++ * A pool of the smallest size. A refused add leaves the table as it was, next
++ * hop changes and adds that need no node still succeed.
++ */
++static int
++test_full_pool(void)
++{
++	uint8_t key[KEY_MAX] = {0}, g[KEY_MAX] = {0};
++	unsigned int lone;
++	uint64_t groups;
++	struct tfib f;
++	int ret = 0;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 24,
++					RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH), "FIB create failed");
++
++	/* two /32 of 10.0.0.0/24: one group */
++	g[0] = 10;
++	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 1), "add failed");
++	g[3] = 1;
++	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 2), "add failed");
++
++	/* lone /32 routes, one group each, until the pool refuses */
++	for (lone = 0; lone < LONE_MAX; lone++) {
++		key_set_index(key, 20, lone);
++		key[2] = 7;
++		key[3] = 7;
++		ret = tfib_add(&f, key, 32, 3);
++		if (ret != 0)
++			break;
++	}
++
++	TEST_ASSERT_EQUAL(ret, -ENOSPC, "pool never full after %u routes", lone);
++	TEST_ASSERT(lone > 10, "pool full after %u routes only", lone);
++	groups = tfib_groups(&f);
++	TEST_ASSERT_EQUAL(tfib_add(&f, key, 32, 3), -ENOSPC, "second refusal");
++	TEST_ASSERT_EQUAL(tfib_groups(&f), groups, "a refused add changed the table");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), DEF_NH, "refused route is visible");
++
++	key[0] = 20;
++	key[1] = 0;
++	TEST_ASSERT_SUCCESS(tfib_add(&f, key, 32, 4), "next hop change refused");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), 4, "next hop not changed");
++	g[3] = 2;
++	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 5),
++			    "route inside an existing group refused");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, g), 5, "route not added");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * With RTE_FIB_F_LOOKUP_NETWORK_ORDER the lookup addresses are in network
++ * byte order, the routes still in host byte order.
++ */
++static int
++test_network_order(void)
++{
++	struct rte_fib_pctrie_conf pconf = { .max_size = POOL_SIZE };
++	struct rte_fib_conf conf = {
++		.type = RTE_FIB_PCTRIE,
++		.default_nh = DEF_NH,
++		.max_routes = 16,
++		.flags = RTE_FIB_F_LOOKUP_NETWORK_ORDER,
++		.pctrie = pconf,
++	};
++	const uint32_t probe[] = {
++		RTE_BE32(RTE_IPV4(10, 1, 2, 3)),        /* the /16, in the root */
++		RTE_BE32(RTE_IPV4(10, 1, 9, 7)),        /* the /32, in the group */
++		RTE_BE32(RTE_IPV4(10, 1, 9, 130)),      /* the /25, in the group */
++		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),        /* the lone /32 */
++		RTE_BE32(RTE_IPV4(11, 0, 0, 1)),        /* no route */
++	};
++	const uint64_t want[] = { 1, 2, 3, 4, DEF_NH };
++	uint32_t ips[BULK_PROBES];
++	uint64_t nh[BULK_PROBES];
++	struct rte_fib *fib;
++	unsigned int i;
++	uint64_t one;
++
++	fib = rte_fib_create(__func__, SOCKET_ID_ANY, &conf);
++	TEST_ASSERT_NOT_NULL(fib, "FIB create failed");
++	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 1, 0, 0), 16, 1), "add failed");
++	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 1, 9, 7), 32, 2), "add failed");
++	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 1, 9, 128), 25, 3), "add failed");
++	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 2, 0, 9), 32, 4), "add failed");
++	/* enough addresses for every loop of a bulk lookup */
++	for (i = 0; i < RTE_DIM(ips); i++)
++		ips[i] = probe[i % RTE_DIM(probe)];
++	TEST_ASSERT_SUCCESS(rte_fib_lookup_bulk(fib, ips, nh, RTE_DIM(ips)), "lookup failed");
++	for (i = 0; i < RTE_DIM(ips); i++)
++		TEST_ASSERT_EQUAL(nh[i], want[i % RTE_DIM(want)],
++				  "address %u: next hop %" PRIu64, i, nh[i]);
++
++	/* a single address takes a path of its own */
++	for (i = 0; i < RTE_DIM(probe); i++) {
++		TEST_ASSERT_SUCCESS(rte_fib_lookup_bulk(fib, &ips[i], &one, 1),
++				    "lookup failed");
++		TEST_ASSERT_EQUAL(one, want[i], "address %u alone: next hop %" PRIu64,
++				  i, one);
++	}
++
++	rte_fib_free(fib);
++
+ 	return TEST_SUCCESS;
+ }
+ 
+@@ -173,32 +923,56 @@ test_invalid(void)
+ static int
+ test_bulk(void)
+ {
++	/* IPv6 walks of every length in one bulk */
++	struct route r6[] = {
++		route("20010db8111122223333", 80, 1),
++		route("20010db8111122223333000000000001", 128, 2),
++		route("20010db8", 32, 3),
++		route("20010db8aaaa", 48, 4),
++		route("3fff", 16, 5),
++	};
+ 	struct rte_ipv6_addr a6[BULK_PROBES];
+-	uint64_t nh[BULK_PROBES + 1];
++	uint64_t want6[BULK_PROBES];
+ 	uint32_t ip4[BULK_PROBES];
+-	struct tfib f4, f6;
++	uint64_t nh[BULK_PROBES + 1];
+ 	unsigned int n, i;
++	struct tfib f4, f6;
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_create(&f4, "pctrie_bulk4", false, 24, POOL_SIZE,
+ 					DEF_NH), "FIB create failed");
+ 	TEST_ASSERT_SUCCESS(tfib_create(&f6, "pctrie_bulk6", true, 16, POOL_SIZE,
+ 					DEF_NH), "FIB create failed");
++	TEST_ASSERT_SUCCESS(rte_fib_add(f4.fib, RTE_IPV4(10, 0, 0, 0), 8, 1), "add");
++	for (i = 0; i < RTE_DIM(r6); i++) {
++		TEST_ASSERT_SUCCESS(tfib_add_route(&f6, &r6[i]), "add failed");
++		r6[i].in = true;
++	}
++
+ 	for (i = 0; i < RTE_DIM(ip4); i++) {
++		const struct route *r = &r6[i % RTE_DIM(r6)];
++
++		/* even: in the route, odd: outside */
+ 		ip4[i] = RTE_IPV4(10 + i % 2, i, i, i);
+-		memset(a6[i].a, i, sizeof(a6[i].a));
++
++		/* in a route, or just out of it every other round */
++		memcpy(a6[i].a, r->key, sizeof(a6[i].a));
++		a6[i].a[(r->len - 1) / CHAR_BIT] ^= (i / RTE_DIM(r6)) % 2;
++		want6[i] = longest(r6, RTE_DIM(r6), a6[i].a, DEF_NH);
+ 	}
+ 
+ 	for (n = 0; n <= RTE_DIM(ip4); n++) {
+ 		memset(nh, GUARD_BYTE, sizeof(nh));
+ 		rte_fib_lookup_bulk(f4.fib, ip4, nh, n);
+ 		for (i = 0; i < n; i++)
+-			TEST_ASSERT_EQUAL(nh[i], DEF_NH, "IPv4 address %u of %u", i, n);
++			TEST_ASSERT_EQUAL(nh[i], i % 2 == 0 ? 1 : DEF_NH,
++					  "IPv4 address %u of %u", i, n);
+ 		TEST_ASSERT_EQUAL(nh[n], GUARD_WORD,
+ 				  "IPv4 bulk of %u wrote too far", n);
+ 		memset(nh, GUARD_BYTE, sizeof(nh));
+ 		rte_fib6_lookup_bulk(f6.fib, a6, nh, n);
+ 		for (i = 0; i < n; i++)
+-			TEST_ASSERT_EQUAL(nh[i], DEF_NH, "IPv6 address %u of %u", i, n);
++			TEST_ASSERT_EQUAL(nh[i], want6[i],
++					  "IPv6 address %u of %u", i, n);
+ 		TEST_ASSERT_EQUAL(nh[n], GUARD_WORD,
+ 				  "IPv6 bulk of %u wrote too far", n);
+ 	}
+@@ -216,8 +990,8 @@ test_bulk(void)
+ static int
+ test_defaults(void)
+ {
+-	const uint8_t key[KEY_MAX] = { 10, 0, 1, 1 };
+-	struct rte_ipv6_addr a;
++	const struct route r6 = route("20010db8000000000000000000000001", 128, 2);
++	const struct route r4 = route("0a000101", 32, 1);
+ 	struct tfib f4, f6;
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_create_conf(&f4, "pctrie_def4", false, NULL, DEF_NH),
+@@ -226,30 +1000,92 @@ test_defaults(void)
+ 			    "FIB6 create failed");
+ 	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f4.dp)->root_bits, 24, "IPv4 root");
+ 	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f6.dp)->root_bits, 24, "IPv6 root");
+-	TEST_ASSERT_EQUAL(tfib_lookup(&f4, key), DEF_NH, "IPv4 lookup");
+-	TEST_ASSERT_EQUAL(tfib_lookup(&f6, key), DEF_NH, "IPv6 lookup");
+-
+-	/* a table takes no route */
+-	memcpy(a.a, key, sizeof(a.a));
+-	TEST_ASSERT_EQUAL(rte_fib_add(f4.fib, to_ip4(key), 8, 1), -EINVAL, "IPv4 add");
+-	TEST_ASSERT_EQUAL(rte_fib_delete(f4.fib, to_ip4(key), 8), -EINVAL, "IPv4 delete");
+-	TEST_ASSERT_EQUAL(rte_fib6_add(f6.fib, &a, 8, 1), -EINVAL, "IPv6 add");
+-	TEST_ASSERT_EQUAL(rte_fib6_delete(f6.fib, &a, 8), -EINVAL, "IPv6 delete");
+-	TEST_ASSERT_EQUAL(tfib_lookup(&f4, key), DEF_NH, "IPv4 lookup after an add");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f4, &r4), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, &r6), "add failed");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f4, r4.key), 1, "IPv4 lookup");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f6, r6.key), 2, "IPv6 lookup");
+ 	tfib_free(&f4);
+ 	tfib_free(&f6);
+ 
+ 	return TEST_SUCCESS;
+ }
+ 
++/*
++ * A FIB takes memory chunk by chunk when nodes are needed, and without a
++ * limit an add never runs out of nodes.
++ */
++static int
++test_pool_grow(void)
++{
++	unsigned int i, grew = 0;
++	uint8_t key[KEY_MAX];
++	uint64_t size = 0;
++	struct tfib f;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_EQUAL(tfib_size(&f), 0, "memory taken before any node is needed");
++
++	/* lone /128 in distinct root slots, one group for each byte below the root */
++	key_from_hex(key, "20010db8000000000000000000000001");
++	for (i = 0; i < 1000; i++) {
++		key_set_index(key, 0x20, i);
++		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 1), "add %u refused", i);
++		TEST_ASSERT(tfib_size(&f) >= size,
++			    "%" PRIu64 " bytes taken after %" PRIu64, tfib_size(&f), size);
++		grew += tfib_size(&f) > size;
++		size = tfib_size(&f);
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_expect(&f, 1000 * (128 - 16) / CHAR_BIT), "after the adds");
++	TEST_ASSERT(grew > 10, "the memory grew %u times only", grew);
++
++	/* the groups of the routes, and at most one chunk spare */
++	TEST_ASSERT(size <= (1000 * (128 - 16) / CHAR_BIT + PCTRIE_GROUPS_PER_CHUNK) *
++		    sizeof(struct pctrie_group), "%" PRIu64 " bytes taken", size);
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/* Routes no longer than the root take no node: the FIB takes no memory. */
++static int
++test_short_routes(void)
++{
++	const struct route r16 = route("0a01", 16, 2);
++	const struct route r8 = route("0a", 8, 1);
++	uint8_t a[KEY_MAX] = { 10, 1, 2, 3 };
++	struct tfib f;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 16, 0, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r8), "add failed");
++	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r16), "add failed");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f, a), 2, "wrong next hop");
++	TEST_ASSERT_EQUAL(tfib_size(&f), 0, "%" PRIu64 " bytes taken for no node",
++			  tfib_size(&f));
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
+ static struct unit_test_suite fib_pctrie_tests = {
+ 	.suite_name = "fib pctrie autotest",
+ 	.setup = NULL,
+ 	.teardown = NULL,
+ 	.unit_test_cases = {
+ 		TEST_CASE(test_invalid),
++		TEST_CASE(test_single_route),
++		TEST_CASE(test_next_hop_change),
++		TEST_CASE(test_network_order),
+ 		TEST_CASE(test_bulk),
++		TEST_CASE(test_rib_full),
++		TEST_CASE(test_full_pool),
+ 		TEST_CASE(test_defaults),
++		TEST_CASE(test_pool_grow),
++		TEST_CASE(test_short_routes),
++		TEST_CASE(test_cross_check),
++		TEST_CASE(test_random_quick),
+ 		TEST_CASES_END()
+ 	}
+ };
+@@ -260,4 +1096,24 @@ test_fib_pctrie(void)
+ 	return unit_test_suite_runner(&fib_pctrie_tests);
+ }
+ 
++/* The cases that take seconds: exhaustive and long random runs. */
++static struct unit_test_suite fib_pctrie_stress_tests = {
++	.suite_name = "fib pctrie stress autotest",
++	.setup = NULL,
++	.teardown = NULL,
++	.unit_test_cases = {
++		TEST_CASE(test_single_route_root24),
++		TEST_CASE(test_random_ipv4),
++		TEST_CASE(test_random_ipv6),
++		TEST_CASES_END()
++	}
++};
++
++static int
++test_fib_pctrie_stress(void)
++{
++	return unit_test_suite_runner(&fib_pctrie_stress_tests);
++}
++
+ REGISTER_FAST_TEST(fib_pctrie_autotest, NOHUGE_OK, ASAN_OK, test_fib_pctrie);
++REGISTER_STRESS_TEST(fib_pctrie_stress_autotest, test_fib_pctrie_stress);
+diff --git a/doc/guides/prog_guide/fib_lib.rst b/doc/guides/prog_guide/fib_lib.rst
+index 1115b96637..b1a9de4fd4 100644
+--- a/doc/guides/prog_guide/fib_lib.rst
++++ b/doc/guides/prog_guide/fib_lib.rst
+@@ -164,6 +164,15 @@ whose zeroes give the defaults:
+    or 0 for the default, 24 bits.
+    The root array takes 8 bytes per entry.
+ 
++The FIB takes memory by chunks of 16 groups, about 33 KB,
++when nodes are needed, up to its limit if any, and keeps it.
++The FIB owns the nodes of all its routes.
++An add leaves the FIB unchanged when the FIB cannot own
++the nodes of the new route.
++It fails with ``-ENOSPC`` when the FIB is at its limit,
++and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
++A next hop change never fails for lack of memory.
++
+ No lookup may run on the FIB while it is updated.
+ 
+ 
+diff --git a/lib/fib/meson.build b/lib/fib/meson.build
+index 61ab64b1e6..1ef0684f74 100644
+--- a/lib/fib/meson.build
++++ b/lib/fib/meson.build
+@@ -8,6 +8,8 @@ sources = files(
+         'pctrie.c',
+         'pctrie_lookup.c',
+         'pctrie_pool.c',
++        'pctrie_route.c',
++        'pctrie_update.c',
+         'rte_fib.c',
+         'rte_fib6.c',
+         'trie.c',
+diff --git a/lib/fib/pctrie.c b/lib/fib/pctrie.c
+index 41e1cc09e6..1cc0697369 100644
+--- a/lib/fib/pctrie.c
++++ b/lib/fib/pctrie.c
+@@ -19,6 +19,8 @@ struct pctrie_tbl *
+ pctrie_create(const char *name, int socket_id,
+ 	      const struct rte_fib_pctrie_conf *conf, uint64_t def_nh)
+ {
++	/* in bytes, as much as a size_t holds */
++	uint64_t max_size = RTE_MIN((uint64_t)conf->max_size * PCTRIE_BYTES_PER_KB, SIZE_MAX);
+ 	uint8_t root_bits = PCTRIE_DEFAULT_ROOT_BITS;
+ 	struct pctrie_tbl *t;
+ 	uint32_t i;
+@@ -46,7 +48,7 @@ pctrie_create(const char *name, int socket_id,
+ 	/* the loop below writes every entry of the root */
+ 	memset(t, 0, sizeof(*t));
+ 
+-	if (pctrie_pool_init(&t->pool, socket_id) != 0) {
++	if (pctrie_pool_init(&t->pool, socket_id, max_size) != 0) {
+ 		rte_free(t);
+ 		rte_errno = EINVAL;
+ 		return NULL;
+diff --git a/lib/fib/pctrie.h b/lib/fib/pctrie.h
+index 4049998c49..718dba754e 100644
+--- a/lib/fib/pctrie.h
++++ b/lib/fib/pctrie.h
+@@ -7,6 +7,7 @@
+ 
+ #include <limits.h>
+ #include <stdalign.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include <string.h>
+ 
+@@ -112,9 +113,16 @@ enum {
+ 	PCTRIE_NB_KINDS
+ };
+ 
++/* Counts of the nodes of one kind. */
++struct pctrie_node_counts {
++	uint64_t nb_all;        /* in the table of all its routes */
++};
++
+ /* Nodes of one table, each kind cut from its own chunks. */
+ struct pctrie_pool {
+ 	struct fib_chunks allocs[PCTRIE_NB_KINDS];
++	size_t max_size;        /* most bytes of the chunks, 0: no limit */
++	struct pctrie_node_counts counts[PCTRIE_NB_KINDS];
+ };
+ 
+ struct pctrie_tbl {
+@@ -168,13 +176,23 @@ pctrie_load(const pctrie_slot_t *slot)
+ #endif
+ }
+ 
+-/* Write a slot that no lookup can reach yet. */
++/*
++ * Slot accessors of the writer. A node is filled with pctrie_slot_init() while
++ * no lookup can reach it, then made reachable by one pctrie_slot_publish():
++ * everything it points to must be complete before.
++ */
+ static inline void
+ pctrie_slot_init(pctrie_slot_t *slot, uint64_t e)
+ {
+ 	rte_atomic_store_explicit(slot, e, rte_memory_order_relaxed);
+ }
+ 
++static inline void
++pctrie_slot_publish(pctrie_slot_t *slot, uint64_t e)
++{
++	rte_atomic_store_explicit(slot, e, rte_memory_order_release);
++}
++
+ /*
+  * Move a walk one node down: return the entry that the group of the entry e
+  * holds for key, whose bytes before *byte_idx are already read, and move
+@@ -212,6 +230,7 @@ pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
+ /* A leaf: the next hop of the route of length len, or PCTRIE_NO_ROUTE. */
+ #define PCTRIE_LEAF(nh, len)    (((uint64_t)((len) + 1) << PCTRIE_LEN_SHIFT) | \
+ 				 ((uint64_t)(nh) << PCTRIE_NH_SHIFT))
++#define PCTRIE_LEAF_LEN(e)      ((int)((e) >> PCTRIE_LEN_SHIFT) - 1)
+ 
+ struct rte_fib_pctrie_conf;
+ 
+@@ -223,11 +242,20 @@ void
+ pctrie_free(void *dp);
+ 
+ int
+-pctrie_pool_init(struct pctrie_pool *p, int socket_id);
++pctrie_pool_init(struct pctrie_pool *p, int socket_id, size_t max_size);
+ 
+ void
+ pctrie_pool_free(struct pctrie_pool *p);
+ 
++void *
++pctrie_pool_get(struct pctrie_pool *p, unsigned int kind);
++
++int
++pctrie_pool_reserve(struct pctrie_pool *p);
++
++void
++pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t nh);
++
+ void
+ pctrie_lookup_bulk4(void *dp, const uint32_t *ips, uint64_t *next_hops,
+ 		    const unsigned int n);
+@@ -240,4 +268,15 @@ void
+ pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
+ 		    uint64_t *next_hops, const unsigned int n);
+ 
++struct rte_fib;
++struct rte_fib6;
++
++int
++pctrie4_modify(struct rte_fib *fib, uint32_t ip, uint8_t depth,
++	       uint64_t next_hop, int op);
++
++int
++pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
++	       uint8_t depth, uint64_t next_hop, int op);
++
+ #endif /* _PCTRIE_H_ */
+diff --git a/lib/fib/pctrie_pool.c b/lib/fib/pctrie_pool.c
+index be27aeffab..67185496d5 100644
+--- a/lib/fib/pctrie_pool.c
++++ b/lib/fib/pctrie_pool.c
+@@ -2,15 +2,112 @@
+  * Copyright(c) 2026 Maxime Leroy, Free SAS
+  */
+ 
++#include <errno.h>
++#include <stdint.h>
++
+ #include <rte_common.h>
++#include <rte_debug.h>
+ 
+ #include <rte_fib_pctrie.h>
+ 
+ #include "pctrie.h"
+ 
+-/* An empty pool, in the memory of that socket. */
++/* A free node of that kind. */
++void *
++pctrie_pool_get(struct pctrie_pool *p, unsigned int kind)
++{
++	struct fib_chunk_obj *obj;
++	uint32_t chunk;
++
++	obj = fib_chunks_get(&p->allocs[kind], &chunk);
++
++	/* the pool owns pool_min_node_count() nodes of each kind */
++	RTE_VERIFY(obj != NULL);
++
++	return container_of(obj, struct pctrie_node, free);
++}
++
++/* The bytes of the chunks the pool holds. */
++static size_t
++pool_size(const struct pctrie_pool *p)
++{
++	unsigned int kind;
++	size_t size = 0;
++
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
++		size += fib_chunks_count(&p->allocs[kind]) *
++			fib_chunks_chunk_size(&p->allocs[kind]);
++
++	return size;
++}
++
++/*
++ * Take a chunk from the EAL heap and cut it into free nodes of that kind.
++ * Returns -ENOSPC at the limit of the pool, -ENOMEM without memory.
++ */
++static int
++pool_alloc_chunk(struct pctrie_pool *p, unsigned int kind)
++{
++	if (p->max_size != 0 &&
++	    pool_size(p) + fib_chunks_chunk_size(&p->allocs[kind]) > p->max_size)
++		return -ENOSPC;
++
++	return fib_chunks_alloc_chunk(&p->allocs[kind]);
++}
++
++/*
++ * The nodes of that kind the pool owns, free or in the table, so that no
++ * update ever lacks one: those of the table of all the routes. An add only
++ * adds groups, and a next hop change takes none.
++ */
++static uint64_t
++pool_min_node_count(const struct pctrie_pool *p, unsigned int kind)
++{
++	return p->counts[kind].nb_all;
++}
++
++/* The first kind of node the pool owns too few of, or PCTRIE_NB_KINDS. */
++static unsigned int
++pool_missing_kind(const struct pctrie_pool *p)
++{
++	unsigned int kind;
++
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
++		if (fib_chunks_obj_count(&p->allocs[kind]) < pool_min_node_count(p, kind))
++			return kind;
++
++	return PCTRIE_NB_KINDS;
++}
++
++/*
++ * Take chunks until the pool owns pool_min_node_count() nodes of each kind,
++ * before an update changes the table: the writes of the update then never
++ * fail.
++ * Returns -ENOSPC when the pool is at its limit, -ENOMEM without memory.
++ */
++int
++pctrie_pool_reserve(struct pctrie_pool *p)
++{
++	unsigned int kind = pool_missing_kind(p);
++	int ret;
++
++	while (kind != PCTRIE_NB_KINDS) {
++		ret = pool_alloc_chunk(p, kind);
++		if (ret != 0)
++			return ret;
++
++		kind = pool_missing_kind(p);
++	}
++
++	return 0;
++}
++
++/*
++ * An empty pool of at most max_size bytes of chunks, 0 for no limit, in the
++ * memory of that socket.
++ */
+ int
+-pctrie_pool_init(struct pctrie_pool *p, int socket_id)
++pctrie_pool_init(struct pctrie_pool *p, int socket_id, size_t max_size)
+ {
+ 	const struct fib_chunks_conf chunks_conf[PCTRIE_NB_KINDS] = {
+ 		[PCTRIE_K_GROUP] = {
+@@ -34,6 +131,8 @@ pctrie_pool_init(struct pctrie_pool *p, int socket_id)
+ 			return ret;
+ 	}
+ 
++	p->max_size = max_size;
++
+ 	return 0;
+ }
+ 
+diff --git a/lib/fib/pctrie_route.c b/lib/fib/pctrie_route.c
+new file mode 100644
+index 0000000000..b55d832139
+--- /dev/null
++++ b/lib/fib/pctrie_route.c
+@@ -0,0 +1,322 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <errno.h>
++#include <limits.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <rte_common.h>
++#include <rte_debug.h>
++#include <rte_errno.h>
++
++#include <rib6_internal.h>
++#include <rib_internal.h>
++#include <rte_fib.h>
++#include <rte_fib6.h>
++#include <rte_rib.h>
++#include <rte_rib6.h>
++
++#include "pctrie.h"
++
++/*
++ * Routes.
++ *
++ * The RIB of the FIB holds the routes of the table.
++ */
++
++/* The RIB of a FIB, used through keys of address bytes in network order. */
++struct rib {
++	struct rte_rib *v4;
++	struct rte_rib6 *v6;
++};
++
++struct route {
++	uint8_t key[PCTRIE_KEY_MAX];
++	uint8_t len;
++	uint64_t nh;
++};
++
++static uint32_t
++key_to_ip4(const uint8_t *key)
++{
++	uint32_t be;
++
++	memcpy(&be, key, sizeof(be));
++	return rte_be_to_cpu_32(be);
++}
++
++static void
++rib_route(const struct rib *r, void *node, struct route *rt)
++{
++	memset(rt, 0, sizeof(*rt));
++	if (r->v6 != NULL) {
++		struct rte_ipv6_addr ip;
++
++		rte_rib6_get_ip(node, &ip);
++		memcpy(rt->key, ip.a, sizeof(ip.a));
++		rte_rib6_get_depth(node, &rt->len);
++		rte_rib6_get_nh(node, &rt->nh);
++	} else {
++		uint32_t ip;
++
++		rte_rib_get_ip(node, &ip);
++		pctrie_key_from_ip4(rt->key, rte_cpu_to_be_32(ip));
++		rte_rib_get_depth(node, &rt->len);
++		rte_rib_get_nh(node, &rt->nh);
++	}
++}
++
++static void *
++rib_find(const struct rib *r, const uint8_t *key, unsigned int len)
++{
++	struct rte_ipv6_addr ip;
++
++	if (r->v6 == NULL)
++		return rte_rib_lookup_exact(r->v4, key_to_ip4(key), len);
++
++	memcpy(ip.a, key, sizeof(ip.a));
++
++	return rte_rib6_lookup_exact(r->v6, &ip, len);
++}
++
++static void *
++rib_insert(const struct rib *r, const uint8_t *key, uint8_t len, uint64_t nh)
++{
++	struct rte_ipv6_addr ip;
++	void *node;
++
++	if (r->v6 == NULL) {
++		node = rte_rib_insert(r->v4, key_to_ip4(key), len);
++		if (node != NULL)
++			rte_rib_set_nh(node, nh);
++
++		return node;
++	}
++
++	memcpy(ip.a, key, sizeof(ip.a));
++	node = rte_rib6_insert(r->v6, &ip, len);
++	if (node != NULL)
++		rte_rib6_set_nh(node, nh);
++
++	return node;
++}
++
++static void
++rib_remove(const struct rib *r, const uint8_t *key, uint8_t len)
++{
++	struct rte_ipv6_addr ip;
++
++	if (r->v6 == NULL) {
++		rte_rib_remove(r->v4, key_to_ip4(key), len);
++		return;
++	}
++
++	memcpy(ip.a, key, sizeof(ip.a));
++	rte_rib6_remove(r->v6, &ip, len);
++}
++
++static void
++rib_set_nh(const struct rib *r, void *node, uint64_t nh)
++{
++	if (r->v6 == NULL)
++		rte_rib_set_nh(node, nh);
++	else
++		rte_rib6_set_nh(node, nh);
++}
++
++/* What the RIB tells about one slot on the path of a key. */
++struct path_below {
++	/*
++	 * Length of the common prefix of the routes strictly longer than the
++	 * depth of the slot, within it, or -1 for none.
++	 */
++	int len;
++};
++
++/* The slots of a route of length len: those on its path from the root. */
++static unsigned int
++path_slot_count(const struct pctrie_tbl *t, unsigned int len)
++{
++	if (len <= t->root_bits)
++		return 0;
++
++	return RTE_DIV_ROUND_UP(len - t->root_bits, PCTRIE_LEVEL_BITS);
++}
++
++/* Ask the RIB about nb_slots slots on the path of a key from depth on, in one walk. */
++static void
++rib_path(const struct rib *r, const uint8_t *key, unsigned int depth, unsigned int nb_slots,
++	 struct path_below *below)
++{
++	struct rte_rib6_below below6[PCTRIE_KEY_MAX];
++	struct rte_rib_below below4[PCTRIE_KEY_MAX];
++	struct rte_ipv6_addr ip;
++	unsigned int i;
++
++	if (r->v6 == NULL) {
++		rte_rib_get_below_path(r->v4, key_to_ip4(key), depth, PCTRIE_LEVEL_BITS, nb_slots,
++				       below4);
++		for (i = 0; i < nb_slots; i++)
++			below[i].len = below4[i].depth;
++
++		return;
++	}
++
++	memcpy(ip.a, key, sizeof(ip.a));
++	rte_rib6_get_below_path(r->v6, &ip, depth, PCTRIE_LEVEL_BITS, nb_slots, below6);
++	for (i = 0; i < nb_slots; i++)
++		below[i].len = below6[i].depth;
++}
++
++/*
++ * Counting the nodes of the table from the RIB, before an update writes it:
++ * the pool then owns the nodes the update takes, and its writes never fail.
++ *
++ * Take the routes within a slot that are strictly longer than its depth (a
++ * multiple of 8, from the root bits on). With none, the slot is a leaf, else
++ * a group. Adding or deleting a route only changes the slots on its path.
++ */
++
++/*
++ * Count the nodes of the slots on the path of the route key/len, the i-th one
++ * at depth root_bits + 8 * i, in one walk of a RIB that does not hold the
++ * route: in nb_without[] with the routes of the RIB, in nb_with[] with the
++ * route too.
++ */
++static void
++count_path_nodes(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
++		 unsigned int len, int64_t nb_without[PCTRIE_NB_KINDS],
++		 int64_t nb_with[PCTRIE_NB_KINDS])
++{
++	unsigned int nb_slots = path_slot_count(t, len);
++	struct path_below below[PCTRIE_KEY_MAX];
++	unsigned int depth = t->root_bits;
++	unsigned int i;
++
++	memset(nb_without, 0, PCTRIE_NB_KINDS * sizeof(*nb_without));
++	memset(nb_with, 0, PCTRIE_NB_KINDS * sizeof(*nb_with));
++	rib_path(r, key, t->root_bits, nb_slots, below);
++	for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
++		nb_without[PCTRIE_K_GROUP] += below[i].len >= 0;
++		/* the route goes on below the slots above its end */
++		nb_with[PCTRIE_K_GROUP] += below[i].len >= 0 || depth < len;
++	}
++}
++
++/* The nodes of all the routes of a table went from nodes_before to nodes_after. */
++static void
++all_nodes_update(struct pctrie_tbl *t, const int64_t nodes_before[PCTRIE_NB_KINDS],
++		 const int64_t nodes_after[PCTRIE_NB_KINDS])
++{
++	unsigned int kind;
++
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
++		t->pool.counts[kind].nb_all += nodes_after[kind] - nodes_before[kind];
++}
++
++/*
++ * Add a route to the RIB, or change its next hop. Only the RIB and the pool
++ * can fail, before the table changes.
++ */
++static int
++route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
++	  uint8_t len, uint64_t nh)
++{
++	int64_t nodes_before[PCTRIE_NB_KINDS], nodes_after[PCTRIE_NB_KINDS];
++	struct route rt;
++	void *node;
++	int ret;
++
++	node = rib_find(r, key, len);
++	if (node != NULL) {
++		rib_route(r, node, &rt);
++		if (rt.nh != nh) {
++			rib_set_nh(r, node, nh);
++			pctrie_add(t, key, len, nh);
++		}
++
++		return 0;
++	}
++
++	count_path_nodes(t, r, key, len, nodes_before, nodes_after);
++	node = rib_insert(r, key, len, nh);
++	if (node == NULL)
++		return -rte_errno;
++
++	all_nodes_update(t, nodes_before, nodes_after);
++
++	/* own the nodes of the route */
++	if (path_slot_count(t, len) != 0) {
++		ret = pctrie_pool_reserve(&t->pool);
++		if (ret != 0) {
++			all_nodes_update(t, nodes_after, nodes_before);
++			rib_remove(r, key, len);
++			return ret;
++		}
++	}
++
++	pctrie_add(t, key, len, nh);
++
++	return 0;
++}
++
++int
++pctrie4_modify(struct rte_fib *fib, uint32_t ip, uint8_t depth,
++	       uint64_t next_hop, int op)
++{
++	uint8_t key[PCTRIE_KEY_MAX];
++	struct rib r = { 0 };
++	struct pctrie_tbl *t;
++
++	if (fib == NULL || depth > RTE_FIB_MAXDEPTH)
++		return -EINVAL;
++
++	t = rte_fib_get_dp(fib);
++	r.v4 = rte_fib_get_rib(fib);
++	RTE_ASSERT(t != NULL && r.v4 != NULL);
++	pctrie_key_from_ip4(key, rte_cpu_to_be_32(ip & rte_rib_depth_to_mask(depth)));
++
++	switch (op) {
++	case RTE_FIB_ADD:
++		if (next_hop > PCTRIE_MAX_NH)
++			return -EINVAL;
++
++		return route_add(t, &r, key, depth, next_hop);
++	case RTE_FIB_DEL:
++		return -ENOTSUP;
++	}
++
++	return -EINVAL;
++}
++
++int
++pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
++	       uint8_t depth, uint64_t next_hop, int op)
++{
++	struct rte_ipv6_addr key;
++	struct rib r = { 0 };
++	struct pctrie_tbl *t;
++
++	if (fib == NULL || ip == NULL || depth > RTE_IPV6_MAX_DEPTH)
++		return -EINVAL;
++
++	t = rte_fib6_get_dp(fib);
++	r.v6 = rte_fib6_get_rib(fib);
++	RTE_ASSERT(t != NULL && r.v6 != NULL);
++	key = *ip;
++	rte_ipv6_addr_mask(&key, depth);
++
++	switch (op) {
++	case RTE_FIB6_ADD:
++		if (next_hop > PCTRIE_MAX_NH)
++			return -EINVAL;
++
++		return route_add(t, &r, key.a, depth, next_hop);
++	case RTE_FIB6_DEL:
++		return -ENOTSUP;
++	}
++
++	return -EINVAL;
++}
+diff --git a/lib/fib/pctrie_update.c b/lib/fib/pctrie_update.c
+new file mode 100644
+index 0000000000..11e36b3b22
+--- /dev/null
++++ b/lib/fib/pctrie_update.c
+@@ -0,0 +1,194 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <limits.h>
++#include <stdint.h>
++
++#include <rte_common.h>
++
++#include "pctrie.h"
++
++/* The entry of a group. */
++#define GROUP_ENTRY(g)  ((uint64_t)(uintptr_t)(g) | PCTRIE_T_GROUP)
++
++/* A group whose slots all hold the entry fill. */
++static struct pctrie_group *
++group_new(struct pctrie_pool *p, uint64_t fill)
++{
++	struct pctrie_group *g = pctrie_pool_get(p, PCTRIE_K_GROUP);
++	unsigned int i;
++
++	for (i = 0; i < RTE_DIM(g->slots); i++)
++		pctrie_slot_init(&g->slots[i], fill);
++
++	return g;
++}
++
++/*
++ * Writing a route in the slots it covers.
++ */
++
++/* The first index after the block of 1 << bits indexes that holds i. */
++static inline uint32_t
++block_end(uint32_t i, unsigned int bits)
++{
++	return (i | ((UINT32_C(1) << bits) - 1)) + 1;
++}
++
++/*
++ * Write leaf, the leaf of a route of length len, in the slots first to
++ * end - 1 of an array of slots and in all that is below them. Every leaf
++ * found there is replaced unless it belongs to a route longer than len.
++ *
++ * The array has 1 << bits slots at the given depth, indexed by the last bits
++ * of the key before that depth.
++ *
++ * A leaf of a route longer than len tells more: that route covers the block
++ * of the slots of its prefix, where nothing belongs to the route of length
++ * len. The block is stepped over at once.
++ *
++ * Each slot is written on its own: a lookup sees the old or the new leaf.
++ */
++static void
++leaf_write_slots(pctrie_slot_t *slots, uint32_t first, uint32_t end, unsigned int depth,
++		 unsigned int bits, int len, uint64_t leaf)
++{
++	uint32_t i = first;
++
++	while (i < end) {
++		uint64_t e = pctrie_load(&slots[i]);
++		int owner_len;
++
++		if (PCTRIE_TAG(e) == PCTRIE_T_GROUP) {
++			struct pctrie_group *g = PCTRIE_PTR(e);
++
++			leaf_write_slots(g->slots, 0, RTE_DIM(g->slots), depth + PCTRIE_LEVEL_BITS,
++					 PCTRIE_LEVEL_BITS, len, leaf);
++			i++;
++			continue;
++		}
++
++		owner_len = PCTRIE_LEAF_LEN(e);
++		if (owner_len > len) {
++			/* the route that owns the leaf covers the whole array */
++			if (owner_len < (int)(depth - bits))
++				break;
++
++			i = block_end(i, depth - owner_len);
++			continue;
++		}
++
++		pctrie_slot_publish(&slots[i], leaf);
++		i++;
++	}
++}
++
++/* Write a leaf below a slot at the given depth. */
++static void
++leaf_write(pctrie_slot_t *slot, unsigned int depth, int len, uint64_t leaf)
++{
++	leaf_write_slots(slot, 0, 1, depth, 0, len, leaf);
++}
++
++/*
++ * Write a leaf in the slots of a group at the given depth that a route ending
++ * inside its byte covers.
++ */
++static void
++leaf_write_group(struct pctrie_group *g, const uint8_t *key, unsigned int len,
++		 unsigned int depth, uint64_t leaf)
++{
++	unsigned int first = key[depth / PCTRIE_LEVEL_BITS];
++	unsigned int end = first + (1u << (depth + PCTRIE_LEVEL_BITS - len));
++
++	leaf_write_slots(g->slots, first, end, depth + PCTRIE_LEVEL_BITS, PCTRIE_LEVEL_BITS,
++			 len, leaf);
++}
++
++/* Write a leaf in the root slots of a route no longer than the root bits. */
++static void
++leaf_write_root(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t leaf)
++{
++	uint32_t first = len != 0 ? pctrie_root_index(key, t->root_shift) : 0;
++
++	leaf_write_slots(t->root, first, first + (UINT32_C(1) << (t->root_bits - len)),
++			 t->root_bits, t->root_bits, len, leaf);
++}
++
++/*
++ * Adding a route.
++ */
++
++/*
++ * The entry of a slot at the given depth that only holds the route key/len,
++ * longer than depth: a group for each key byte the route reads from there
++ * on, each in the slot of the key byte in the group above. inherit is the
++ * leaf of the addresses the route does not cover.
++ */
++static uint64_t
++branch_new(struct pctrie_pool *p, const uint8_t *key, unsigned int len,
++	   unsigned int depth, uint64_t inherit, uint64_t leaf)
++{
++	unsigned int byte_idx = (len - 1) / PCTRIE_LEVEL_BITS;
++	struct pctrie_group *g;
++	unsigned int first, i;
++
++	/* the group of the last byte of the route: the slots it covers */
++	g = group_new(p, inherit);
++	first = key[byte_idx];
++	for (i = first; i < first + (1u << (PCTRIE_LEVEL_BITS * (byte_idx + 1) - len)); i++)
++		pctrie_slot_init(&g->slots[i], leaf);
++
++	/* a group for each byte above, up to the byte at depth */
++	while (byte_idx > depth / PCTRIE_LEVEL_BITS) {
++		uint64_t below = GROUP_ENTRY(g);
++
++		byte_idx--;
++		g = group_new(p, inherit);
++		pctrie_slot_init(&g->slots[key[byte_idx]], below);
++	}
++
++	return GROUP_ENTRY(g);
++}
++
++/* Add the route key/len, or change its next hop: the pool owns its nodes. */
++void
++pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t nh)
++{
++	const uint64_t leaf = PCTRIE_LEAF(nh, len);
++	pctrie_slot_t *slot;
++	unsigned int depth;
++
++	if (len <= t->root_bits) {
++		leaf_write_root(t, key, len, leaf);
++		return;
++	}
++
++	slot = &t->root[pctrie_root_index(key, t->root_shift)];
++	depth = t->root_bits;
++	for (;;) {
++		uint64_t e = pctrie_load(slot);
++		struct pctrie_group *g;
++
++		if (len == depth) {
++			/* the route ends at this slot */
++			leaf_write(slot, depth, len, leaf);
++			return;
++		}
++
++		if (PCTRIE_TAG(e) == PCTRIE_T_LEAF) {
++			pctrie_slot_publish(slot, branch_new(&t->pool, key, len, depth, e, leaf));
++			return;
++		}
++
++		g = PCTRIE_PTR(e);
++		if (len < depth + PCTRIE_LEVEL_BITS) {
++			leaf_write_group(g, key, len, depth, leaf);
++			return;
++		}
++
++		slot = &g->slots[key[depth / PCTRIE_LEVEL_BITS]];
++		depth += PCTRIE_LEVEL_BITS;
++	}
++}
+diff --git a/lib/fib/rte_fib.c b/lib/fib/rte_fib.c
+index 7be9d42913..e04e0e2fa6 100644
+--- a/lib/fib/rte_fib.c
++++ b/lib/fib/rte_fib.c
+@@ -122,6 +122,7 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
+ 
+ 		fib->lookup = (fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0 ?
+ 			      pctrie_lookup_bulk4_be : pctrie_lookup_bulk4;
++		fib->modify = pctrie4_modify;
+ 		return 0;
+ 	default:
+ 		return -EINVAL;
+diff --git a/lib/fib/rte_fib6.c b/lib/fib/rte_fib6.c
+index 52cf8597fe..b175c8f8a4 100644
+--- a/lib/fib/rte_fib6.c
++++ b/lib/fib/rte_fib6.c
+@@ -119,6 +119,7 @@ init_dataplane(struct rte_fib6 *fib, __rte_unused int socket_id,
+ 			return -rte_errno;
+ 
+ 		fib->lookup = pctrie_lookup_bulk6;
++		fib->modify = pctrie6_modify;
+ 		return 0;
+ 	default:
+ 		return -EINVAL;
+-- 
+2.43.0
+

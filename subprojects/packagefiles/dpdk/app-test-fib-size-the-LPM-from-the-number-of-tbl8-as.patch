@@ -1,0 +1,46 @@
+From 8092352fd2cdc9bd056746479c8c5adc13d66e1a Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Tue, 15 Dec 2026 08:09:48 +0100
+Subject: [PATCH dpdk 10/17] app/test-fib: size the LPM from the number of tbl8
+ asked
+
+With -c, the LPM that checks the results gets RTE_MAX(-g, num_tbl8)
+tbl8, where num_tbl8 is read from the dir24_8 or trie member of the
+configuration union. That value is -g capped by the size of the next
+hops, so the result is always -g, and the next patch stores the
+configuration of a path-compressed trie in the same union.
+
+Give -g to the LPM.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test-fib/main.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/app/test-fib/main.c b/app/test-fib/main.c
+index 793eb31204..3f5337a95f 100644
+--- a/app/test-fib/main.c
++++ b/app/test-fib/main.c
+@@ -913,8 +913,7 @@ run_v4(void)
+ 
+ 	if (config.flags & CMP_FLAG) {
+ 		lpm_conf.max_rules = config.nb_routes * 2;
+-		lpm_conf.number_tbl8s = RTE_MAX(conf.dir24_8.num_tbl8,
+-			config.tbl8);
++		lpm_conf.number_tbl8s = config.tbl8;
+ 
+ 		lpm = rte_lpm_create("test_lpm", -1, &lpm_conf);
+ 		if (lpm == NULL) {
+@@ -1109,8 +1108,7 @@ run_v6(void)
+ 
+ 	if (config.flags & CMP_FLAG) {
+ 		lpm_conf.max_rules = config.nb_routes * 2;
+-		lpm_conf.number_tbl8s = RTE_MAX(conf.trie.num_tbl8,
+-			config.tbl8);
++		lpm_conf.number_tbl8s = config.tbl8;
+ 
+ 		lpm = rte_lpm6_create("test_lpm", -1, &lpm_conf);
+ 		if (lpm == NULL) {
+-- 
+2.43.0
+
