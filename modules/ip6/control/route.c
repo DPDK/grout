@@ -89,7 +89,9 @@ static struct rte_fib6 *create_fib6(const struct iface *vrf) {
 
 	if (conf.type != RTE_FIB6_DUMMY) {
 		struct rte_fib6_rcu_config rcu_config = {
-			.v = gr_datapath_rcu(), .mode = RTE_FIB6_QSBR_MODE_DQ
+			.v = gr_datapath_rcu(),
+			.mode = RTE_FIB6_QSBR_MODE_DQ,
+			.dq_size = conf.trie.num_tbl8,
 		};
 		ret = rte_fib6_rcu_qsbr_add(fib, &rcu_config);
 		if (ret < 0) {
