@@ -1,0 +1,995 @@
+From 696e1684150fca7540f20225254ca591417a1371 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Mon, 14 Dec 2026 22:31:34 +0100
+Subject: [PATCH dpdk 17/17] fib: give the unused path-compressed trie memory
+ back
+
+A FIB of type PCTRIE kept every chunk it had taken: once it had held a
+large routing table, it kept that memory after its routes were deleted.
+
+The chunk allocator takes objects from the lowest chunk that has free
+ones, so that the highest chunks empty first. Add fib_chunks_shrink()
+to it: it gives back to the EAL heap the chunks whose objects are all
+free, highest first, while the spare chunks and the objects its caller
+asks for stay. It only walks the chunks when one of them can be given
+back.
+
+With 4 objects a chunk and one spare chunk asked for:
+
+  chunk  objects (x: taken, .: free)   after fib_chunks_shrink()
+    0    [x][.][.][.]                  kept
+    1    [.][.][.][.]                  kept                         (1)
+    2    [x][x][.][.]                  kept
+    3    [.][.][.][.]                  given back                   (2)
+    4    [x][.][.][.]                  kept
+
+  (1) the spare chunk: the lowest whose objects are all free
+  (2) each object keeps the index of its chunk, so chunk 4 keeps its
+      index: chunk 3 leaves a hole in the table of chunks, filled by
+      the next chunk taken
+
+At the end of each update, the trie gives back the chunks whose nodes
+are all free, with three exceptions:
+
+  - it keeps as many nodes as the routes of the FIB may need, hidden
+    ones included, plus half a chunk: routes that come and go around
+    the limit of a chunk do not take and give back a chunk each time;
+  - it keeps one empty chunk of each kind of node for the next updates;
+  - a chunk whose nodes wait for the readers is not empty yet: it goes
+    with the first update after their grace period.
+
+An add that is refused a chunk first gives back the margin and the
+empty chunks of the first two exceptions, of every kind, then asks
+again: whether an add fits at the limit of the FIB does not depend on
+the adds refused before it.
+
+Nodes are never moved, so a chunk stays as long as one of its nodes is
+in use: after random deletes, a FIB may hold much more memory than its
+nodes take.
+
+The deletes of test-fib get 2 to 14% slower.
+
+Test that the allocator gives the highest empty chunks back first,
+that the next chunk taken fills the lowest hole and that no chunk stays
+without a spare one asked for. Test that the memory
+of the trie goes back when the routes go, that routes that come and go
+do not take and give back a chunk at each update, and that a chunk with
+nodes waiting for a reader goes after its quiescent state. Test that
+an add refused at the limit changes nothing for the adds that follow,
+and that the chunks emptied by a grace period go before an add is
+refused. The audit now checks the reserve with the nodes of one add,
+as the pool keeps it when it gives chunks back.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_fib_chunks.c        |  46 ++++-
+ app/test/test_fib_pctrie.c        | 294 +++++++++++++++++++++++++++++-
+ doc/guides/prog_guide/fib_lib.rst |  17 +-
+ lib/fib/fib_chunks.c              | 114 ++++++++++--
+ lib/fib/fib_chunks.h              |  37 +++-
+ lib/fib/pctrie.h                  |   3 +
+ lib/fib/pctrie_audit.c            |  15 +-
+ lib/fib/pctrie_pool.c             |  45 ++++-
+ lib/fib/rte_fib_pctrie.h          |   5 +-
+ 9 files changed, 531 insertions(+), 45 deletions(-)
+
+diff --git a/app/test/test_fib_chunks.c b/app/test/test_fib_chunks.c
+index b4b77a74a2..bd480b1ba7 100644
+--- a/app/test/test_fib_chunks.c
++++ b/app/test/test_fib_chunks.c
+@@ -19,6 +19,7 @@
+ #define NB_CHUNKS       200     /* more than the bits of a word of the bitset */
+ #define NEAR_CHUNK      10      /* a chunk in the first word of the bitset */
+ #define FAR_CHUNK       100     /* a chunk in the second word of the bitset */
++#define NB_GIVEN        10      /* chunks given back by a shrink with a minimum */
+ 
+ /* Chunks taken from the system, and free objects among theirs. */
+ static int
+@@ -110,10 +111,11 @@ test_take_put(void)
+ 
+ /*
+  * More chunks than one word of the bitset holds: the objects still come from
+- * the lowest chunk with free ones.
++ * the lowest chunk with free ones, the highest empty chunks are given back
++ * first, and a chunk given back leaves an entry that the next chunk takes.
+  */
+ static int
+-test_many_chunks(void)
++test_shrink(void)
+ {
+ 	struct fib_chunks_conf conf = { .obj_size = BIG, .objs_per_chunk = 1 };
+ 	const uint32_t n = NB_CHUNKS;
+@@ -147,9 +149,45 @@ test_many_chunks(void)
+ 		    "object not taken from the lowest chunk");
+ 	fib_chunks_put(&a, o[1], 1);
+ 
++	/* nothing is given back when fewer objects than asked would stay */
++	TEST_ASSERT_EQUAL(a.nb_empty_chunks, n / 2, "%u empty chunks",
++			  a.nb_empty_chunks);
++	fib_chunks_shrink(&a, n, 1);
++	TEST_ASSERT_SUCCESS(expect(&a, n, n / 2), "chunks given back below the minimum");
++
++	/* the highest empty chunks go first, down to the minimum */
++	fib_chunks_shrink(&a, n - NB_GIVEN, 1);
++	TEST_ASSERT_SUCCESS(expect(&a, n - NB_GIVEN, n / 2 - NB_GIVEN),
++			    "%u chunks not given back", NB_GIVEN);
++	/* the empty chunks have the odd indexes */
++	TEST_ASSERT(!fib_chunks_is_valid_chunk(&a, n - 1) &&
++		    !fib_chunks_is_valid_chunk(&a, n - 2 * NB_GIVEN + 1) &&
++		    fib_chunks_is_valid_chunk(&a, n - 2 * NB_GIVEN - 1),
++		    "not the highest chunks given back");
++
++	/* without a minimum, the spare empty chunk stays: the lowest */
++	fib_chunks_shrink(&a, 0, 1);
++	TEST_ASSERT_SUCCESS(expect(&a, n / 2 + 1, 1), "one empty chunk kept");
++	TEST_ASSERT_EQUAL(a.nb_empty_chunks, 1, "%u empty chunks",
++			  a.nb_empty_chunks);
++	TEST_ASSERT(fib_chunks_is_valid_chunk(&a, 0) && fib_chunks_is_valid_chunk(&a, 1) &&
++		    !fib_chunks_is_valid_chunk(&a, 3) && !fib_chunks_is_valid_chunk(&a, n),
++		    "chunks given back still there");
++	TEST_ASSERT_EQUAL(a.chunks_end, n - 1, "entries after the last chunk");
++
++	/* the next chunk takes the lowest index given back, the second odd one */
++	TEST_ASSERT_SUCCESS(fib_chunks_alloc_chunk(&a), "no chunk");
++	TEST_ASSERT(fib_chunks_is_valid_chunk(&a, 3), "new chunk not at index 3");
++	TEST_ASSERT_SUCCESS(expect(&a, n / 2 + 2, 2), "one more chunk");
++
+ 	for (i = 0; i < n; i += 2)
+ 		fib_chunks_put(&a, o[i], i);
+-	TEST_ASSERT_SUCCESS(expect(&a, n, n), "all free");
++	TEST_ASSERT_SUCCESS(expect(&a, n / 2 + 2, n / 2 + 2), "all free");
++
++	/* without a spare chunk, every empty chunk is given back */
++	fib_chunks_shrink(&a, 0, 0);
++	TEST_ASSERT_SUCCESS(expect(&a, 0, 0), "empty chunks kept");
++	TEST_ASSERT_EQUAL(a.chunks_end, 0, "entries after the last chunk");
+ 	fib_chunks_free(&a);
+ 	return TEST_SUCCESS;
+ }
+@@ -180,7 +218,7 @@ static struct unit_test_suite fib_chunks_tests = {
+ 	.unit_test_cases = {
+ 		TEST_CASE(test_init),
+ 		TEST_CASE(test_take_put),
+-		TEST_CASE(test_many_chunks),
++		TEST_CASE(test_shrink),
+ 		TEST_CASE(test_audit),
+ 		TEST_CASES_END()
+ 	}
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+index f2271c7e23..deef5f3059 100644
+--- a/app/test/test_fib_pctrie.c
++++ b/app/test/test_fib_pctrie.c
+@@ -2402,7 +2402,8 @@ test_defaults(void)
+ 
+ /*
+  * A FIB takes memory chunk by chunk when nodes are needed, and without a
+- * limit an add never runs out of nodes.
++ * limit an add never runs out of nodes. Once the routes are deleted, it only
++ * keeps one chunk of each kind of node.
+  */
+ static int
+ test_pool_grow(void)
+@@ -2440,11 +2441,297 @@ test_pool_grow(void)
+ 	}
+ 
+ 	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "after the deletes");
++	TEST_ASSERT(tfib_size(&f) <= 2 * CHUNK_MAX, "%" PRIu64 " bytes kept",
++		    tfib_size(&f));
+ 	tfib_free(&f);
+ 
+ 	return TEST_SUCCESS;
+ }
+ 
++/* Add or delete lone /128 routes, one skip each, in distinct root slots. */
++static int
++lone_routes(struct tfib *f, unsigned int first, unsigned int n, bool add)
++{
++	uint8_t key[KEY_MAX];
++	unsigned int i;
++
++	key_from_hex(key, "20010db8000000000000000000000001");
++	for (i = first; i < first + n; i++) {
++		key_set_index(key, 0x20, i);
++		if (add)
++			TEST_ASSERT_SUCCESS(tfib_add(f, key, 128, 1), "add %u failed", i);
++		else
++			TEST_ASSERT_SUCCESS(tfib_del(f, key, 128), "delete %u failed", i);
++	}
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * The chunks whose nodes are all free are given back to the system, but one
++ * of each kind: a route added and deleted again and again does not take and
++ * give back a chunk each time.
++ */
++static int
++test_pool_shrink(void)
++{
++	uint64_t size, spare;
++	unsigned int i;
++	struct tfib f;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, GROW_ROUTES, true), "add");
++	size = tfib_size(&f);
++	TEST_ASSERT(size >= GROW_ROUTES * PCTRIE_SKIP_SIZE,
++		    "%" PRIu64 " bytes taken", size);
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, GROW_ROUTES, false), "delete");
++	spare = tfib_size(&f);
++	TEST_ASSERT(spare <= 2 * CHUNK_MAX, "%" PRIu64 " bytes kept", spare);
++	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
++
++	for (i = 0; i < 10; i++) {
++		TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 1, true), "add");
++		TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 1, false), "delete");
++		TEST_ASSERT_EQUAL(tfib_size(&f), spare,
++				  "memory taken and given back by one route");
++	}
++
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/* The key of lone route i, or of the route that makes a group with it. */
++static void
++pair_key(uint8_t *key, unsigned int i, unsigned int which)
++{
++	key_from_hex(key, "20010db8000000000000000000000001");
++	key_set_index(key, 0x20, i);
++	key[2] ^= which * 0x80;
++}
++
++/*
++ * Routes added and deleted again and again do not make the FIB take and give
++ * back a chunk at each update, wherever the counts of nodes stand against the
++ * size of a chunk.
++ */
++static int
++test_pool_shrink_flap(void)
++{
++	unsigned int i, j, step, cyc, changes;
++	uint8_t key[KEY_MAX];
++	struct tfib f;
++	uint64_t size;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
++			    "FIB create failed");
++	for (i = 0; i < 2 * 2000; i++) {
++		pair_key(key, i / 2, i % 2);
++		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 1), "add failed");
++	}
++
++	/* each step adds a pair of routes: a group and two skips more */
++	for (step = 0; step < 400; step++) {
++		changes = 0;
++		size = tfib_size(&f);
++		for (cyc = 0; cyc < 10; cyc++) {
++			for (j = 0; j < 4; j++) {
++				pair_key(key, 3000, j % 2);
++				if (j < 2)
++					TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 2),
++							    "add failed");
++				else
++					TEST_ASSERT_SUCCESS(tfib_del(&f, key, 128),
++							    "delete failed");
++				changes += tfib_size(&f) != size;
++				size = tfib_size(&f);
++			}
++		}
++
++		TEST_ASSERT(changes <= 2,
++			    "step %u: %u chunks taken or given back in 40 updates",
++			    step, changes);
++		for (j = 0; j < 2; j++) {
++			pair_key(key, 4000 + step, j);
++			TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 3), "add failed");
++		}
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * The nodes waiting for a reader keep their chunk, given back once the reader
++ * has reported a quiescent state, at the next update.
++ */
++static int
++test_pool_shrink_rcu(void)
++{
++	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
++	struct pctrie_audit audit;
++	unsigned int worker;
++	struct tfib f;
++	int ret;
++
++	rcu.v = qs_create();
++	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
++	ret = hold_start(rcu.v, &worker);
++	if (ret != TEST_SUCCESS) {
++		rte_free(rcu.v);
++		return ret;
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
++
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, LONE_MAX, true), "add");
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, LONE_MAX, false), "delete");
++	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
++	TEST_ASSERT_EQUAL(audit.nb_waiting, LONE_MAX, "%" PRIu64 " nodes waiting",
++			  audit.nb_waiting);
++	TEST_ASSERT(tfib_size(&f) >= LONE_MAX * PCTRIE_SKIP_SIZE,
++		    "chunks of waiting nodes given back");
++
++	/* left: the chunk of the new route, and one empty chunk of each kind */
++	hold_stop(worker);
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 1, true), "add");
++	TEST_ASSERT(tfib_size(&f) <= 3 * CHUNK_MAX,
++		    "%" PRIu64 " bytes kept after the grace period", tfib_size(&f));
++	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
++	TEST_ASSERT_EQUAL(audit.nb_waiting, 0, "%" PRIu64 " nodes waiting after the grace period",
++			  audit.nb_waiting);
++
++	tfib_free(&f);
++	rte_free(rcu.v);
++
++	return TEST_SUCCESS;
++}
++
++/* Add or delete /20 routes, one group each, in distinct root slots. */
++static int
++group_routes(struct tfib *f, unsigned int first, unsigned int n, bool add)
++{
++	uint8_t key[KEY_MAX];
++	unsigned int i;
++
++	key_from_hex(key, "60001000");
++	for (i = first; i < first + n; i++) {
++		key_set_index(key, 0x60, i);
++		if (add)
++			TEST_ASSERT_SUCCESS(tfib_add(f, key, 20, 1), "add %u failed", i);
++		else
++			TEST_ASSERT_SUCCESS(tfib_del(f, key, 20), "delete %u failed", i);
++	}
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * Routes that leave a FIB of the smallest size one chunk away from its limit:
++ * with the 2 groups an add may take, 2 chunks of groups, and with the groups
++ * and the 3 skips an add may take, all the skips of a chunk but one.
++ */
++#define LIMIT_GROUPS    30
++#define LIMIT_SKIPS     222
++
++/*
++ * An add refused at the limit leaves nothing behind: the adds that follow
++ * succeed as on a FIB that was never refused one.
++ */
++static int
++test_pool_limit_refused_add(void)
++{
++	static const char * const names[] = { "pctrie_refused", "pctrie_twin" };
++	struct tfib f[RTE_DIM(names)];
++	uint8_t key[KEY_MAX];
++	unsigned int i;
++
++	for (i = 0; i < RTE_DIM(f); i++) {
++		TEST_ASSERT_SUCCESS(tfib_create(&f[i], names[i], true, 16,
++						RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH),
++				    "FIB create failed");
++		TEST_ASSERT_SUCCESS(group_routes(&f[i], 0, LIMIT_GROUPS, true), "add");
++		TEST_ASSERT_SUCCESS(lone_routes(&f[i], 0, LIMIT_SKIPS, true), "add");
++	}
++
++	/* a group and a skip more: the chunk of groups fits, not the chunk of skips */
++	key_from_hex(key, "40000110");
++	TEST_ASSERT_EQUAL(tfib_add(&f[0], key, 28, 1), -ENOSPC, "add not refused");
++
++	/* the second route takes a chunk of skips */
++	for (i = 0; i < RTE_DIM(f); i++) {
++		TEST_ASSERT_SUCCESS(lone_routes(&f[i], LIMIT_SKIPS, 2, true),
++				    "add after a refused add");
++		TEST_ASSERT_SUCCESS(tfib_audit(&f[i], NULL), "audit failed");
++	}
++
++	TEST_ASSERT_EQUAL(tfib_size(&f[0]), tfib_size(&f[1]),
++			  "%" PRIu64 " bytes after a refused add, %" PRIu64 " without",
++			  tfib_size(&f[0]), tfib_size(&f[1]));
++	for (i = 0; i < RTE_DIM(f); i++)
++		tfib_free(&f[i]);
++
++	return TEST_SUCCESS;
++}
++
++/* Routes whose groups a reader makes wait in test_pool_limit_rcu(). */
++#define LIMIT_HELD      18
++
++/*
++ * At the limit, the chunks left empty by the nodes that waited for a reader
++ * are given back before an add is refused.
++ */
++static int
++test_pool_limit_rcu(void)
++{
++	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
++	/* 3 chunks of groups, and all the skips of a chunk */
++	const unsigned int nb_groups = LIMIT_GROUPS + 2;
++	const unsigned int nb_skips = LIMIT_SKIPS - 1;
++	struct pctrie_audit audit;
++	unsigned int worker;
++	struct tfib f;
++	int ret;
++
++	rcu.v = qs_create();
++	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
++	ret = hold_start(rcu.v, &worker);
++	if (ret != TEST_SUCCESS) {
++		rte_free(rcu.v);
++		return ret;
++	}
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, RTE_FIB_PCTRIE_MIN_SIZE,
++					DEF_NH), "FIB create failed");
++	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
++	TEST_ASSERT_SUCCESS(group_routes(&f, 0, nb_groups, true), "add");
++	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, nb_skips, true), "add");
++
++	/* the groups removed wait in their chunks, and leave room for as many skips */
++	TEST_ASSERT_SUCCESS(group_routes(&f, nb_groups - LIMIT_HELD, LIMIT_HELD, false),
++			    "delete");
++	TEST_ASSERT_SUCCESS(lone_routes(&f, nb_skips, LIMIT_HELD, true), "add");
++	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
++	TEST_ASSERT_EQUAL(audit.nb_waiting, LIMIT_HELD, "%" PRIu64 " nodes waiting",
++			  audit.nb_waiting);
++
++	/* one skip more takes a chunk, which fits once two chunks of groups are given back */
++	hold_stop(worker);
++	TEST_ASSERT_SUCCESS(lone_routes(&f, nb_skips + LIMIT_HELD, 1, true),
++			    "add refused with empty chunks");
++	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
++
++	tfib_free(&f);
++	rte_free(rcu.v);
++
++	return TEST_SUCCESS;
++}
++
+ /*
+  * A small universe of prefixes, dense around the byte boundaries: few byte
+  * values, among which two that differ in their first bit, lengths right
+@@ -3158,6 +3445,11 @@ static struct unit_test_suite fib_pctrie_tests = {
+ 		TEST_CASE(test_rcu_reader_ip4),
+ 		TEST_CASE(test_defaults),
+ 		TEST_CASE(test_pool_grow),
++		TEST_CASE(test_pool_shrink),
++		TEST_CASE(test_pool_shrink_flap),
++		TEST_CASE(test_pool_shrink_rcu),
++		TEST_CASE(test_pool_limit_refused_add),
++		TEST_CASE(test_pool_limit_rcu),
+ 		TEST_CASE(test_hide),
+ 		TEST_CASE(test_hide_default),
+ 		TEST_CASE(test_short_routes),
+diff --git a/doc/guides/prog_guide/fib_lib.rst b/doc/guides/prog_guide/fib_lib.rst
+index 81610c3368..3e3ec65f4f 100644
+--- a/doc/guides/prog_guide/fib_lib.rst
++++ b/doc/guides/prog_guide/fib_lib.rst
+@@ -185,14 +185,26 @@ whose zeroes give the defaults:
+ 
+ The FIB takes memory by chunks of 16 groups, 256 skips or 16 wide skips,
+ about 33 KB, 16 KB and 3 KB, when nodes are needed,
+-up to its limit if any, and keeps it.
++up to its limit if any.
+ The limit counts the chunks of every kind, full or not:
+ an add can fail with ``-ENOSPC`` while another kind has free nodes.
++It gives back the chunks whose nodes are all free,
++but one of each kind and those holding the nodes the deletes may need,
++with a margin of half the nodes of a chunk, so that routes that come and go
++do not take and give back a chunk at each update.
++An add that is refused a chunk first gives back that margin
++and the chunks kept for later, of every kind, then asks again.
++Nodes are never moved: a chunk keeps its memory while one of its nodes is in use.
++Nodes removed while lookups may still read them
++keep their chunk until an update finds that the readers
++have reported a quiescent state:
++until then, an add can fail with ``-ENOSPC`` at the limit.
+ The FIB owns the nodes that all its routes would take if none were hidden,
+ a skip for each of their groups,
+ and a wide skip for each route that can end inside a skip,
+ so that showing a hidden route never fails
+ when its covering route goes or changes its next hop.
++It does not give their memory back, even when few of them are in use.
+ An add leaves the FIB unchanged when the FIB cannot own
+ the nodes of the new route and keep free, on top of them,
+ the nodes of the largest add, 2 groups, 3 skips and 2 wide skips.
+@@ -216,8 +228,9 @@ the thread that updates a FIB must not be an online reader
+ of its RCU QSBR variable.
+ 
+ Without an RCU QSBR variable, a node removed by an update
+-is free again before the update returns, and may be reused:
++is free again before the update returns, and may be reused or given back:
+ no lookup may run on the FIB while it is updated.
++A lookup would read freed memory.
+ 
+ 
+ Use cases
+diff --git a/lib/fib/fib_chunks.c b/lib/fib/fib_chunks.c
+index 9dc3d3c508..7b5fbcc7c2 100644
+--- a/lib/fib/fib_chunks.c
++++ b/lib/fib/fib_chunks.c
+@@ -35,17 +35,26 @@ find_free_chunk(const struct fib_chunks *a, uint32_t from)
+ {
+ 	ssize_t bit;
+ 
+-	if (from >= a->nb_chunks)
++	if (from >= a->chunks_end)
+ 		return FIB_CHUNK_NONE;
+ 
+-	bit = rte_bitset_find_set(a->free_map, a->nb_chunks, from,
+-				  a->nb_chunks - from);
++	bit = rte_bitset_find_set(a->free_map, a->chunks_end, from,
++				  a->chunks_end - from);
+ 	if (bit < 0)
+ 		return FIB_CHUNK_NONE;
+ 
+ 	return bit;
+ }
+ 
++/* The index chunk is the one of a chunk whose objects are all free. */
++static bool
++chunk_is_empty(const struct fib_chunks *a, uint32_t chunk)
++{
++	const struct fib_chunk *c = &a->chunks[chunk];
++
++	return c->mem != NULL && c->nb_free_objs == a->conf.objs_per_chunk;
++}
++
+ RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_put)
+ void
+ fib_chunks_put(struct fib_chunks *a, struct fib_chunk_obj *obj, uint32_t chunk)
+@@ -58,6 +67,8 @@ fib_chunks_put(struct fib_chunks *a, struct fib_chunk_obj *obj, uint32_t chunk)
+ 
+ 	if (c->nb_free_objs == 1)
+ 		rte_bitset_set(a->free_map, chunk);
++	if (chunk_is_empty(a, chunk))
++		a->nb_empty_chunks++;
+ 	if (chunk < a->first_free)
+ 		a->first_free = chunk;
+ }
+@@ -91,7 +102,7 @@ fib_chunks_free(struct fib_chunks *a)
+ {
+ 	uint32_t i;
+ 
+-	for (i = 0; i < a->nb_chunks; i++)
++	for (i = 0; i < a->chunks_end; i++)
+ 		rte_free(a->chunks[i].mem);
+ 
+ 	rte_free(a->chunks);
+@@ -129,11 +140,27 @@ table_grow(struct fib_chunks *a)
+ 	return 0;
+ }
+ 
++/* The index for a new chunk: the one of a chunk given back, or the next one. */
++static uint32_t
++find_unused_index(const struct fib_chunks *a)
++{
++	uint32_t chunk;
++
++	if (a->nb_chunks == a->chunks_end)
++		return a->chunks_end;
++
++	for (chunk = 0; chunk < a->chunks_end; chunk++)
++		if (a->chunks[chunk].mem == NULL)
++			break;
++
++	return chunk;
++}
++
+ RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_alloc_chunk)
+ int
+ fib_chunks_alloc_chunk(struct fib_chunks *a)
+ {
+-	uint32_t chunk = a->nb_chunks;
++	uint32_t chunk = find_unused_index(a);
+ 	uint8_t *mem;
+ 	uint32_t i;
+ 	int ret;
+@@ -151,6 +178,8 @@ fib_chunks_alloc_chunk(struct fib_chunks *a)
+ 
+ 	a->chunks[chunk] = (struct fib_chunk){ .mem = mem };
+ 	a->nb_chunks++;
++	if (chunk == a->chunks_end)
++		a->chunks_end++;
+ 
+ 	/* cut the chunk into objects, all free */
+ 	for (i = 0; i < a->conf.objs_per_chunk; i++)
+@@ -171,6 +200,8 @@ fib_chunks_get(struct fib_chunks *a, uint32_t *chunk)
+ 
+ 	*chunk = a->first_free;
+ 	c = &a->chunks[*chunk];
++	if (chunk_is_empty(a, *chunk))
++		a->nb_empty_chunks--;
+ 
+ 	o = SLIST_FIRST(&c->free);
+ 	SLIST_REMOVE_HEAD(&c->free, next);
+@@ -186,6 +217,52 @@ fib_chunks_get(struct fib_chunks *a, uint32_t *chunk)
+ 	return o;
+ }
+ 
++/* Give a chunk whose objects are all free back to the EAL heap. */
++static void
++free_chunk(struct fib_chunks *a, uint32_t chunk)
++{
++	struct fib_chunk *c = &a->chunks[chunk];
++
++	a->nb_free_objs -= c->nb_free_objs;
++	a->nb_empty_chunks--;
++	a->nb_chunks--;
++	rte_bitset_clear(a->free_map, chunk);
++
++	rte_free(c->mem);
++	*c = (struct fib_chunk){ .mem = NULL };
++
++	if (a->first_free == chunk)
++		a->first_free = find_free_chunk(a, chunk + 1);
++
++	while (a->chunks_end > 0 && a->chunks[a->chunks_end - 1].mem == NULL)
++		a->chunks_end--;
++}
++
++/* A chunk can be given back: nb_spare_chunks empty ones stay, and min_objs objects. */
++static bool
++can_shrink(const struct fib_chunks *a, uint64_t min_objs, uint32_t nb_spare_chunks)
++{
++	if (a->nb_empty_chunks <= nb_spare_chunks)
++		return false;
++
++	/* at least one chunk here: the subtraction cannot wrap */
++	return fib_chunks_obj_count(a) - a->conf.objs_per_chunk >= min_objs;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_shrink)
++void
++fib_chunks_shrink(struct fib_chunks *a, uint64_t min_objs, uint32_t nb_spare_chunks)
++{
++	uint32_t chunk = a->chunks_end;
++
++	/* the chunks are only walked when one of them can be given back */
++	while (chunk > 0 && can_shrink(a, min_objs, nb_spare_chunks)) {
++		chunk--;
++		if (chunk_is_empty(a, chunk))
++			free_chunk(a, chunk);
++	}
++}
++
+ /* The free objects of the chunk of index chunk, or -1 if one is not in it. */
+ static int64_t
+ count_free_objs(const struct fib_chunks *a, uint32_t chunk)
+@@ -217,16 +294,19 @@ RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_audit)
+ int
+ fib_chunks_audit(const struct fib_chunks *a)
+ {
+-	uint32_t first_free = FIB_CHUNK_NONE;
++	uint32_t first_free = FIB_CHUNK_NONE, nb_empty_chunks = 0, nb_chunks = 0;
+ 	uint64_t nb_free_objs = 0;
+ 	int ret = 0;
+ 	uint32_t i;
+ 
+ 	/* count again the chunks and their free objects, from their free lists */
+-	for (i = 0; i < a->nb_chunks; i++) {
++	for (i = 0; i < a->chunks_end; i++) {
+ 		const struct fib_chunk *c = &a->chunks[i];
+ 		int64_t n;
+ 
++		if (c->mem == NULL)
++			continue;
++
+ 		n = count_free_objs(a, i);
+ 		if (n != c->nb_free_objs) {
+ 			FIB_LOG(ERR, "chunk %u: %" PRId64 " free objects in its list, "
+@@ -235,7 +315,10 @@ fib_chunks_audit(const struct fib_chunks *a)
+ 			continue;
+ 		}
+ 
++		nb_chunks++;
+ 		nb_free_objs += n;
++		if (n == a->conf.objs_per_chunk)
++			nb_empty_chunks++;
+ 		if (n != 0 && first_free == FIB_CHUNK_NONE)
+ 			first_free = i;
+ 	}
+@@ -248,11 +331,20 @@ fib_chunks_audit(const struct fib_chunks *a)
+ 		}
+ 	}
+ 
++	/* the last index in use is the one of a chunk */
++	if (a->chunks_end != 0 && a->chunks[a->chunks_end - 1].mem == NULL) {
++		FIB_LOG(ERR, "chunk indexes left after the last chunk");
++		ret = -EINVAL;
++	}
++
+ 	/* the counters match what was counted again */
+-	if (nb_free_objs != a->nb_free_objs || first_free != a->first_free) {
+-		FIB_LOG(ERR, "counted again %" PRIu64 " free objects, first free %u; "
+-			"the counters say %" PRIu64 ", %u", nb_free_objs, first_free,
+-			a->nb_free_objs, a->first_free);
++	if (nb_chunks != a->nb_chunks || nb_free_objs != a->nb_free_objs ||
++	    nb_empty_chunks != a->nb_empty_chunks || first_free != a->first_free) {
++		FIB_LOG(ERR, "counted again %u chunks, %" PRIu64 " free objects, "
++			"%u empty chunks, first free %u; the counters say %u, %"
++			PRIu64 ", %u, %u", nb_chunks, nb_free_objs, nb_empty_chunks,
++			first_free, a->nb_chunks, a->nb_free_objs,
++			a->nb_empty_chunks, a->first_free);
+ 		ret = -EINVAL;
+ 	}
+ 
+diff --git a/lib/fib/fib_chunks.h b/lib/fib/fib_chunks.h
+index 149aa874e3..7a2aa5ed3a 100644
+--- a/lib/fib/fib_chunks.h
++++ b/lib/fib/fib_chunks.h
+@@ -15,7 +15,8 @@
+ /*
+  * Objects of one size, cut from chunks of memory taken from the EAL heap when
+  * objects are needed. A chunk keeps its own free objects. Objects are taken
+- * from the lowest chunk that has free ones.
++ * from the lowest chunk that has free ones. A chunk whose objects are all
++ * free can be given back.
+  *
+  * A chunk starts on a cache line: objects of a size multiple of
+  * RTE_CACHE_LINE_MIN_SIZE are aligned on RTE_CACHE_LINE_MIN_SIZE.
+@@ -42,27 +43,40 @@ struct fib_chunk_obj {
+ };
+ 
+ struct fib_chunk {
+-	uint8_t *mem;                           /* the objects */
++	uint8_t *mem;                           /* NULL: given back to the EAL heap */
+ 	SLIST_HEAD(, fib_chunk_obj) free;       /* free objects */
+ 	uint32_t nb_free_objs;                  /* objects in free */
+ };
+ 
+-/* The table of chunks is made larger when nb_chunks reaches chunks_alloc. */
++/*
++ * The table of chunks, here with 3 chunks:
++ *
++ *   index     0        1         2          3       4 ... 63
++ *          [chunk]  [chunk]  [given back] [chunk]   never used
++ *          |<---------- chunks_end = 4 --------->|
++ *          |<------------------ chunks_alloc = 64 ------------------>|
++ *
++ * A chunk given back leaves a hole at its index (mem is NULL), as each object
++ * keeps the index of its chunk; the next chunk taken fills the lowest hole.
++ * The table is made larger when chunks_end reaches chunks_alloc.
++ */
+ struct fib_chunks {
+ 	struct fib_chunks_conf conf;    /* obj_size is rounded up */
+ 
+ 	/* the table of chunks, indexed by chunk index */
+ 	struct fib_chunk *chunks;
+-	uint32_t nb_chunks;             /* the indexes of the chunks are below it */
++	uint32_t nb_chunks;             /* chunks, not given back */
++	uint32_t chunks_end;            /* the indexes of the chunks are below it */
+ 	uint32_t chunks_alloc;          /* allocated entries of chunks and bits of free_map */
+ 
+ 	/* the free objects */
+ 	uint64_t *free_map;             /* an rte_bitset: bit i set when chunk i has free objects */
+ 	uint32_t first_free;            /* lowest chunk with free objects, or FIB_CHUNK_NONE */
++	uint32_t nb_empty_chunks;       /* chunks whose objects are all free */
+ 	uint64_t nb_free_objs;          /* free objects of all the chunks */
+ };
+ 
+-/* The chunks taken from the EAL heap. */
++/* The chunks taken from the EAL heap and not given back. */
+ static inline uint32_t
+ fib_chunks_count(const struct fib_chunks *a)
+ {
+@@ -97,11 +111,11 @@ fib_chunks_free_obj_count(const struct fib_chunks *a)
+ 	return a->nb_free_objs;
+ }
+ 
+-/* The index chunk is the one of a chunk. */
++/* The index chunk is the one of a chunk, not given back. */
+ static inline bool
+ fib_chunks_is_valid_chunk(const struct fib_chunks *a, uint32_t chunk)
+ {
+-	return chunk < a->nb_chunks;
++	return chunk < a->chunks_end && a->chunks[chunk].mem != NULL;
+ }
+ 
+ /* obj is an object of the chunk of index chunk. */
+@@ -154,6 +168,15 @@ __rte_internal
+ void
+ fib_chunks_put(struct fib_chunks *a, struct fib_chunk_obj *obj, uint32_t chunk);
+ 
++/*
++ * Give back to the EAL heap the chunks whose objects are all free, highest
++ * first, while nb_spare_chunks such chunks stay and the chunks left hold at
++ * least min_objs objects.
++ */
++__rte_internal
++void
++fib_chunks_shrink(struct fib_chunks *a, uint64_t min_objs, uint32_t nb_spare_chunks);
++
+ /* Check that the free objects of each chunk match the counters: 0 or -EINVAL. */
+ __rte_internal
+ int
+diff --git a/lib/fib/pctrie.h b/lib/fib/pctrie.h
+index c9eabf673e..1f86852467 100644
+--- a/lib/fib/pctrie.h
++++ b/lib/fib/pctrie.h
+@@ -433,6 +433,9 @@ pctrie_pool_put(struct pctrie_pool *p, void *node);
+ void
+ pctrie_pool_retire(struct pctrie_pool *p, void *node);
+ 
++uint64_t
++pctrie_pool_min_node_count(const struct pctrie_pool *p, unsigned int kind);
++
+ int
+ pctrie_pool_reserve(struct pctrie_pool *p);
+ 
+diff --git a/lib/fib/pctrie_audit.c b/lib/fib/pctrie_audit.c
+index 5fa5877594..ce0edb44de 100644
+--- a/lib/fib/pctrie_audit.c
++++ b/lib/fib/pctrie_audit.c
+@@ -313,13 +313,9 @@ audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
+ 		[PCTRIE_K_SKIP] = res->nb_skips - res->nb_wide_skips,
+ 		[PCTRIE_K_WIDE_SKIP] = res->nb_wide_skips,
+ 	};
+-	/* the nodes of each kind the pool owns at least, for all the routes */
+-	const uint64_t nb_needed[PCTRIE_NB_KINDS] = {
+-		[PCTRIE_K_GROUP] = nb_all_groups,
+-		[PCTRIE_K_SKIP] = nb_all_groups + nb_all_skips,
+-		[PCTRIE_K_WIDE_SKIP] = p->nb_inner_ends,
+-	};
+-	uint64_t nb_waiting = 0;
++	/* a route below the root has a node, and the pool was asked for its reserve */
++	const bool reserved = nb_all_groups + nb_all_skips != 0;
++	uint64_t nb_waiting = 0, nb_needed;
+ 	unsigned int kind;
+ 
+ 	/* the counters of all the routes match the RIB */
+@@ -353,10 +349,11 @@ audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
+ 		CHECK(ctx, nb_found[kind] == pool_used_count(p, kind),
+ 		      "%" PRIu64 " nodes of kind %u in the table, %" PRIu64
+ 		      " counted by the pool", nb_found[kind], kind, pool_used_count(p, kind));
+-		CHECK(ctx, fib_chunks_obj_count(&p->allocs[kind]) >= nb_needed[kind],
++		nb_needed = reserved ? pctrie_pool_min_node_count(p, kind) : 0;
++		CHECK(ctx, fib_chunks_obj_count(&p->allocs[kind]) >= nb_needed,
+ 		      "%" PRIu64 " nodes of kind %u owned, %" PRIu64
+ 		      " needed for all the routes: updates may fail",
+-		      fib_chunks_obj_count(&p->allocs[kind]), kind, nb_needed[kind]);
++		      fib_chunks_obj_count(&p->allocs[kind]), kind, nb_needed);
+ 		nb_waiting += p->counts[kind].nb_waiting;
+ 	}
+ 
+diff --git a/lib/fib/pctrie_pool.c b/lib/fib/pctrie_pool.c
+index 6b0b1c2a16..4c92e7f465 100644
+--- a/lib/fib/pctrie_pool.c
++++ b/lib/fib/pctrie_pool.c
+@@ -66,7 +66,7 @@ pool_alloc_chunk(struct pctrie_pool *p, unsigned int kind)
+  * No node of that kind is free. Take back the nodes the lookups are done
+  * with, all the removed nodes without lookups, then take a chunk, and wait for
+  * the lookups only when no chunk can be taken: the pool owns
+- * pool_min_node_count() nodes of each kind, so waiting is then enough.
++ * pctrie_pool_min_node_count() nodes of each kind, so waiting is then enough.
+  */
+ static void
+ pool_make_free(struct pctrie_pool *p, unsigned int kind)
+@@ -97,7 +97,7 @@ pctrie_pool_get(struct pctrie_pool *p, unsigned int kind)
+ 		obj = fib_chunks_get(&p->allocs[kind], &chunk);
+ 	}
+ 
+-	/* the pool owns pool_min_node_count() nodes of each kind */
++	/* the pool owns pctrie_pool_min_node_count() nodes of each kind */
+ 	RTE_VERIFY(obj != NULL);
+ 	node = container_of(obj, struct pctrie_node, free);
+ 	node->chunk = chunk;
+@@ -147,8 +147,8 @@ pctrie_pool_retire(struct pctrie_pool *p, void *node)
+  * The pool owns that much, plus what one add takes before the nodes it
+  * replaces are removed, which covers what one delete takes.
+  */
+-static uint64_t
+-pool_min_node_count(const struct pctrie_pool *p, unsigned int kind)
++uint64_t
++pctrie_pool_min_node_count(const struct pctrie_pool *p, unsigned int kind)
+ {
+ 	uint64_t groups = p->counts[PCTRIE_K_GROUP].nb_all;
+ 
+@@ -168,16 +168,36 @@ pool_missing_kind(const struct pctrie_pool *p)
+ 	unsigned int kind;
+ 
+ 	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
+-		if (fib_chunks_obj_count(&p->allocs[kind]) < pool_min_node_count(p, kind))
++		if (fib_chunks_obj_count(&p->allocs[kind]) < pctrie_pool_min_node_count(p, kind))
+ 			return kind;
+ 
+ 	return PCTRIE_NB_KINDS;
+ }
+ 
+ /*
+- * Take chunks until the pool owns pool_min_node_count() nodes of each kind,
+- * before an update changes the table: the writes of the update then never
+- * fail.
++ * Give back the chunks whose nodes are all free, while the pool owns
++ * pctrie_pool_min_node_count() nodes of each kind without them. With spare,
++ * one chunk of each kind also stays for the next updates, with a margin of
++ * half the nodes of a chunk.
++ */
++static void
++pool_shrink(struct pctrie_pool *p, bool spare)
++{
++	unsigned int kind;
++	uint32_t margin;
++
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++) {
++		margin = spare ? fib_chunks_objs_per_chunk(&p->allocs[kind]) / 2 : 0;
++		fib_chunks_shrink(&p->allocs[kind], pctrie_pool_min_node_count(p, kind) + margin,
++				  spare ? 1 : 0);
++	}
++}
++
++/*
++ * Take chunks until the pool owns pctrie_pool_min_node_count() nodes of each
++ * kind, before an update changes the table: the writes of the update then
++ * never fail. A chunk that cannot be taken is asked for again once the pool
++ * has given back the chunks it keeps for later, of any kind.
+  * Returns -ENOSPC when the pool is at its limit, -ENOMEM without memory.
+  */
+ int
+@@ -188,6 +208,11 @@ pctrie_pool_reserve(struct pctrie_pool *p)
+ 
+ 	while (kind != PCTRIE_NB_KINDS) {
+ 		ret = pool_alloc_chunk(p, kind);
++		if (ret != 0) {
++			pool_shrink(p, false);
++			ret = pool_alloc_chunk(p, kind);
++		}
++
+ 		if (ret != 0)
+ 			return ret;
+ 
+@@ -207,7 +232,7 @@ pctrie_pool_update_begin(struct pctrie_pool *p)
+ /*
+  * After an update: the nodes it removed wait for the lookups together, and are
+  * free at once when no lookup is declared or when the FIB waits for its
+- * lookups.
++ * lookups. Then the chunks whose nodes are all free are given back.
+  */
+ void
+ pctrie_pool_update_end(struct pctrie_pool *p)
+@@ -216,6 +241,8 @@ pctrie_pool_update_end(struct pctrie_pool *p)
+ 		rte_rcu_qsbr_list_synchronize(&p->wait, RTE_QSBR_THRID_INVALID);
+ 	else
+ 		rte_rcu_qsbr_list_seal(&p->wait);
++
++	pool_shrink(p, true);
+ }
+ 
+ /* From now on, the removed nodes wait for the lookups of v. */
+diff --git a/lib/fib/rte_fib_pctrie.h b/lib/fib/rte_fib_pctrie.h
+index e81bd873dc..8cb00099ae 100644
+--- a/lib/fib/rte_fib_pctrie.h
++++ b/lib/fib/rte_fib_pctrie.h
+@@ -13,8 +13,9 @@
+  *
+  * Lookups may run while such a FIB is updated only if an RCU QSBR variable
+  * is attached to it with rte_fib_rcu_qsbr_add() or rte_fib6_rcu_qsbr_add():
+- * without one, a node removed by an update is free again at once, and may
+- * be reused.
++ * without one, a node removed by an update is free again at once, and its
++ * memory may be given back to the EAL heap, so that no lookup may run during
++ * an update.
+  * An update may wait for the readers, whatever the RCU mode: the thread that
+  * updates a FIB must not be an online reader of its RCU QSBR variable.
+  * The dq_size, reclaim_thd and reclaim_max fields of the RCU configuration
+-- 
+2.43.0
+

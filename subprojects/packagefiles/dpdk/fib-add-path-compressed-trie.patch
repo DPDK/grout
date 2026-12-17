@@ -1,0 +1,971 @@
+From 295de6303208d586df7426f107468004dd4bd14f Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Mon, 14 Dec 2026 22:31:27 +0100
+Subject: [PATCH dpdk 05/17] fib: add path-compressed trie
+
+Add the RTE_FIB_PCTRIE and RTE_FIB6_PCTRIE dataplane types: one
+implementation for IPv4 and IPv6, which reads the address as bytes in
+network order. This patch adds the configuration, the entries and the
+creation of a table. The lookup and the updates come in the next
+patches: until then, a lookup gives the default next hop, the only one
+a table without routes holds, and the updates return -EINVAL.
+
+A root array indexed by the first 8, 16 or 24 bits of the address leads
+to groups of 256 entries, indexed by the next byte. An entry is 64 bits
+long and holds either a leaf, the next hop and the length of its route,
+or the address of a group. A leaf is written to every entry its route
+covers, so a lookup never goes back up. The paths are compressed in a
+later patch: until then, a route takes a group for each of its bytes
+below the root.
+
+For example, with a root of 16 bits, a default next hop Z and the
+routes 10.1.0.0/16 (A), 10.1.2.0/24 (B), 10.1.2.128/25 (C) and
+10.2.3.4/32 (D):
+
+    root[0x0a01]               root[0x0a02]                    (1)
+         |                          |
+    [ group ]                  [ group ]                       (2)
+      2:      group below        3:      group below
+      others: A/16               others: Z
+         |                          |
+    [ group ]                  [ group ]
+      0..127:   B/24             4:      D/32                  (3)
+      128..255: C/25             others: Z
+
+  (1) the first 16 bits of the address index the root; every other
+      root entry holds the leaf Z
+  (2) a group has one entry per value of the next byte
+  (3) a leaf holds the next hop and the length of its route, and is
+      written to every entry the route covers
+
+The shape of the table only depends on the set of routes, not on the
+order of the updates nor on the next hop values.
+
+The configuration is the new struct rte_fib_pctrie_conf, a member of
+the union of rte_fib_conf and rte_fib6_conf beside the dir24_8 and trie
+ones. It takes the same 8 bytes, so that both structures keep their
+layout: the limit of the memory of the nodes is in kB for that reason,
+as 32 bits of bytes would stop at 4 GB. It has a flags field, which
+must be 0 for now, and two reserved bytes for later options. A
+configuration of zeroes gives the defaults. The default root of 24 bits
+takes 128 MB, as the first level of DIR24_8 and TRIE with 8-byte next
+hops; a root of 16 or 8 bits takes 512 KB or 2 KB.
+
+The nodes will come from the chunk allocator of the library, one
+allocator per kind of node, under the limit max_size.
+
+The existing tests used the type after the last one as an invalid
+type: update them to the new last type.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ MAINTAINERS                       |   8 ++
+ app/test/meson.build              |   1 +
+ app/test/test_fib.c               |   2 +-
+ app/test/test_fib6.c              |   2 +-
+ app/test/test_fib_pctrie.c        | 194 ++++++++++++++++++++++++++++++
+ doc/api/doxy-api-index.md         |   3 +-
+ doc/guides/prog_guide/fib_lib.rst |  40 ++++++
+ lib/fib/meson.build               |   4 +-
+ lib/fib/pctrie.c                  |  98 +++++++++++++++
+ lib/fib/pctrie.h                  | 158 ++++++++++++++++++++++++
+ lib/fib/pctrie_pool.c             |  48 ++++++++
+ lib/fib/rte_fib.c                 |  16 ++-
+ lib/fib/rte_fib.h                 |   6 +-
+ lib/fib/rte_fib6.c                |  16 ++-
+ lib/fib/rte_fib6.h                |   6 +-
+ lib/fib/rte_fib_pctrie.h          |  57 +++++++++
+ 16 files changed, 651 insertions(+), 8 deletions(-)
+ create mode 100644 app/test/test_fib_pctrie.c
+ create mode 100644 lib/fib/pctrie.c
+ create mode 100644 lib/fib/pctrie.h
+ create mode 100644 lib/fib/pctrie_pool.c
+ create mode 100644 lib/fib/rte_fib_pctrie.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 096232e5d3..88ad931d35 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1805,6 +1805,14 @@ F: doc/guides/prog_guide/fib_lib.rst
+ F: app/test/test_fib*
+ F: app/test-fib/
+ 
++FIB path-compressed trie
++M: Maxime Leroy <maxime@leroys.fr>
++F: lib/fib/pctrie*
++F: lib/fib/fib_chunks*
++F: lib/fib/rte_fib_pctrie.h
++F: app/test/test_fib_pctrie.c
++F: app/test/test_fib_chunks.c
++
+ Traffic metering
+ M: Cristian Dumitrescu <cristian.dumitrescu@intel.com>
+ F: lib/meter/
+diff --git a/app/test/meson.build b/app/test/meson.build
+index c7c45143ea..183f7e129c 100644
+--- a/app/test/meson.build
++++ b/app/test/meson.build
+@@ -94,6 +94,7 @@ source_file_deps = {
+     'test_fib6.c': ['rib', 'fib'],
+     'test_fib6_perf.c': ['fib'],
+     'test_fib_chunks.c': ['fib'],
++    'test_fib_pctrie.c': ['fib'],
+     'test_fib_perf.c': ['net', 'fib'],
+     'test_flow_classify.c': ['net', 'acl', 'table', 'ethdev', 'flow_classify'],
+     'test_func_reentrancy.c': ['hash', 'lpm'],
+diff --git a/app/test/test_fib.c b/app/test/test_fib.c
+index 62c0ce1e70..5617fec94a 100644
+--- a/app/test/test_fib.c
++++ b/app/test/test_fib.c
+@@ -66,7 +66,7 @@ test_create_invalid(void)
+ 		"Call succeeded with invalid parameters\n");
+ 	config.max_routes = MAX_ROUTES;
+ 
+-	config.type = RTE_FIB_DIR24_8 + 1;
++	config.type = RTE_FIB_PCTRIE + 1;
+ 	fib = rte_fib_create(__func__, SOCKET_ID_ANY, &config);
+ 	RTE_TEST_ASSERT(fib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+diff --git a/app/test/test_fib6.c b/app/test/test_fib6.c
+index 7204047941..5314f1d9c5 100644
+--- a/app/test/test_fib6.c
++++ b/app/test/test_fib6.c
+@@ -76,7 +76,7 @@ test_create_invalid(void)
+ 		"Call succeeded with invalid parameters\n");
+ 	config.max_routes = MAX_ROUTES;
+ 
+-	config.type = RTE_FIB6_TRIE + 1;
++	config.type = RTE_FIB6_PCTRIE + 1;
+ 	fib = rte_fib6_create(__func__, SOCKET_ID_ANY, &config);
+ 	RTE_TEST_ASSERT(fib == NULL,
+ 		"Call succeeded with invalid parameters\n");
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+new file mode 100644
+index 0000000000..c0411d296f
+--- /dev/null
++++ b/app/test/test_fib_pctrie.c
+@@ -0,0 +1,194 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <rte_byteorder.h>
++#include <rte_errno.h>
++#include <rte_fib.h>
++#include <rte_fib6.h>
++#include <rte_fib_pctrie.h>
++#include <rte_ip6.h>
++
++#include "pctrie.h"
++#include "test.h"
++
++#define KEY_MAX         RTE_IPV6_ADDR_SIZE
++#define DEF_NH          7
++#define POOL_SIZE       (64 * 1024)     /* kB */
++
++/* A FIB of either family behind one set of helpers. */
++struct tfib {
++	bool v6;
++	void *fib;
++	void *dp;
++};
++
++static uint32_t
++to_ip4(const uint8_t *key)
++{
++	uint32_t be;
++
++	memcpy(&be, key, sizeof(be));
++	return rte_be_to_cpu_32(be);
++}
++
++static int
++tfib_create_conf(struct tfib *f, const char *name, bool v6,
++		 const struct rte_fib_pctrie_conf *pconf, uint64_t def_nh)
++{
++	static const struct rte_fib_pctrie_conf defaults;
++
++	if (pconf == NULL)
++		pconf = &defaults;
++
++	f->v6 = v6;
++	if (!v6) {
++		struct rte_fib_conf conf = {
++			.type = RTE_FIB_PCTRIE,
++			.default_nh = def_nh,
++			.max_routes = 1 << 16,
++			.pctrie = *pconf,
++		};
++
++		f->fib = rte_fib_create(name, SOCKET_ID_ANY, &conf);
++		f->dp = rte_fib_get_dp(f->fib);
++	} else {
++		struct rte_fib6_conf conf = {
++			.type = RTE_FIB6_PCTRIE,
++			.default_nh = def_nh,
++			.max_routes = 1 << 16,
++			.pctrie = *pconf,
++		};
++
++		f->fib = rte_fib6_create(name, SOCKET_ID_ANY, &conf);
++		f->dp = rte_fib6_get_dp(f->fib);
++	}
++
++	return f->fib != NULL ? 0 : -rte_errno;
++}
++
++static void
++tfib_free(struct tfib *f)
++{
++	if (!f->v6)
++		rte_fib_free(f->fib);
++	else
++		rte_fib6_free(f->fib);
++}
++
++/* Neither an IPv4 nor an IPv6 FIB is created with that configuration. */
++static bool
++tfib_refused(const struct rte_fib_pctrie_conf *pconf, uint64_t def_nh)
++{
++	struct tfib f4, f6;
++	int ret4, ret6;
++
++	ret4 = tfib_create_conf(&f4, "pctrie_refused4", false, pconf, def_nh);
++	if (ret4 == 0)
++		tfib_free(&f4);
++
++	ret6 = tfib_create_conf(&f6, "pctrie_refused6", true, pconf, def_nh);
++	if (ret6 == 0)
++		tfib_free(&f6);
++
++	return ret4 == -EINVAL && ret6 == -EINVAL;
++}
++
++static uint64_t
++tfib_lookup(struct tfib *f, const uint8_t *key)
++{
++	uint64_t nh = UINT64_MAX;
++	struct rte_ipv6_addr a;
++	uint32_t ip;
++
++	if (!f->v6) {
++		ip = to_ip4(key);
++		rte_fib_lookup_bulk(f->fib, &ip, &nh, 1);
++	} else {
++		memcpy(a.a, key, sizeof(a.a));
++		rte_fib6_lookup_bulk(f->fib, &a, &nh, 1);
++	}
++
++	return nh;
++}
++
++static int
++test_invalid(void)
++{
++	struct rte_fib_pctrie_conf pconf = { .max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1 };
++
++	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with too small a pool");
++	pconf.max_size = POOL_SIZE;
++	pconf.flags = 1;
++	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with an unknown flag");
++	pconf.flags = 0;
++	pconf.reserved[0] = 1;
++	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with a reserved byte set");
++	pconf.reserved[0] = 0;
++	pconf.root_bits = 12;
++	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with a root of 12 bits");
++	pconf.root_bits = 32;
++	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with a root of 32 bits");
++	pconf.root_bits = 0;
++	TEST_ASSERT(tfib_refused(&pconf, PCTRIE_MAX_NH + 1),
++		    "FIB created with too large a default next hop");
++
++	return TEST_SUCCESS;
++}
++
++/*
++ * Without a configuration, a FIB has no limit of memory and the default
++ * root.
++ */
++static int
++test_defaults(void)
++{
++	const uint8_t key[KEY_MAX] = { 10, 0, 1, 1 };
++	struct rte_ipv6_addr a;
++	struct tfib f4, f6;
++
++	TEST_ASSERT_SUCCESS(tfib_create_conf(&f4, "pctrie_def4", false, NULL, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_create_conf(&f6, "pctrie_def6", true, NULL, DEF_NH),
++			    "FIB6 create failed");
++	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f4.dp)->root_bits, 24, "IPv4 root");
++	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f6.dp)->root_bits, 24, "IPv6 root");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f4, key), DEF_NH, "IPv4 lookup");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f6, key), DEF_NH, "IPv6 lookup");
++
++	/* a table takes no route */
++	memcpy(a.a, key, sizeof(a.a));
++	TEST_ASSERT_EQUAL(rte_fib_add(f4.fib, to_ip4(key), 8, 1), -EINVAL, "IPv4 add");
++	TEST_ASSERT_EQUAL(rte_fib_delete(f4.fib, to_ip4(key), 8), -EINVAL, "IPv4 delete");
++	TEST_ASSERT_EQUAL(rte_fib6_add(f6.fib, &a, 8, 1), -EINVAL, "IPv6 add");
++	TEST_ASSERT_EQUAL(rte_fib6_delete(f6.fib, &a, 8), -EINVAL, "IPv6 delete");
++	TEST_ASSERT_EQUAL(tfib_lookup(&f4, key), DEF_NH, "IPv4 lookup after an add");
++	tfib_free(&f4);
++	tfib_free(&f6);
++
++	return TEST_SUCCESS;
++}
++
++static struct unit_test_suite fib_pctrie_tests = {
++	.suite_name = "fib pctrie autotest",
++	.setup = NULL,
++	.teardown = NULL,
++	.unit_test_cases = {
++		TEST_CASE(test_invalid),
++		TEST_CASE(test_defaults),
++		TEST_CASES_END()
++	}
++};
++
++static int
++test_fib_pctrie(void)
++{
++	return unit_test_suite_runner(&fib_pctrie_tests);
++}
++
++REGISTER_FAST_TEST(fib_pctrie_autotest, NOHUGE_OK, ASAN_OK, test_fib_pctrie);
+diff --git a/doc/api/doxy-api-index.md b/doc/api/doxy-api-index.md
+index 974f2d48ab..fc827f0b43 100644
+--- a/doc/api/doxy-api-index.md
++++ b/doc/api/doxy-api-index.md
+@@ -159,7 +159,8 @@ The public API headers are grouped by topics:
+   [RIB IPv4](@ref rte_rib.h),
+   [RIB IPv6](@ref rte_rib6.h),
+   [FIB IPv4](@ref rte_fib.h),
+-  [FIB IPv6](@ref rte_fib6.h)
++  [FIB IPv6](@ref rte_fib6.h),
++  [FIB path-compressed trie](@ref rte_fib_pctrie.h)
+ 
+ - **hashes**:
+   [hash](@ref rte_hash.h),
+diff --git a/doc/guides/prog_guide/fib_lib.rst b/doc/guides/prog_guide/fib_lib.rst
+index 41ab5764b6..1115b96637 100644
+--- a/doc/guides/prog_guide/fib_lib.rst
++++ b/doc/guides/prog_guide/fib_lib.rst
+@@ -127,6 +127,46 @@ An entry in a tbl8 contains the following fields:
+ * 1 bit indicating if the lookup should proceed inside the tbl8.
+ 
+ 
++Path-compressed trie
++~~~~~~~~~~~~~~~~~~~~
++
++This algorithm is available for IPv4 and IPv6, with the same code for both.
++It will be used if the ``RTE_FIB_PCTRIE`` or ``RTE_FIB6_PCTRIE`` type
++is configured as the dataplane algorithm on FIB creation.
++
++The address is read as a string of bytes in network order.
++The first ``root_bits`` bits index a root array,
++then the lookup goes through groups:
++arrays of 256 entries indexed by the next byte of the address.
++
++Every entry is 64 bits long and holds either a next hop
++(the 54-bit next hop ID and the length of the route it belongs to),
++or a pointer to a group.
++A next hop is written to every entry its route covers,
++so a lookup never goes back up.
++The shape of the structure only depends on the routes:
++it does not depend on the order of the updates.
++
++The configuration is given by ``pctrie`` in ``rte_fib_conf``
++or ``rte_fib6_conf``, a ``struct rte_fib_pctrie_conf``
++whose zeroes give the defaults:
++
++``max_size``
++   The limit, in kB, of the memory of the nodes, or 0 for none.
++   Without a limit, the FIB takes what its routes need from the EAL heap.
++   A limit keeps memory of that heap for its other users.
++
++``flags``
++   No flag is defined yet: it must be 0.
++
++``root_bits``
++   The number of address bits indexing the root array: 8, 16 or 24,
++   or 0 for the default, 24 bits.
++   The root array takes 8 bytes per entry.
++
++No lookup may run on the FIB while it is updated.
++
++
+ Use cases
+ ---------
+ 
+diff --git a/lib/fib/meson.build b/lib/fib/meson.build
+index 251ab3464d..347a60c656 100644
+--- a/lib/fib/meson.build
++++ b/lib/fib/meson.build
+@@ -5,11 +5,13 @@
+ sources = files(
+         'dir24_8.c',
+         'fib_chunks.c',
++        'pctrie.c',
++        'pctrie_pool.c',
+         'rte_fib.c',
+         'rte_fib6.c',
+         'trie.c',
+ )
+-headers = files('rte_fib.h', 'rte_fib6.h')
++headers = files('rte_fib.h', 'rte_fib6.h', 'rte_fib_pctrie.h')
+ deps += ['rib']
+ deps += ['rcu']
+ deps += ['net']
+diff --git a/lib/fib/pctrie.c b/lib/fib/pctrie.c
+new file mode 100644
+index 0000000000..7cc8adc0b6
+--- /dev/null
++++ b/lib/fib/pctrie.c
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <errno.h>
++#include <limits.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <rte_common.h>
++#include <rte_errno.h>
++#include <rte_malloc.h>
++
++#include <rte_fib_pctrie.h>
++
++#include "pctrie.h"
++
++struct pctrie_tbl *
++pctrie_create(const char *name, int socket_id,
++	      const struct rte_fib_pctrie_conf *conf, uint64_t def_nh)
++{
++	uint8_t root_bits = PCTRIE_DEFAULT_ROOT_BITS;
++	struct pctrie_tbl *t;
++	uint32_t i;
++
++	if (conf->root_bits != 0)
++		root_bits = conf->root_bits;
++
++	if ((conf->max_size != 0 && conf->max_size < RTE_FIB_PCTRIE_MIN_SIZE) ||
++	    root_bits % PCTRIE_LEVEL_BITS != 0 ||
++	    root_bits > PCTRIE_ROOT_BITS_MAX ||
++	    conf->flags != 0 ||
++	    conf->reserved[0] != 0 || conf->reserved[1] != 0 ||
++	    def_nh > PCTRIE_MAX_NH) {
++		rte_errno = EINVAL;
++		return NULL;
++	}
++
++	t = rte_malloc_socket(name, sizeof(*t) + (sizeof(*t->root) << root_bits),
++			      RTE_CACHE_LINE_SIZE, socket_id);
++	if (t == NULL) {
++		rte_errno = ENOMEM;
++		return NULL;
++	}
++
++	/* the loop below writes every entry of the root */
++	memset(t, 0, sizeof(*t));
++
++	if (pctrie_pool_init(&t->pool, socket_id) != 0) {
++		rte_free(t);
++		rte_errno = EINVAL;
++		return NULL;
++	}
++
++	t->root_bits = root_bits;
++	for (i = 0; i < UINT32_C(1) << root_bits; i++)
++		pctrie_slot_init(&t->root[i], PCTRIE_LEAF(def_nh, PCTRIE_NO_ROUTE));
++
++	return t;
++}
++
++/* The caller guarantees that no lookup uses the table any more. */
++void
++pctrie_free(void *dp)
++{
++	struct pctrie_tbl *t = dp;
++
++	if (t == NULL)
++		return;
++
++	pctrie_pool_free(&t->pool);
++	rte_free(t);
++}
++
++/* The table takes no route: every entry of its root holds the default next hop. */
++static void
++lookup_default(const struct pctrie_tbl *t, uint64_t *next_hops, unsigned int n)
++{
++	uint64_t nh = PCTRIE_NH(rte_atomic_load_explicit(&t->root[0], rte_memory_order_relaxed));
++	unsigned int i;
++
++	for (i = 0; i < n; i++)
++		next_hops[i] = nh;
++}
++
++void
++pctrie_lookup_bulk4(void *dp, __rte_unused const uint32_t *ips, uint64_t *next_hops,
++		    const unsigned int n)
++{
++	lookup_default(dp, next_hops, n);
++}
++
++void
++pctrie_lookup_bulk6(void *dp, __rte_unused const struct rte_ipv6_addr *ips,
++		    uint64_t *next_hops, const unsigned int n)
++{
++	lookup_default(dp, next_hops, n);
++}
+diff --git a/lib/fib/pctrie.h b/lib/fib/pctrie.h
+new file mode 100644
+index 0000000000..a7c1eec912
+--- /dev/null
++++ b/lib/fib/pctrie.h
+@@ -0,0 +1,158 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#ifndef _PCTRIE_H_
++#define _PCTRIE_H_
++
++#include <limits.h>
++#include <stdalign.h>
++#include <stdint.h>
++
++#include <rte_bitops.h>
++#include <rte_common.h>
++#include <rte_ip6.h>
++#include <rte_stdatomic.h>
++
++#include "fib_chunks.h"
++
++/*
++ * Path-compressed trie: the longest prefix match table of the RTE_FIB_PCTRIE
++ * and RTE_FIB6_PCTRIE types.
++ *
++ * A key is the address as bytes in network order, 4 or 16 of them. A root
++ * array is indexed by the first root_bits of the key. Below it, each node
++ * consumes one key byte:
++ *
++ *   group: 256 slots, one per value of the next key byte
++ *
++ * A slot holds a 64-bit entry: a leaf, or a pointer to a group. A leaf
++ * carries the next hop of the longest route covering the slot, so a lookup
++ * goes down until it meets a leaf and never goes back up.
++ *
++ * An entry is 64 bits long:
++ *
++ *    63      56 55                                         2 1  0
++ *   +----------+--------------------------------------------+----+
++ *   | len + 1  |                  next hop                  | 00 |  leaf
++ *   +----------+--------------------------------------------+----+
++ *   |                  address of a group                   | 01 |  group
++ *   +-------------------------------------------------------+----+
++ *
++ * The shape of a table only depends on the routes it holds, never on the
++ * order in which they were added or removed.
++ *
++ * Names used throughout: t is a table, p its pool, g a group, e an entry,
++ * depth the depth of a slot in bits (the key bits read before it), byte_idx
++ * the index of a key byte, len the length of a route in bits. A level is one
++ * key byte below the root: a group reads one.
++ */
++
++/* Entry type, in the low 2 bits of an entry. */
++#define PCTRIE_T_LEAF           0
++#define PCTRIE_T_GROUP          1
++#define PCTRIE_TAG_MASK         UINT64_C(3)
++#define PCTRIE_TAG(e)           ((e) & PCTRIE_TAG_MASK)
++
++/* The address of the node of an entry. */
++#define PCTRIE_PTR_MASK         (~PCTRIE_TAG_MASK)
++#define PCTRIE_PTR(e)           ((void *)(uintptr_t)((e) & PCTRIE_PTR_MASK))
++
++/*
++ * A leaf holds the next hop in bits 2 to 55, and in bits 56 to 63 the length
++ * of the route it belongs to plus one (0: no route, the default next hop).
++ */
++#define PCTRIE_NH_SHIFT         2
++#define PCTRIE_LEN_SHIFT        56
++#define PCTRIE_NH_MASK          RTE_GENMASK64(PCTRIE_LEN_SHIFT - 1, PCTRIE_NH_SHIFT)
++#define PCTRIE_MAX_NH           (PCTRIE_NH_MASK >> PCTRIE_NH_SHIFT)
++#define PCTRIE_NH(e)            (((e) & PCTRIE_NH_MASK) >> PCTRIE_NH_SHIFT)
++
++/* The length in a leaf that belongs to no route. */
++#define PCTRIE_NO_ROUTE (-1)
++
++/* The key bits of one level, and the slots of a group: one per value of them. */
++#define PCTRIE_LEVEL_BITS       CHAR_BIT
++#define PCTRIE_GROUP_SLOTS      (1 << PCTRIE_LEVEL_BITS)
++
++/* rte_fib_pctrie_conf::max_size is in kB. */
++#define PCTRIE_BYTES_PER_KB     1024
++
++/* Most bits of the root index. */
++#define PCTRIE_ROOT_BITS_MAX    24
++
++/* Root bits of a table whose configuration gives none. */
++#define PCTRIE_DEFAULT_ROOT_BITS        24
++
++/* Nodes in a chunk of the pool. */
++#define PCTRIE_GROUPS_PER_CHUNK         16
++
++typedef RTE_ATOMIC(uint64_t) pctrie_slot_t;
++
++/* Start of every kind of node. */
++struct pctrie_node {
++	struct fib_chunk_obj free;      /* used by the chunk allocator */
++};
++
++struct pctrie_group {
++	struct pctrie_node hdr;
++	pctrie_slot_t slots[PCTRIE_GROUP_SLOTS];
++};
++
++/* Kinds of node, the index of the per kind fields of a pool. */
++enum {
++	PCTRIE_K_GROUP,
++	PCTRIE_NB_KINDS
++};
++
++/* Nodes of one table, each kind cut from its own chunks. */
++struct pctrie_pool {
++	struct fib_chunks allocs[PCTRIE_NB_KINDS];
++};
++
++struct pctrie_tbl {
++	uint8_t root_bits;
++	struct pctrie_pool pool;
++	/* indexed by the first root_bits of the key */
++	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
++};
++
++/* Write a slot that no lookup can reach yet. */
++static inline void
++pctrie_slot_init(pctrie_slot_t *slot, uint64_t e)
++{
++	rte_atomic_store_explicit(slot, e, rte_memory_order_relaxed);
++}
++
++/*
++ * Leaves, for the writer.
++ */
++
++/* A leaf: the next hop of the route of length len, or PCTRIE_NO_ROUTE. */
++#define PCTRIE_LEAF(nh, len)    (((uint64_t)((len) + 1) << PCTRIE_LEN_SHIFT) | \
++				 ((uint64_t)(nh) << PCTRIE_NH_SHIFT))
++
++struct rte_fib_pctrie_conf;
++
++struct pctrie_tbl *
++pctrie_create(const char *name, int socket_id,
++	      const struct rte_fib_pctrie_conf *conf, uint64_t def_nh);
++
++void
++pctrie_free(void *dp);
++
++int
++pctrie_pool_init(struct pctrie_pool *p, int socket_id);
++
++void
++pctrie_pool_free(struct pctrie_pool *p);
++
++void
++pctrie_lookup_bulk4(void *dp, const uint32_t *ips, uint64_t *next_hops,
++		    const unsigned int n);
++
++void
++pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
++		    uint64_t *next_hops, const unsigned int n);
++
++#endif /* _PCTRIE_H_ */
+diff --git a/lib/fib/pctrie_pool.c b/lib/fib/pctrie_pool.c
+new file mode 100644
+index 0000000000..be27aeffab
+--- /dev/null
++++ b/lib/fib/pctrie_pool.c
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <rte_common.h>
++
++#include <rte_fib_pctrie.h>
++
++#include "pctrie.h"
++
++/* An empty pool, in the memory of that socket. */
++int
++pctrie_pool_init(struct pctrie_pool *p, int socket_id)
++{
++	const struct fib_chunks_conf chunks_conf[PCTRIE_NB_KINDS] = {
++		[PCTRIE_K_GROUP] = {
++			.socket_id = socket_id,
++			.obj_size = sizeof(struct pctrie_group),
++			.objs_per_chunk = PCTRIE_GROUPS_PER_CHUNK,
++		},
++	};
++	unsigned int kind;
++	int ret;
++
++	/* the chunk allocator gives objects by their link: a node starts with it */
++	RTE_BUILD_BUG_ON(offsetof(struct pctrie_node, free) != 0);
++	RTE_BUILD_BUG_ON(~PCTRIE_PTR_MASK >= alignof(struct pctrie_group));
++	RTE_BUILD_BUG_ON(RTE_FIB_PCTRIE_MIN_SIZE * PCTRIE_BYTES_PER_KB <
++			 PCTRIE_GROUPS_PER_CHUNK * sizeof(struct pctrie_group));
++
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++) {
++		ret = fib_chunks_init(&p->allocs[kind], &chunks_conf[kind]);
++		if (ret != 0)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* The caller guarantees that no lookup uses the nodes any more. */
++void
++pctrie_pool_free(struct pctrie_pool *p)
++{
++	unsigned int kind;
++
++	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
++		fib_chunks_free(&p->allocs[kind]);
++}
+diff --git a/lib/fib/rte_fib.c b/lib/fib/rte_fib.c
+index a7e8615f05..652d9bf2b2 100644
+--- a/lib/fib/rte_fib.c
++++ b/lib/fib/rte_fib.c
+@@ -18,6 +18,7 @@
+ #include <rte_fib.h>
+ 
+ #include "dir24_8.h"
++#include "pctrie.h"
+ #include "fib_log.h"
+ 
+ RTE_LOG_REGISTER_DEFAULT(fib_logtype, INFO);
+@@ -112,6 +113,15 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
+ 			RTE_FIB_LOOKUP_DEFAULT, !!(fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER));
+ 		fib->modify = dir24_8_modify;
+ 		return 0;
++	case RTE_FIB_PCTRIE:
++		RTE_BUILD_BUG_ON(sizeof(conf->pctrie) > sizeof(conf->dir24_8));
++		fib->dp = pctrie_create(dp_name, socket_id, &conf->pctrie,
++					conf->default_nh);
++		if (fib->dp == NULL)
++			return -rte_errno;
++
++		fib->lookup = pctrie_lookup_bulk4;
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -165,7 +175,7 @@ rte_fib_create(const char *name, int socket_id, struct rte_fib_conf *conf)
+ 	/* Check user arguments. */
+ 	if ((name == NULL) || (conf == NULL) ||	(conf->max_routes < 0) ||
+ 			(conf->flags & ~RTE_FIB_ALLOWED_FLAGS) ||
+-			(conf->type > RTE_FIB_DIR24_8)) {
++			(conf->type > RTE_FIB_PCTRIE)) {
+ 		rte_errno = EINVAL;
+ 		return NULL;
+ 	}
+@@ -281,6 +291,10 @@ free_dataplane(struct rte_fib *fib)
+ 		return;
+ 	case RTE_FIB_DIR24_8:
+ 		dir24_8_free(fib->dp);
++		return;
++	case RTE_FIB_PCTRIE:
++		pctrie_free(fib->dp);
++		return;
+ 	default:
+ 		return;
+ 	}
+diff --git a/lib/fib/rte_fib.h b/lib/fib/rte_fib.h
+index a79389cd40..7f6cb5ac5c 100644
+--- a/lib/fib/rte_fib.h
++++ b/lib/fib/rte_fib.h
+@@ -18,6 +18,7 @@
+ #include <stdint.h>
+ 
+ #include <rte_common.h>
++#include <rte_fib_pctrie.h>
+ #include <rte_rcu_qsbr.h>
+ 
+ #ifdef __cplusplus
+@@ -49,7 +50,8 @@ enum rte_fib_qsbr_mode {
+ /** Type of FIB struct */
+ enum rte_fib_type {
+ 	RTE_FIB_DUMMY,		/**< RIB tree based FIB */
+-	RTE_FIB_DIR24_8		/**< DIR24_8 based FIB */
++	RTE_FIB_DIR24_8,	/**< DIR24_8 based FIB */
++	RTE_FIB_PCTRIE		/**< Path-compressed trie based FIB, see rte_fib_pctrie.h */
+ };
+ 
+ /** Modify FIB function */
+@@ -108,6 +110,8 @@ struct rte_fib_conf {
+ 			enum rte_fib_dir24_8_nh_sz nh_sz;
+ 			uint32_t	num_tbl8;
+ 		} dir24_8;
++		/** Configuration of RTE_FIB_PCTRIE: zeroes give the defaults. */
++		struct rte_fib_pctrie_conf pctrie;
+ 	};
+ 	unsigned int flags; /**< Optional feature flags from RTE_FIB_F_* */
+ };
+diff --git a/lib/fib/rte_fib6.c b/lib/fib/rte_fib6.c
+index 8a586710f4..6694e350d8 100644
+--- a/lib/fib/rte_fib6.c
++++ b/lib/fib/rte_fib6.c
+@@ -19,6 +19,7 @@
+ #include <rte_rib6.h>
+ #include <rte_fib6.h>
+ 
++#include "pctrie.h"
+ #include "trie.h"
+ #include "fib_log.h"
+ 
+@@ -110,6 +111,15 @@ init_dataplane(struct rte_fib6 *fib, __rte_unused int socket_id,
+ 		fib->lookup = trie_get_lookup_fn(fib->dp, RTE_FIB6_LOOKUP_DEFAULT);
+ 		fib->modify = trie_modify;
+ 		return 0;
++	case RTE_FIB6_PCTRIE:
++		RTE_BUILD_BUG_ON(sizeof(conf->pctrie) > sizeof(conf->trie));
++		fib->dp = pctrie_create(dp_name, socket_id, &conf->pctrie,
++					conf->default_nh);
++		if (fib->dp == NULL)
++			return -rte_errno;
++
++		fib->lookup = pctrie_lookup_bulk6;
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -164,7 +174,7 @@ rte_fib6_create(const char *name, int socket_id, struct rte_fib6_conf *conf)
+ 
+ 	/* Check user arguments. */
+ 	if ((name == NULL) || (conf == NULL) || (conf->max_routes < 0) ||
+-			(conf->type > RTE_FIB6_TRIE)) {
++			(conf->type > RTE_FIB6_PCTRIE)) {
+ 		rte_errno = EINVAL;
+ 		return NULL;
+ 	}
+@@ -279,6 +289,10 @@ free_dataplane(struct rte_fib6 *fib)
+ 		return;
+ 	case RTE_FIB6_TRIE:
+ 		trie_free(fib->dp);
++		return;
++	case RTE_FIB6_PCTRIE:
++		pctrie_free(fib->dp);
++		return;
+ 	default:
+ 		return;
+ 	}
+diff --git a/lib/fib/rte_fib6.h b/lib/fib/rte_fib6.h
+index 5ac6f59cca..38213b73e9 100644
+--- a/lib/fib/rte_fib6.h
++++ b/lib/fib/rte_fib6.h
+@@ -17,6 +17,7 @@
+ 
+ #include <stdint.h>
+ 
++#include <rte_fib_pctrie.h>
+ #include <rte_ip6.h>
+ #include <rte_rcu_qsbr.h>
+ 
+@@ -46,7 +47,8 @@ enum rte_fib6_qsbr_mode {
+ /** Type of FIB struct */
+ enum rte_fib6_type {
+ 	RTE_FIB6_DUMMY,		/**< RIB6 tree based FIB */
+-	RTE_FIB6_TRIE		/**< TRIE based fib  */
++	RTE_FIB6_TRIE,		/**< TRIE based fib  */
++	RTE_FIB6_PCTRIE		/**< Path-compressed trie based FIB, see rte_fib_pctrie.h */
+ };
+ 
+ /** Modify FIB function */
+@@ -91,6 +93,8 @@ struct rte_fib6_conf {
+ 			enum rte_fib_trie_nh_sz nh_sz;
+ 			uint32_t	num_tbl8;
+ 		} trie;
++		/** Configuration of RTE_FIB6_PCTRIE: zeroes give the defaults. */
++		struct rte_fib_pctrie_conf pctrie;
+ 	};
+ };
+ 
+diff --git a/lib/fib/rte_fib_pctrie.h b/lib/fib/rte_fib_pctrie.h
+new file mode 100644
+index 0000000000..91d9e7f447
+--- /dev/null
++++ b/lib/fib/rte_fib_pctrie.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#ifndef _RTE_FIB_PCTRIE_H_
++#define _RTE_FIB_PCTRIE_H_
++
++/**
++ * @file
++ *
++ * Configuration of the path-compressed trie FIB types
++ * (RTE_FIB_PCTRIE and RTE_FIB6_PCTRIE).
++ *
++ * No lookup may run on such a FIB while it is updated.
++ */
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/** Smallest limit of rte_fib_pctrie_conf::max_size, in kB. */
++#define RTE_FIB_PCTRIE_MIN_SIZE 128
++
++/**
++ * Configuration of a FIB of type RTE_FIB_PCTRIE or RTE_FIB6_PCTRIE: the
++ * pctrie member of rte_fib_conf or rte_fib6_conf. A configuration of zeroes
++ * gives the defaults: no limit of memory and the default root size.
++ */
++struct rte_fib_pctrie_conf {
++	/**
++	 * Limit, in kB, of the memory of the nodes of the FIB: at least
++	 * RTE_FIB_PCTRIE_MIN_SIZE, or 0 for none. The memory is taken by
++	 * chunks of nodes, when nodes are needed. The root array, the RIB
++	 * and the metadata of the FIB are not part of it.
++	 * Without a limit, the FIB takes what its routes need from the EAL
++	 * heap. A limit keeps memory of that heap for its other users.
++	 */
++	uint32_t max_size;
++	/** No flag is defined yet: must be 0. */
++	uint8_t flags;
++	/**
++	 * Number of address bits that index the root array: 8, 16 or 24, or 0
++	 * for the default, 24. The root array takes 8 << root_bits bytes; a
++	 * larger root saves node reads on lookup.
++	 */
++	uint8_t root_bits;
++	/** Reserved for future fields: must be 0. */
++	uint8_t reserved[2];
++};
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _RTE_FIB_PCTRIE_H_ */
+-- 
+2.43.0
+

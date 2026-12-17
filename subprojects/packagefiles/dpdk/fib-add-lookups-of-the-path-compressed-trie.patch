@@ -1,0 +1,481 @@
+From 59bd8f03dfe299117db1d478f2f4ae10892fc6d2 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Mon, 14 Dec 2026 22:31:27 +0100
+Subject: [PATCH dpdk 06/17] fib: add lookups of the path-compressed trie
+
+A lookup takes the root entry of the first root bits of the address,
+then follows the groups, one byte of the address each, down to a leaf. A
+key is padded with zeroes to 16 bytes, so that IPv4 and IPv6 share the
+walk. It replaces the lookup of the previous patch, which only gave the
+default next hop.
+
+An IPv4 key is written as the two 64-bit words the walk reads: 4 bytes
+written over 16 zero bytes would stall the first load, which is
+forwarded from a single store. The key takes the address in network
+byte order: a lookup swaps its bytes once, whatever the byte order it is
+given in.
+
+The writer publishes a node with a release store of the entry that
+points to it, and a lookup only reads a node through that entry: the
+entries are read with plain loads, as in the lookup of rte_lpm. A
+relaxed atomic load gives the same order, but costs GCC 15 on aarch64
+one more instruction at each step of the walk: on a Cortex-A72, once the
+series is applied, the lookup of an IPv6 transit address takes 16.6 ns
+with relaxed loads and 13.4 ns with plain ones.
+
+An application that looks up its packets one at a time calls the bulk
+lookup with one address. A single IPv6 address is thus walked with no
+stack frame, and several addresses by a function out of line.
+
+Only RTE_FIB_LOOKUP_DEFAULT and RTE_FIB6_LOOKUP_DEFAULT are accepted:
+there is no vector lookup. RTE_FIB_F_LOOKUP_NETWORK_ORDER is supported.
+
+Test the lookups of empty tables: every address gets the default next
+hop, and a bulk lookup writes all its next hops and no more.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/test_fib_pctrie.c | 69 ++++++++++++++++++++++++++++++
+ lib/fib/meson.build        |  1 +
+ lib/fib/pctrie.c           | 27 +-----------
+ lib/fib/pctrie.h           | 87 +++++++++++++++++++++++++++++++++++++-
+ lib/fib/pctrie_lookup.c    | 80 +++++++++++++++++++++++++++++++++++
+ lib/fib/rte_fib.c          |  5 ++-
+ lib/fib/rte_fib6.c         |  2 +
+ 7 files changed, 244 insertions(+), 27 deletions(-)
+ create mode 100644 lib/fib/pctrie_lookup.c
+
+diff --git a/app/test/test_fib_pctrie.c b/app/test/test_fib_pctrie.c
+index c0411d296f..0e15ad7de8 100644
+--- a/app/test/test_fib_pctrie.c
++++ b/app/test/test_fib_pctrie.c
+@@ -12,6 +12,7 @@
+ #include <rte_fib.h>
+ #include <rte_fib6.h>
+ #include <rte_fib_pctrie.h>
++#include <rte_ip.h>
+ #include <rte_ip6.h>
+ 
+ #include "pctrie.h"
+@@ -19,6 +20,11 @@
+ 
+ #define KEY_MAX         RTE_IPV6_ADDR_SIZE
+ #define DEF_NH          7
++/* Addresses of a bulk lookup: more than its prefetch distance. */
++#define BULK_PROBES     40
++/* What a lookup must leave after the next hops it writes. */
++#define GUARD_BYTE      0xa5
++#define GUARD_WORD      (UINT64_C(0x0101010101010101) * GUARD_BYTE)
+ #define POOL_SIZE       (64 * 1024)     /* kB */
+ 
+ /* A FIB of either family behind one set of helpers. */
+@@ -72,6 +78,18 @@ tfib_create_conf(struct tfib *f, const char *name, bool v6,
+ 	return f->fib != NULL ? 0 : -rte_errno;
+ }
+ 
++static int
++tfib_create(struct tfib *f, const char *name, bool v6, uint8_t root_bits,
++	    uint32_t max_size, uint64_t def_nh)
++{
++	struct rte_fib_pctrie_conf pconf = {
++		.max_size = max_size,
++		.root_bits = root_bits,
++	};
++
++	return tfib_create_conf(f, name, v6, &pconf, def_nh);
++}
++
+ static void
+ tfib_free(struct tfib *f)
+ {
+@@ -121,6 +139,7 @@ static int
+ test_invalid(void)
+ {
+ 	struct rte_fib_pctrie_conf pconf = { .max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1 };
++	struct tfib f;
+ 
+ 	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with too small a pool");
+ 	pconf.max_size = POOL_SIZE;
+@@ -138,6 +157,55 @@ test_invalid(void)
+ 	TEST_ASSERT(tfib_refused(&pconf, PCTRIE_MAX_NH + 1),
+ 		    "FIB created with too large a default next hop");
+ 
++	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 0, POOL_SIZE, DEF_NH),
++			    "FIB create failed");
++	TEST_ASSERT_EQUAL(rte_fib_select_lookup(f.fib,
++						RTE_FIB_LOOKUP_DIR24_8_SCALAR_MACRO), -EINVAL,
++			  "DIR24_8 lookup selected");
++	TEST_ASSERT_SUCCESS(rte_fib_select_lookup(f.fib, RTE_FIB_LOOKUP_DEFAULT),
++			    "default lookup refused");
++	tfib_free(&f);
++
++	return TEST_SUCCESS;
++}
++
++/* A bulk lookup of any size writes all its next hops and no more. */
++static int
++test_bulk(void)
++{
++	struct rte_ipv6_addr a6[BULK_PROBES];
++	uint64_t nh[BULK_PROBES + 1];
++	uint32_t ip4[BULK_PROBES];
++	struct tfib f4, f6;
++	unsigned int n, i;
++
++	TEST_ASSERT_SUCCESS(tfib_create(&f4, "pctrie_bulk4", false, 24, POOL_SIZE,
++					DEF_NH), "FIB create failed");
++	TEST_ASSERT_SUCCESS(tfib_create(&f6, "pctrie_bulk6", true, 16, POOL_SIZE,
++					DEF_NH), "FIB create failed");
++	for (i = 0; i < RTE_DIM(ip4); i++) {
++		ip4[i] = RTE_IPV4(10 + i % 2, i, i, i);
++		memset(a6[i].a, i, sizeof(a6[i].a));
++	}
++
++	for (n = 0; n <= RTE_DIM(ip4); n++) {
++		memset(nh, GUARD_BYTE, sizeof(nh));
++		rte_fib_lookup_bulk(f4.fib, ip4, nh, n);
++		for (i = 0; i < n; i++)
++			TEST_ASSERT_EQUAL(nh[i], DEF_NH, "IPv4 address %u of %u", i, n);
++		TEST_ASSERT_EQUAL(nh[n], GUARD_WORD,
++				  "IPv4 bulk of %u wrote too far", n);
++		memset(nh, GUARD_BYTE, sizeof(nh));
++		rte_fib6_lookup_bulk(f6.fib, a6, nh, n);
++		for (i = 0; i < n; i++)
++			TEST_ASSERT_EQUAL(nh[i], DEF_NH, "IPv6 address %u of %u", i, n);
++		TEST_ASSERT_EQUAL(nh[n], GUARD_WORD,
++				  "IPv6 bulk of %u wrote too far", n);
++	}
++
++	tfib_free(&f4);
++	tfib_free(&f6);
++
+ 	return TEST_SUCCESS;
+ }
+ 
+@@ -180,6 +248,7 @@ static struct unit_test_suite fib_pctrie_tests = {
+ 	.teardown = NULL,
+ 	.unit_test_cases = {
+ 		TEST_CASE(test_invalid),
++		TEST_CASE(test_bulk),
+ 		TEST_CASE(test_defaults),
+ 		TEST_CASES_END()
+ 	}
+diff --git a/lib/fib/meson.build b/lib/fib/meson.build
+index 347a60c656..61ab64b1e6 100644
+--- a/lib/fib/meson.build
++++ b/lib/fib/meson.build
+@@ -6,6 +6,7 @@ sources = files(
+         'dir24_8.c',
+         'fib_chunks.c',
+         'pctrie.c',
++        'pctrie_lookup.c',
+         'pctrie_pool.c',
+         'rte_fib.c',
+         'rte_fib6.c',
+diff --git a/lib/fib/pctrie.c b/lib/fib/pctrie.c
+index 7cc8adc0b6..41e1cc09e6 100644
+--- a/lib/fib/pctrie.c
++++ b/lib/fib/pctrie.c
+@@ -53,6 +53,8 @@ pctrie_create(const char *name, int socket_id,
+ 	}
+ 
+ 	t->root_bits = root_bits;
++	t->root_shift = PCTRIE_ROOT_WORD_BITS - root_bits;
++	t->root_bytes = root_bits / PCTRIE_LEVEL_BITS;
+ 	for (i = 0; i < UINT32_C(1) << root_bits; i++)
+ 		pctrie_slot_init(&t->root[i], PCTRIE_LEAF(def_nh, PCTRIE_NO_ROUTE));
+ 
+@@ -71,28 +73,3 @@ pctrie_free(void *dp)
+ 	pctrie_pool_free(&t->pool);
+ 	rte_free(t);
+ }
+-
+-/* The table takes no route: every entry of its root holds the default next hop. */
+-static void
+-lookup_default(const struct pctrie_tbl *t, uint64_t *next_hops, unsigned int n)
+-{
+-	uint64_t nh = PCTRIE_NH(rte_atomic_load_explicit(&t->root[0], rte_memory_order_relaxed));
+-	unsigned int i;
+-
+-	for (i = 0; i < n; i++)
+-		next_hops[i] = nh;
+-}
+-
+-void
+-pctrie_lookup_bulk4(void *dp, __rte_unused const uint32_t *ips, uint64_t *next_hops,
+-		    const unsigned int n)
+-{
+-	lookup_default(dp, next_hops, n);
+-}
+-
+-void
+-pctrie_lookup_bulk6(void *dp, __rte_unused const struct rte_ipv6_addr *ips,
+-		    uint64_t *next_hops, const unsigned int n)
+-{
+-	lookup_default(dp, next_hops, n);
+-}
+diff --git a/lib/fib/pctrie.h b/lib/fib/pctrie.h
+index a7c1eec912..4049998c49 100644
+--- a/lib/fib/pctrie.h
++++ b/lib/fib/pctrie.h
+@@ -8,8 +8,10 @@
+ #include <limits.h>
+ #include <stdalign.h>
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include <rte_bitops.h>
++#include <rte_byteorder.h>
+ #include <rte_common.h>
+ #include <rte_ip6.h>
+ #include <rte_stdatomic.h>
+@@ -71,6 +73,10 @@
+ /* The length in a leaf that belongs to no route. */
+ #define PCTRIE_NO_ROUTE (-1)
+ 
++/* Bytes of the longest key, and 64-bit words they take. */
++#define PCTRIE_KEY_MAX          RTE_IPV6_ADDR_SIZE
++#define PCTRIE_KEY_WORDS        (PCTRIE_KEY_MAX / sizeof(uint64_t))
++
+ /* The key bits of one level, and the slots of a group: one per value of them. */
+ #define PCTRIE_LEVEL_BITS       CHAR_BIT
+ #define PCTRIE_GROUP_SLOTS      (1 << PCTRIE_LEVEL_BITS)
+@@ -78,7 +84,8 @@
+ /* rte_fib_pctrie_conf::max_size is in kB. */
+ #define PCTRIE_BYTES_PER_KB     1024
+ 
+-/* Most bits of the root index. */
++/* The root index is read from the first bits of the key, at most that many. */
++#define PCTRIE_ROOT_WORD_BITS   32
+ #define PCTRIE_ROOT_BITS_MAX    24
+ 
+ /* Root bits of a table whose configuration gives none. */
+@@ -112,11 +119,55 @@ struct pctrie_pool {
+ 
+ struct pctrie_tbl {
+ 	uint8_t root_bits;
++	uint8_t root_shift;     /* PCTRIE_ROOT_WORD_BITS - root_bits */
++	uint8_t root_bytes;     /* root_bits / PCTRIE_LEVEL_BITS */
+ 	struct pctrie_pool pool;
+ 	/* indexed by the first root_bits of the key */
+ 	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
+ };
+ 
++/* The index of a key in the root of a table, shift being its root_shift. */
++static inline uint32_t
++pctrie_root_index(const uint8_t *key, uint8_t shift)
++{
++	uint32_t v;
++
++	memcpy(&v, key, sizeof(v));
++	return rte_be_to_cpu_32(v) >> shift;
++}
++
++/* An IPv4 address, in network byte order, as a key: its bytes, then zeroes. */
++static inline void
++pctrie_key_from_ip4(uint8_t key[PCTRIE_KEY_MAX], rte_be32_t ip)
++{
++	/* the address is the first 4 bytes of the first word, as they are in memory */
++#if RTE_BYTE_ORDER == RTE_BIG_ENDIAN
++	const unsigned int shift = CHAR_BIT * sizeof(ip);
++#else
++	const unsigned int shift = 0;
++#endif
++	const uint64_t w[PCTRIE_KEY_WORDS] = { (uint64_t)ip << shift };
++
++	memcpy(key, w, PCTRIE_KEY_MAX);
++}
++
++/*
++ * Read an entry with a plain load, as rte_lpm does: the writer publishes a
++ * node with a release store, and a lookup only reads a node through the entry
++ * that points to it. A relaxed atomic load gives the same order, but makes
++ * GCC add an instruction to each step of the walk on aarch64. A 32-bit
++ * target needs it, as its plain load is two loads.
++ */
++static inline uint64_t
++pctrie_load(const pctrie_slot_t *slot)
++{
++#ifdef RTE_ARCH_64
++	return *(const uint64_t *)(uintptr_t)slot;
++#else
++	return rte_atomic_load_explicit(slot, rte_memory_order_relaxed);
++#endif
++}
++
+ /* Write a slot that no lookup can reach yet. */
+ static inline void
+ pctrie_slot_init(pctrie_slot_t *slot, uint64_t e)
+@@ -124,6 +175,36 @@ pctrie_slot_init(pctrie_slot_t *slot, uint64_t e)
+ 	rte_atomic_store_explicit(slot, e, rte_memory_order_relaxed);
+ }
+ 
++/*
++ * Move a walk one node down: return the entry that the group of the entry e
++ * holds for key, whose bytes before *byte_idx are already read, and move
++ * *byte_idx past the byte the group reads.
++ */
++static inline uint64_t
++pctrie_step(uint64_t e, const uint8_t *key, unsigned int *byte_idx)
++{
++	const struct pctrie_group *g;
++	const pctrie_slot_t *slot;
++
++	g = PCTRIE_PTR(e);
++	slot = &g->slots[key[*byte_idx]];
++	(*byte_idx)++;
++	return pctrie_load(slot);
++}
++
++/*
++ * Follow the entry e of a root slot down to a leaf and return its next hop.
++ * key points to PCTRIE_KEY_MAX bytes; an IPv4 key is padded with zeroes.
++ */
++static inline uint64_t
++pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
++{
++	while (PCTRIE_TAG(e) != PCTRIE_T_LEAF)
++		e = pctrie_step(e, key, &byte_idx);
++
++	return PCTRIE_NH(e);
++}
++
+ /*
+  * Leaves, for the writer.
+  */
+@@ -151,6 +232,10 @@ void
+ pctrie_lookup_bulk4(void *dp, const uint32_t *ips, uint64_t *next_hops,
+ 		    const unsigned int n);
+ 
++void
++pctrie_lookup_bulk4_be(void *dp, const uint32_t *ips, uint64_t *next_hops,
++		       const unsigned int n);
++
+ void
+ pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
+ 		    uint64_t *next_hops, const unsigned int n);
+diff --git a/lib/fib/pctrie_lookup.c b/lib/fib/pctrie_lookup.c
+new file mode 100644
+index 0000000000..75d16ad3fb
+--- /dev/null
++++ b/lib/fib/pctrie_lookup.c
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <stdint.h>
++#include <string.h>
++
++#include <rte_byteorder.h>
++#include <rte_common.h>
++
++#include "pctrie.h"
++
++/*
++ * The next hop of an address, walked from its root entry: ip is the address
++ * in host byte order, net_ip in network byte order.
++ */
++static inline uint64_t
++lookup4(const struct pctrie_tbl *t, uint32_t ip, rte_be32_t net_ip)
++{
++	uint8_t key[PCTRIE_KEY_MAX];
++
++	pctrie_key_from_ip4(key, net_ip);
++
++	return pctrie_walk(pctrie_load(&t->root[ip >> t->root_shift]), key, t->root_bytes);
++}
++
++void
++pctrie_lookup_bulk4(void *dp, const uint32_t *ips, uint64_t *next_hops,
++		    const unsigned int n)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++)
++		next_hops[i] = lookup4(dp, ips[i], rte_cpu_to_be_32(ips[i]));
++}
++
++void
++pctrie_lookup_bulk4_be(void *dp, const uint32_t *ips, uint64_t *next_hops,
++		       const unsigned int n)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++)
++		next_hops[i] = lookup4(dp, rte_be_to_cpu_32(ips[i]), ips[i]);
++}
++
++static inline uint64_t
++lookup_one6(const struct pctrie_tbl *t, const uint8_t *key)
++{
++	return pctrie_walk(pctrie_load(&t->root[pctrie_root_index(key, t->root_shift)]), key,
++			   t->root_bytes);
++}
++
++/* Several addresses walk one after the other, out of line: lookup_one6() has no stack frame. */
++static __rte_noinline void
++lookup_many6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
++	     uint64_t *next_hops, const unsigned int n)
++{
++	const unsigned int root_bytes = t->root_bytes;
++	const pctrie_slot_t *root = t->root;
++	const uint8_t shift = t->root_shift;
++	unsigned int i;
++
++	for (i = 0; i < n; i++)
++		next_hops[i] = pctrie_walk(pctrie_load(&root[pctrie_root_index(ips[i].a, shift)]),
++					   ips[i].a, root_bytes);
++}
++
++/* A single address walks with no stack frame. */
++void
++pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
++		    uint64_t *next_hops, const unsigned int n)
++{
++	const struct pctrie_tbl *t = dp;
++
++	if (n == 1)
++		next_hops[0] = lookup_one6(t, ips[0].a);
++	else
++		lookup_many6(t, ips, next_hops, n);
++}
+diff --git a/lib/fib/rte_fib.c b/lib/fib/rte_fib.c
+index 652d9bf2b2..7be9d42913 100644
+--- a/lib/fib/rte_fib.c
++++ b/lib/fib/rte_fib.c
+@@ -120,7 +120,8 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
+ 		if (fib->dp == NULL)
+ 			return -rte_errno;
+ 
+-		fib->lookup = pctrie_lookup_bulk4;
++		fib->lookup = (fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0 ?
++			      pctrie_lookup_bulk4_be : pctrie_lookup_bulk4;
+ 		return 0;
+ 	default:
+ 		return -EINVAL;
+@@ -359,6 +360,8 @@ rte_fib_select_lookup(struct rte_fib *fib,
+ 			return -EINVAL;
+ 		fib->lookup = fn;
+ 		return 0;
++	case RTE_FIB_PCTRIE:
++		return type == RTE_FIB_LOOKUP_DEFAULT ? 0 : -EINVAL;
+ 	default:
+ 		return -EINVAL;
+ 	}
+diff --git a/lib/fib/rte_fib6.c b/lib/fib/rte_fib6.c
+index 6694e350d8..52cf8597fe 100644
+--- a/lib/fib/rte_fib6.c
++++ b/lib/fib/rte_fib6.c
+@@ -356,6 +356,8 @@ rte_fib6_select_lookup(struct rte_fib6 *fib,
+ 			return -EINVAL;
+ 		fib->lookup = fn;
+ 		return 0;
++	case RTE_FIB6_PCTRIE:
++		return type == RTE_FIB6_LOOKUP_DEFAULT ? 0 : -EINVAL;
+ 	default:
+ 		return -EINVAL;
+ 	}
+-- 
+2.43.0
+

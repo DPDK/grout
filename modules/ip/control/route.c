@@ -49,6 +49,23 @@ static inline uint32_t fib4_get_num_tbl8(const struct iface *vrf) {
 	return iface_info_vrf(vrf)->ipv4.num_tbl8;
 }
 
+// A PCTRIE FIB has no tbl8.
+static inline bool fib4_has_tbl8(void) {
+	return strcmp(gr_config.fib4_algorithm, "PCTRIE") != 0;
+}
+
+// Fill in the values that a FIB configuration leaves unset. A number of tbl8
+// is refused for a FIB that has none.
+static int fib4_conf_defaults(struct gr_iface_info_vrf_fib *conf) {
+	if (!conf->max_routes)
+		conf->max_routes = max_routes_default;
+	if (!fib4_has_tbl8())
+		return conf->num_tbl8 ? errno_set(ENOTSUP) : 0;
+	if (!conf->num_tbl8)
+		conf->num_tbl8 = fib4_auto_tbl8(conf->max_routes);
+	return 0;
+}
+
 static struct rte_fib *get_fib(uint16_t vrf_id) {
 	struct iface *iface = get_vrf_iface(vrf_id);
 	if (iface == NULL)
@@ -69,6 +86,14 @@ static struct rte_fib *create_fib(const struct iface *vrf) {
 	};
 	if (strcmp(gr_config.fib4_algorithm, "DUMMY") == 0) {
 		conf.type = RTE_FIB_DUMMY;
+	} else if (strcmp(gr_config.fib4_algorithm, "PCTRIE") == 0) {
+#ifdef HAVE_RTE_FIB_PCTRIE
+		// zeroes: no limit of memory and the default root
+		conf.type = RTE_FIB_PCTRIE;
+		conf.pctrie = (struct rte_fib_pctrie_conf) {0};
+#else
+		return errno_set_null(ENOTSUP);
+#endif
 	} else {
 		conf.type = RTE_FIB_DIR24_8;
 		conf.dir24_8.nh_sz = RTE_FIB_DIR24_8_8B;
@@ -102,17 +127,25 @@ static int fib4_init(struct iface *vrf) {
 	struct gr_iface_info_vrf_fib *conf = &iface_info_vrf(vrf)->ipv4;
 	struct rte_fib *fib;
 
-	if (!conf->max_routes)
-		conf->max_routes = max_routes_default;
-	if (!conf->num_tbl8)
-		conf->num_tbl8 = fib4_auto_tbl8(conf->max_routes);
+	if (fib4_conf_defaults(conf) < 0)
+		return -errno;
 
-	LOG(INFO,
-	    "creating IPv4 FIB for VRF %s(%u) max_routes=%u num_tbl8=%u",
-	    vrf->name,
-	    vrf->id,
-	    conf->max_routes,
-	    conf->num_tbl8);
+	if (fib4_has_tbl8()) {
+		LOG(INFO,
+		    "creating IPv4 FIB for VRF %s(%u) algorithm=%s max_routes=%u num_tbl8=%u",
+		    vrf->name,
+		    vrf->id,
+		    gr_config.fib4_algorithm,
+		    conf->max_routes,
+		    conf->num_tbl8);
+	} else {
+		LOG(INFO,
+		    "creating IPv4 FIB for VRF %s(%u) algorithm=%s max_routes=%u",
+		    vrf->name,
+		    vrf->id,
+		    gr_config.fib4_algorithm,
+		    conf->max_routes);
+	}
 
 	fib = create_fib(vrf);
 	if (fib == NULL)
@@ -780,8 +813,8 @@ static void rib4_metrics_collect(struct metrics_writer *w) {
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		uint32_t used_tbl8, total_tbl8;
 		struct rte_fib *fib = iface_info_vrf(vrf_iface)->fib4;
-		if (fib != NULL) {
-			rte_fib_tbl8_get_stats(fib, &used_tbl8, &total_tbl8);
+		// a FIB without tbl8 (PCTRIE) has none to report
+		if (fib != NULL && rte_fib_tbl8_get_stats(fib, &used_tbl8, &total_tbl8) == 0) {
 			metric_emit(&ctx, &m_max_tbl8, total_tbl8);
 			metric_emit(&ctx, &m_used_tbl8, used_tbl8);
 		}
@@ -903,10 +936,8 @@ static int fib4_reconfig(struct iface *vrf) {
 	struct gr_iface_info_vrf_fib *conf = &iface_info_vrf(vrf)->ipv4;
 	struct rte_fib *old_fib, *new_fib;
 
-	if (!conf->max_routes)
-		conf->max_routes = max_routes_default;
-	if (!conf->num_tbl8)
-		conf->num_tbl8 = fib4_auto_tbl8(conf->max_routes);
+	if (fib4_conf_defaults(conf) < 0)
+		return -errno;
 
 	old_fib = iface_info_vrf(vrf)->fib4;
 	new_fib = create_fib(vrf);
@@ -940,7 +971,7 @@ static struct api_out fib4_info_list(const void *request, struct api_ctx *ctx) {
 		info.vrf_id = GR_VRF_ID_UNDEF;
 		info.max_routes = max_routes_default;
 		info.used_routes = 0;
-		info.num_tbl8 = fib4_auto_tbl8(max_routes_default);
+		info.num_tbl8 = fib4_has_tbl8() ? fib4_auto_tbl8(max_routes_default) : 0;
 		info.used_tbl8 = 0;
 		api_send(ctx, sizeof(info), &info);
 	}
@@ -956,6 +987,9 @@ static struct api_out fib4_info_list(const void *request, struct api_ctx *ctx) {
 		info.used_routes = fib4_total_routes(v);
 #ifdef HAVE_RTE_FIB_TBL8_GET_STATS
 		struct rte_fib *fib = iface_info_vrf(vrf)->fib4;
+		// a FIB without tbl8 (PCTRIE) leaves them unchanged
+		info.num_tbl8 = 0;
+		info.used_tbl8 = 0;
 		if (fib != NULL)
 			rte_fib_tbl8_get_stats(fib, &info.used_tbl8, &info.num_tbl8);
 #else

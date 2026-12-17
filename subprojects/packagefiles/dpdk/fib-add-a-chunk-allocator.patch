@@ -1,0 +1,729 @@
+From 1e570e4f5f2d4cba45f3ada826aae6f362bbac07 Mon Sep 17 00:00:00 2001
+From: Maxime Leroy <maxime@leroys.fr>
+Date: Mon, 14 Dec 2026 22:31:27 +0100
+Subject: [PATCH dpdk 03/17] fib: add a chunk allocator
+
+Add an allocator internal to the FIB library, for the nodes of the
+path-compressed trie added next. It cuts objects of one size from chunks
+of memory taken from rte_malloc_socket() when objects are needed. A
+chunk keeps its own free objects. Objects are taken from the lowest
+chunk with free ones, found in an rte_bitset of the chunks, so that the
+highest chunks empty first: a later patch gives them back to the EAL
+heap.
+
+With 4 objects a chunk:
+
+  chunk  objects (x: taken, .: free)    free
+    0    [x][x][x][x]                     0                    (1)
+    1    [x][.][x][.]                     2                    (2)
+    2    [x][.][.][.]                     3
+    3    [.][.][.][.]                     4
+
+  get() returns an object of chunk 1                           (3)
+
+  (1) a chunk is cut into objects when it is taken; the bitset skips
+      a chunk without a free object
+  (2) the free objects of a chunk are chained through their first
+      bytes
+  (3) objects come from the lowest chunk with a free one, chunk 1 and
+      not chunk 3, which therefore stays empty
+
+This is a slab allocator, with one size of object per allocator: the
+trie uses one for each kind of node.
+
+The caller keeps the index of the chunk of each object, which
+fib_chunks_put() needs. Finding it from the address would take chunks
+aligned on their size, which waste about half of the heap with
+rte_malloc(), or a search among the chunks on each put.
+
+An rte_mempool does not fit these nodes: the number of objects it holds
+is fixed when it is created, it never gives memory back, and each one
+takes memzones and a name unique in the process. rte_fib_create() also
+holds the lock of the tailq list while it creates the dataplane, and
+rte_mempool_create() takes that lock.
+
+The functions are internal symbols, for the unit tests, which check
+with fib_chunks_audit() that the free objects of each chunk match the
+counters.
+
+Signed-off-by: Maxime Leroy <maxime@leroys.fr>
+---
+ app/test/meson.build       |   1 +
+ app/test/test_fib_chunks.c | 195 ++++++++++++++++++++++++++++
+ lib/fib/fib_chunks.c       | 260 +++++++++++++++++++++++++++++++++++++
+ lib/fib/fib_chunks.h       | 162 +++++++++++++++++++++++
+ lib/fib/meson.build        |   8 +-
+ 5 files changed, 625 insertions(+), 1 deletion(-)
+ create mode 100644 app/test/test_fib_chunks.c
+ create mode 100644 lib/fib/fib_chunks.c
+ create mode 100644 lib/fib/fib_chunks.h
+
+diff --git a/app/test/meson.build b/app/test/meson.build
+index 6ff104ccdd..c7c45143ea 100644
+--- a/app/test/meson.build
++++ b/app/test/meson.build
+@@ -93,6 +93,7 @@ source_file_deps = {
+     'test_fib.c': ['net', 'fib'],
+     'test_fib6.c': ['rib', 'fib'],
+     'test_fib6_perf.c': ['fib'],
++    'test_fib_chunks.c': ['fib'],
+     'test_fib_perf.c': ['net', 'fib'],
+     'test_flow_classify.c': ['net', 'acl', 'table', 'ethdev', 'flow_classify'],
+     'test_func_reentrancy.c': ['hash', 'lpm'],
+diff --git a/app/test/test_fib_chunks.c b/app/test/test_fib_chunks.c
+new file mode 100644
+index 0000000000..b4b77a74a2
+--- /dev/null
++++ b/app/test/test_fib_chunks.c
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#define ALLOW_INTERNAL_API
++
++#include <errno.h>
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "fib_chunks.h"
++#include "test.h"
++
++#define SMALL           64      /* bytes of a small object */
++#define BIG             4096    /* bytes of an object that fills its chunk */
++#define OBJS            100     /* objects in a chunk */
++#define NB_CHUNKS       200     /* more than the bits of a word of the bitset */
++#define NEAR_CHUNK      10      /* a chunk in the first word of the bitset */
++#define FAR_CHUNK       100     /* a chunk in the second word of the bitset */
++
++/* Chunks taken from the system, and free objects among theirs. */
++static int
++expect(const struct fib_chunks *a, uint32_t chunks, uint64_t free)
++{
++	TEST_ASSERT_EQUAL(fib_chunks_count(a), chunks, "%u chunks, not %u",
++			  fib_chunks_count(a), chunks);
++	TEST_ASSERT_EQUAL(fib_chunks_free_obj_count(a), free,
++			  "%" PRIu64 " free objects, not %" PRIu64,
++			  fib_chunks_free_obj_count(a), free);
++	TEST_ASSERT_EQUAL(fib_chunks_obj_count(a),
++			  (uint64_t)chunks * fib_chunks_objs_per_chunk(a),
++			  "%" PRIu64 " objects in %u chunks", fib_chunks_obj_count(a), chunks);
++	TEST_ASSERT_SUCCESS(fib_chunks_audit(a), "audit failed");
++	return TEST_SUCCESS;
++}
++
++static int
++test_init(void)
++{
++	struct fib_chunks_conf conf = { .obj_size = 1, .objs_per_chunk = OBJS };
++	struct fib_chunks a;
++	uint32_t chunk;
++
++	conf.obj_size = 0;
++	TEST_ASSERT_EQUAL(fib_chunks_init(&a, &conf), -EINVAL, "no object size");
++	conf.obj_size = 1;
++	conf.objs_per_chunk = 0;
++	TEST_ASSERT_EQUAL(fib_chunks_init(&a, &conf), -EINVAL, "no object a chunk");
++	/* a chunk of 4 GB, one byte above the largest */
++	conf.obj_size = 1 << 20;
++	conf.objs_per_chunk = 1 << 12;
++	TEST_ASSERT_EQUAL(fib_chunks_init(&a, &conf), -EINVAL, "chunk too large");
++
++	/* objects are rounded up to 8 bytes, and hold the free link */
++	conf.obj_size = 1;
++	conf.objs_per_chunk = OBJS;
++	TEST_ASSERT_SUCCESS(fib_chunks_init(&a, &conf), "init failed");
++	TEST_ASSERT_EQUAL(fib_chunks_objs_per_chunk(&a), OBJS, "%u objects a chunk",
++			  fib_chunks_objs_per_chunk(&a));
++	TEST_ASSERT_EQUAL(fib_chunks_chunk_size(&a), FIB_CHUNK_OBJ_ALIGN * OBJS,
++			  "%zu bytes a chunk", fib_chunks_chunk_size(&a));
++	TEST_ASSERT_SUCCESS(expect(&a, 0, 0), "memory taken before any object");
++	TEST_ASSERT_NULL(fib_chunks_get(&a, &chunk), "object taken without a chunk");
++	fib_chunks_free(&a);
++	return TEST_SUCCESS;
++}
++
++/* Objects come from the lowest chunk with free ones, inside their chunk. */
++static int
++test_take_put(void)
++{
++	struct fib_chunks_conf conf = { .obj_size = SMALL, .objs_per_chunk = OBJS };
++	struct fib_chunk_obj *first = NULL;
++	struct fib_chunk_obj *o;
++	struct fib_chunks a;
++	uint32_t chunk, i;
++
++	TEST_ASSERT_SUCCESS(fib_chunks_init(&a, &conf), "init failed");
++	TEST_ASSERT_SUCCESS(fib_chunks_alloc_chunk(&a), "no chunk");
++	TEST_ASSERT_SUCCESS(expect(&a, 1, OBJS), "one chunk cut");
++	for (i = 0; i < OBJS; i++) {
++		o = fib_chunks_get(&a, &chunk);
++		TEST_ASSERT(o != NULL && chunk == 0, "object %u not from chunk 0", i);
++		TEST_ASSERT(fib_chunks_is_valid_obj(&a, 0, o), "object %u out of its chunk", i);
++		if (i == 0)
++			first = o;
++	}
++	TEST_ASSERT(!fib_chunks_is_valid_obj(&a, 0, RTE_PTR_ADD(first, 1)) &&
++		    !fib_chunks_is_valid_obj(&a, 0, RTE_PTR_ADD(first, SMALL * OBJS)) &&
++		    !fib_chunks_is_valid_obj(&a, 1, first), "object of no chunk accepted");
++	TEST_ASSERT_NULL(fib_chunks_get(&a, &chunk), "more objects than cut");
++	TEST_ASSERT_SUCCESS(expect(&a, 1, 0), "chunk full");
++
++	TEST_ASSERT_SUCCESS(fib_chunks_alloc_chunk(&a), "no chunk");
++	o = fib_chunks_get(&a, &chunk);
++	TEST_ASSERT(o != NULL && chunk == 1, "object not from the new chunk");
++	/* an object put back in the lowest chunk is the next one taken */
++	fib_chunks_put(&a, first, 0);
++	TEST_ASSERT_SUCCESS(expect(&a, 2, OBJS), "one object put back");
++	TEST_ASSERT(fib_chunks_get(&a, &chunk) == first && chunk == 0,
++		    "object not taken from the lowest chunk");
++	fib_chunks_put(&a, first, 0);
++	fib_chunks_put(&a, o, 1);
++	TEST_ASSERT_SUCCESS(expect(&a, 2, OBJS + 1), "objects put back");
++	fib_chunks_free(&a);
++	return TEST_SUCCESS;
++}
++
++/*
++ * More chunks than one word of the bitset holds: the objects still come from
++ * the lowest chunk with free ones.
++ */
++static int
++test_many_chunks(void)
++{
++	struct fib_chunks_conf conf = { .obj_size = BIG, .objs_per_chunk = 1 };
++	const uint32_t n = NB_CHUNKS;
++	struct fib_chunks a;
++	void *o[NB_CHUNKS];
++	uint32_t chunk, i;
++
++	TEST_ASSERT_SUCCESS(fib_chunks_init(&a, &conf), "init failed");
++	for (i = 0; i < n; i++) {
++		TEST_ASSERT_SUCCESS(fib_chunks_alloc_chunk(&a), "no chunk %u", i);
++		o[i] = fib_chunks_get(&a, &chunk);
++		TEST_ASSERT(o[i] != NULL && chunk == i, "object %u from chunk %u",
++			    i, chunk);
++	}
++	TEST_ASSERT_SUCCESS(expect(&a, n, 0), "all taken");
++
++	/* the next chunk with a free object is found words of the bitset away */
++	fib_chunks_put(&a, o[FAR_CHUNK], FAR_CHUNK);
++	fib_chunks_put(&a, o[NEAR_CHUNK], NEAR_CHUNK);
++	TEST_ASSERT(fib_chunks_get(&a, &chunk) == o[NEAR_CHUNK] && chunk == NEAR_CHUNK,
++		    "object not taken from chunk %u", NEAR_CHUNK);
++	TEST_ASSERT(fib_chunks_get(&a, &chunk) == o[FAR_CHUNK] && chunk == FAR_CHUNK,
++		    "object not taken from chunk %u", FAR_CHUNK);
++
++	/* free the chunks of odd index from the top: the lowest is taken first */
++	for (i = n; i-- > 0;)
++		if (i % 2 == 1)
++			fib_chunks_put(&a, o[i], i);
++	TEST_ASSERT_SUCCESS(expect(&a, n, n / 2), "half free");
++	TEST_ASSERT(fib_chunks_get(&a, &chunk) == o[1] && chunk == 1,
++		    "object not taken from the lowest chunk");
++	fib_chunks_put(&a, o[1], 1);
++
++	for (i = 0; i < n; i += 2)
++		fib_chunks_put(&a, o[i], i);
++	TEST_ASSERT_SUCCESS(expect(&a, n, n), "all free");
++	fib_chunks_free(&a);
++	return TEST_SUCCESS;
++}
++
++/* The audit finds a counter that does not match the chunks. */
++static int
++test_audit(void)
++{
++	struct fib_chunks_conf conf = { .obj_size = SMALL, .objs_per_chunk = OBJS };
++	struct fib_chunks a;
++
++	TEST_ASSERT_SUCCESS(fib_chunks_init(&a, &conf), "init failed");
++	TEST_ASSERT_SUCCESS(fib_chunks_alloc_chunk(&a), "no chunk");
++	TEST_ASSERT_SUCCESS(fib_chunks_audit(&a), "audit failed");
++	a.nb_free_objs--;
++	TEST_ASSERT_EQUAL(fib_chunks_audit(&a), -EINVAL, "wrong count not found");
++	a.nb_free_objs++;
++	a.chunks[0].nb_free_objs--;
++	TEST_ASSERT_EQUAL(fib_chunks_audit(&a), -EINVAL, "wrong count not found");
++	a.chunks[0].nb_free_objs++;
++	TEST_ASSERT_SUCCESS(fib_chunks_audit(&a), "audit failed");
++	fib_chunks_free(&a);
++	return TEST_SUCCESS;
++}
++
++static struct unit_test_suite fib_chunks_tests = {
++	.suite_name = "fib chunks autotest",
++	.unit_test_cases = {
++		TEST_CASE(test_init),
++		TEST_CASE(test_take_put),
++		TEST_CASE(test_many_chunks),
++		TEST_CASE(test_audit),
++		TEST_CASES_END()
++	}
++};
++
++static int
++test_fib_chunks(void)
++{
++	return unit_test_suite_runner(&fib_chunks_tests);
++}
++
++REGISTER_FAST_TEST(fib_chunks_autotest, NOHUGE_OK, ASAN_OK, test_fib_chunks);
+diff --git a/lib/fib/fib_chunks.c b/lib/fib/fib_chunks.c
+new file mode 100644
+index 0000000000..9dc3d3c508
+--- /dev/null
++++ b/lib/fib/fib_chunks.c
+@@ -0,0 +1,260 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#include <errno.h>
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/types.h>
++
++#include <rte_bitset.h>
++#include <rte_common.h>
++#include <rte_log.h>
++#include <rte_malloc.h>
++
++#include <eal_export.h>
++
++#include "fib_chunks.h"
++#include "fib_log.h"
++
++/*
++ * The table of chunks starts with room for TABLE_MIN_CHUNKS chunks, a
++ * multiple of the bits of a bitset word, and grows by TABLE_GROWTH when full.
++ */
++#define TABLE_MIN_CHUNKS        RTE_BITSET_WORD_BITS
++#define TABLE_GROWTH            2
++
++/* The most bytes of a chunk. */
++#define CHUNK_MAX_SIZE          UINT32_MAX
++
++/* The lowest chunk with free objects at index from or above, or FIB_CHUNK_NONE. */
++static uint32_t
++find_free_chunk(const struct fib_chunks *a, uint32_t from)
++{
++	ssize_t bit;
++
++	if (from >= a->nb_chunks)
++		return FIB_CHUNK_NONE;
++
++	bit = rte_bitset_find_set(a->free_map, a->nb_chunks, from,
++				  a->nb_chunks - from);
++	if (bit < 0)
++		return FIB_CHUNK_NONE;
++
++	return bit;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_put)
++void
++fib_chunks_put(struct fib_chunks *a, struct fib_chunk_obj *obj, uint32_t chunk)
++{
++	struct fib_chunk *c = &a->chunks[chunk];
++
++	SLIST_INSERT_HEAD(&c->free, obj, next);
++	c->nb_free_objs++;
++	a->nb_free_objs++;
++
++	if (c->nb_free_objs == 1)
++		rte_bitset_set(a->free_map, chunk);
++	if (chunk < a->first_free)
++		a->first_free = chunk;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_init)
++int
++fib_chunks_init(struct fib_chunks *a, const struct fib_chunks_conf *conf)
++{
++	uint32_t obj_size;
++
++	if (conf->obj_size == 0 || conf->objs_per_chunk == 0)
++		return -EINVAL;
++
++	obj_size = RTE_MAX(conf->obj_size, (uint32_t)sizeof(struct fib_chunk_obj));
++	obj_size = RTE_ALIGN_CEIL(obj_size, FIB_CHUNK_OBJ_ALIGN);
++	if (obj_size < conf->obj_size ||
++	    (uint64_t)obj_size * conf->objs_per_chunk > CHUNK_MAX_SIZE)
++		return -EINVAL;
++
++	memset(a, 0, sizeof(*a));
++	a->conf = *conf;
++	a->conf.obj_size = obj_size;
++	a->first_free = FIB_CHUNK_NONE;
++
++	return 0;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_free)
++void
++fib_chunks_free(struct fib_chunks *a)
++{
++	uint32_t i;
++
++	for (i = 0; i < a->nb_chunks; i++)
++		rte_free(a->chunks[i].mem);
++
++	rte_free(a->chunks);
++	rte_free(a->free_map);
++}
++
++/* Make room for more chunks in the table of chunks and in free_map. */
++static int
++table_grow(struct fib_chunks *a)
++{
++	uint64_t alloc = RTE_MAX(TABLE_MIN_CHUNKS, (uint64_t)TABLE_GROWTH * a->chunks_alloc);
++	struct fib_chunk *chunks;
++	uint64_t *map;
++
++	/* the chunk indexes stay below FIB_CHUNK_NONE */
++	if (alloc >= FIB_CHUNK_NONE || alloc > SIZE_MAX / sizeof(*chunks))
++		return -ENOMEM;
++
++	chunks = rte_realloc_socket(a->chunks, alloc * sizeof(*chunks), 0,
++				    a->conf.socket_id);
++	if (chunks == NULL)
++		return -ENOMEM;
++	a->chunks = chunks;
++
++	map = rte_realloc_socket(a->free_map, RTE_BITSET_SIZE(alloc), 0,
++				 a->conf.socket_id);
++	if (map == NULL)
++		return -ENOMEM;
++	memset(map + RTE_BITSET_NUM_WORDS(a->chunks_alloc), 0,
++	       RTE_BITSET_SIZE(alloc) - RTE_BITSET_SIZE(a->chunks_alloc));
++	a->free_map = map;
++
++	a->chunks_alloc = alloc;
++
++	return 0;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_alloc_chunk)
++int
++fib_chunks_alloc_chunk(struct fib_chunks *a)
++{
++	uint32_t chunk = a->nb_chunks;
++	uint8_t *mem;
++	uint32_t i;
++	int ret;
++
++	if (chunk == a->chunks_alloc) {
++		ret = table_grow(a);
++		if (ret != 0)
++			return ret;
++	}
++
++	mem = rte_malloc_socket(NULL, fib_chunks_chunk_size(a),
++				RTE_CACHE_LINE_SIZE, a->conf.socket_id);
++	if (mem == NULL)
++		return -ENOMEM;
++
++	a->chunks[chunk] = (struct fib_chunk){ .mem = mem };
++	a->nb_chunks++;
++
++	/* cut the chunk into objects, all free */
++	for (i = 0; i < a->conf.objs_per_chunk; i++)
++		fib_chunks_put(a, RTE_PTR_ADD(mem, (size_t)i * a->conf.obj_size), chunk);
++
++	return 0;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_get)
++struct fib_chunk_obj *
++fib_chunks_get(struct fib_chunks *a, uint32_t *chunk)
++{
++	struct fib_chunk_obj *o;
++	struct fib_chunk *c;
++
++	if (a->first_free == FIB_CHUNK_NONE)
++		return NULL;
++
++	*chunk = a->first_free;
++	c = &a->chunks[*chunk];
++
++	o = SLIST_FIRST(&c->free);
++	SLIST_REMOVE_HEAD(&c->free, next);
++	c->nb_free_objs--;
++	a->nb_free_objs--;
++
++	if (c->nb_free_objs == 0) {
++		rte_bitset_clear(a->free_map, *chunk);
++		a->first_free = a->nb_free_objs == 0 ? FIB_CHUNK_NONE :
++				find_free_chunk(a, *chunk + 1);
++	}
++
++	return o;
++}
++
++/* The free objects of the chunk of index chunk, or -1 if one is not in it. */
++static int64_t
++count_free_objs(const struct fib_chunks *a, uint32_t chunk)
++{
++	const struct fib_chunk_obj *o;
++	uint32_t n = 0;
++
++	SLIST_FOREACH(o, &a->chunks[chunk].free, next) {
++		if (n == a->conf.objs_per_chunk ||
++		    !fib_chunks_is_valid_obj(a, chunk, o))
++			return -1;
++		n++;
++	}
++
++	return n;
++}
++
++/* The index chunk is the one of a chunk that has free objects. */
++static bool
++chunk_has_free_objs(const struct fib_chunks *a, uint32_t chunk)
++{
++	if (!fib_chunks_is_valid_chunk(a, chunk))
++		return false;
++
++	return a->chunks[chunk].nb_free_objs != 0;
++}
++
++RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_audit)
++int
++fib_chunks_audit(const struct fib_chunks *a)
++{
++	uint32_t first_free = FIB_CHUNK_NONE;
++	uint64_t nb_free_objs = 0;
++	int ret = 0;
++	uint32_t i;
++
++	/* count again the chunks and their free objects, from their free lists */
++	for (i = 0; i < a->nb_chunks; i++) {
++		const struct fib_chunk *c = &a->chunks[i];
++		int64_t n;
++
++		n = count_free_objs(a, i);
++		if (n != c->nb_free_objs) {
++			FIB_LOG(ERR, "chunk %u: %" PRId64 " free objects in its list, "
++				"its counter says %u", i, n, c->nb_free_objs);
++			ret = -EINVAL;
++			continue;
++		}
++
++		nb_free_objs += n;
++		if (n != 0 && first_free == FIB_CHUNK_NONE)
++			first_free = i;
++	}
++
++	/* the bit of each index of the table says if its chunk has free objects */
++	for (i = 0; i < a->chunks_alloc; i++) {
++		if (rte_bitset_test(a->free_map, i) != chunk_has_free_objs(a, i)) {
++			FIB_LOG(ERR, "chunk %u: wrong bit in free_map", i);
++			ret = -EINVAL;
++		}
++	}
++
++	/* the counters match what was counted again */
++	if (nb_free_objs != a->nb_free_objs || first_free != a->first_free) {
++		FIB_LOG(ERR, "counted again %" PRIu64 " free objects, first free %u; "
++			"the counters say %" PRIu64 ", %u", nb_free_objs, first_free,
++			a->nb_free_objs, a->first_free);
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
+diff --git a/lib/fib/fib_chunks.h b/lib/fib/fib_chunks.h
+new file mode 100644
+index 0000000000..149aa874e3
+--- /dev/null
++++ b/lib/fib/fib_chunks.h
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ * Copyright(c) 2026 Maxime Leroy, Free SAS
++ */
++
++#ifndef _FIB_CHUNKS_H_
++#define _FIB_CHUNKS_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/queue.h>
++
++#include <rte_compat.h>
++
++/*
++ * Objects of one size, cut from chunks of memory taken from the EAL heap when
++ * objects are needed. A chunk keeps its own free objects. Objects are taken
++ * from the lowest chunk that has free ones.
++ *
++ * A chunk starts on a cache line: objects of a size multiple of
++ * RTE_CACHE_LINE_MIN_SIZE are aligned on RTE_CACHE_LINE_MIN_SIZE.
++ *
++ * The caller keeps the index of the chunk of each object it takes, and
++ * serializes the calls on an allocator.
++ */
++
++/* The index of no chunk. */
++#define FIB_CHUNK_NONE          UINT32_MAX
++
++/* The size of an object is rounded up to a multiple of that many bytes. */
++#define FIB_CHUNK_OBJ_ALIGN     sizeof(uint64_t)
++
++struct fib_chunks_conf {
++	int socket_id;                  /* of the memory of the chunks */
++	uint32_t obj_size;              /* bytes of an object */
++	uint32_t objs_per_chunk;        /* objects in a chunk */
++};
++
++/* The start of every object: it chains the free objects of a chunk. */
++struct fib_chunk_obj {
++	SLIST_ENTRY(fib_chunk_obj) next;
++};
++
++struct fib_chunk {
++	uint8_t *mem;                           /* the objects */
++	SLIST_HEAD(, fib_chunk_obj) free;       /* free objects */
++	uint32_t nb_free_objs;                  /* objects in free */
++};
++
++/* The table of chunks is made larger when nb_chunks reaches chunks_alloc. */
++struct fib_chunks {
++	struct fib_chunks_conf conf;    /* obj_size is rounded up */
++
++	/* the table of chunks, indexed by chunk index */
++	struct fib_chunk *chunks;
++	uint32_t nb_chunks;             /* the indexes of the chunks are below it */
++	uint32_t chunks_alloc;          /* allocated entries of chunks and bits of free_map */
++
++	/* the free objects */
++	uint64_t *free_map;             /* an rte_bitset: bit i set when chunk i has free objects */
++	uint32_t first_free;            /* lowest chunk with free objects, or FIB_CHUNK_NONE */
++	uint64_t nb_free_objs;          /* free objects of all the chunks */
++};
++
++/* The chunks taken from the EAL heap. */
++static inline uint32_t
++fib_chunks_count(const struct fib_chunks *a)
++{
++	return a->nb_chunks;
++}
++
++/* The objects in one chunk. */
++static inline uint32_t
++fib_chunks_objs_per_chunk(const struct fib_chunks *a)
++{
++	return a->conf.objs_per_chunk;
++}
++
++/* The bytes of a chunk. */
++static inline size_t
++fib_chunks_chunk_size(const struct fib_chunks *a)
++{
++	return (size_t)a->conf.objs_per_chunk * a->conf.obj_size;
++}
++
++/* The objects of the chunks, free or not. */
++static inline uint64_t
++fib_chunks_obj_count(const struct fib_chunks *a)
++{
++	return (uint64_t)a->nb_chunks * a->conf.objs_per_chunk;
++}
++
++/* The free objects. */
++static inline uint64_t
++fib_chunks_free_obj_count(const struct fib_chunks *a)
++{
++	return a->nb_free_objs;
++}
++
++/* The index chunk is the one of a chunk. */
++static inline bool
++fib_chunks_is_valid_chunk(const struct fib_chunks *a, uint32_t chunk)
++{
++	return chunk < a->nb_chunks;
++}
++
++/* obj is an object of the chunk of index chunk. */
++static inline bool
++fib_chunks_is_valid_obj(const struct fib_chunks *a, uint32_t chunk, const void *obj)
++{
++	uintptr_t o = (uintptr_t)obj;
++	uintptr_t mem;
++
++	if (!fib_chunks_is_valid_chunk(a, chunk))
++		return false;
++
++	mem = (uintptr_t)a->chunks[chunk].mem;
++	return o >= mem && o - mem < fib_chunks_chunk_size(a) &&
++	       (o - mem) % a->conf.obj_size == 0;
++}
++
++/*
++ * Prepare an allocator of objects of conf->obj_size bytes. It takes no
++ * memory yet. Returns 0, or -EINVAL for a wrong configuration.
++ */
++__rte_internal
++int
++fib_chunks_init(struct fib_chunks *a, const struct fib_chunks_conf *conf);
++
++/* Give back the memory of all the chunks, whatever their objects. */
++__rte_internal
++void
++fib_chunks_free(struct fib_chunks *a);
++
++/*
++ * Take a chunk from the EAL heap and cut it into free objects.
++ * Returns 0, or -ENOMEM without memory.
++ */
++__rte_internal
++int
++fib_chunks_alloc_chunk(struct fib_chunks *a);
++
++/*
++ * Take a free object and the index of its chunk, or NULL if there is no free
++ * object. It never takes memory from the EAL heap: fib_chunks_alloc_chunk()
++ * gives more free objects.
++ */
++__rte_internal
++struct fib_chunk_obj *
++fib_chunks_get(struct fib_chunks *a, uint32_t *chunk);
++
++/* An object taken from chunk is free again. */
++__rte_internal
++void
++fib_chunks_put(struct fib_chunks *a, struct fib_chunk_obj *obj, uint32_t chunk);
++
++/* Check that the free objects of each chunk match the counters: 0 or -EINVAL. */
++__rte_internal
++int
++fib_chunks_audit(const struct fib_chunks *a);
++
++#endif /* _FIB_CHUNKS_H_ */
+diff --git a/lib/fib/meson.build b/lib/fib/meson.build
+index 573fc50ff1..251ab3464d 100644
+--- a/lib/fib/meson.build
++++ b/lib/fib/meson.build
+@@ -2,7 +2,13 @@
+ # Copyright(c) 2018 Vladimir Medvedkin <medvedkinv@gmail.com>
+ # Copyright(c) 2019 Intel Corporation
+ 
+-sources = files('rte_fib.c', 'rte_fib6.c', 'dir24_8.c', 'trie.c')
++sources = files(
++        'dir24_8.c',
++        'fib_chunks.c',
++        'rte_fib.c',
++        'rte_fib6.c',
++        'trie.c',
++)
+ headers = files('rte_fib.h', 'rte_fib6.h')
+ deps += ['rib']
+ deps += ['rcu']
+-- 
+2.43.0
+
