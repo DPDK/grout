@@ -207,7 +207,7 @@ static struct rte_rcu_qsbr *rcu;
 // --adaptive-irq: an idle worker arms its rxqs via rte_eth_dev_rx_intr_* and blocks on
 // their eventfds through this thread's epoll until one fires. Arm -EAGAIN means
 // traffic was pending (not armed): poll and retry; other errors disable adaptive-irq.
-// epoll entries are never removed (queues may share one portal eventfd); the
+// epoll entries are removed at reconfig, before another worker may get the rxq; the
 // wakeup_fd is in the set too, so a reconfig/shutdown kick breaks the block.
 static int
 adaptive_irq_wait(struct worker *w, vec struct queue_map *rxqs, vec struct queue_map **registered) {
@@ -272,8 +272,7 @@ adaptive_irq_wait(struct worker *w, vec struct queue_map *rxqs, vec struct queue
 		ret = rte_eth_dev_rx_intr_ctl_q(
 			qm->port_id, qm->queue_id, RTE_EPOLL_PER_THREAD, RTE_INTR_EVENT_ADD, NULL
 		);
-		// -EEXIST: fd already in the epoll set (queues can share a portal eventfd, e.g. dpaa2)
-		if (ret == 0 || ret == -EEXIST)
+		if (ret == 0)
 			vec_add(*registered, *qm);
 	}
 
@@ -424,7 +423,11 @@ void *gr_datapath_loop(void *priv) {
 	atomic_store(&w->started, true);
 
 reconfig:
-	// a reload may have stop/started ports; invalidate the cache to re-register
+	// a reload may give our rxqs to other workers or stop/start ports: leave the epoll set
+	vec_foreach_ref (struct queue_map *qm, airq_registered)
+		rte_eth_dev_rx_intr_ctl_q(
+			qm->port_id, qm->queue_id, RTE_EPOLL_PER_THREAD, RTE_INTR_EVENT_DEL, NULL
+		);
 	vec_free(airq_registered);
 
 	if (atomic_load(&w->shutdown))

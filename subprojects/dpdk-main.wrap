@@ -9,7 +9,8 @@ diff_files =
 	dpdk/hash-do-not-wait-for-readers-with-the-writer-lock-he.patch,
 	dpdk/hash-fix-double-free-on-delete-with-RCU.patch,
 	dpdk/fib-expose-tbl8-usage-statistics.patch,
-	dpdk/graph-fix-node-xstat-offset-computation.patch
+	dpdk/graph-fix-node-xstat-offset-computation.patch,
+	dpdk/interrupts-keep-the-vectors-that-share-an-FD.patch
 
 [provide]
 dependency_names = libdpdk-main
