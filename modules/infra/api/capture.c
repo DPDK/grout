@@ -79,7 +79,7 @@ static struct api_out capture_list(const void * /*request*/, struct api_ctx *ctx
 			.iface_id = s->iface_id,
 			.direction = s->direction,
 			.snap_len = s->snap_len,
-			.pkt_count = atomic_load(&s->ring->prod_head),
+			.pkt_count = atomic_load(&s->bpf_passed),
 			.drops = atomic_load(&s->drops),
 		};
 		api_send(ctx, sizeof(info), &info);

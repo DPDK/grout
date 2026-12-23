@@ -24,13 +24,13 @@
 //
 //   index:  0    1    2    3    4    5    6    7
 //          +----+----+----+----+----+----+----+----+
-//   seq:   |s=5 |s=6 |s=7 |s=8 |s=9 |s=10|s=11|s=12|
-//   data:  |pkt |pkt |pkt |pkt |pkt |... |... |... |
+//   seq:   |s=1 |s=2 |s=3 |s=4 |s=5 |s=6 |s=0 |s=0 |
+//   data:  |... |... |pkt |pkt |pkt |pkt |... |... |
 //          +----+----+----+----+----+----+----+----+
 //                     ^                   ^
 //                     |                   |
-//                  cons_head=6        prod_head=10
-//                (reads slot 6)     (claims slot 10)
+//                  cons_head=2        prod_head=6
+//                (reads slot 2)     (claims slot 6)
 //
 // Each slot is 4096 bytes: 32-byte header + up to 4064 bytes of
 // raw Ethernet frame data.
@@ -38,93 +38,87 @@
 // PROTOCOL
 // ========
 //
-// Producer (batch of N packets, one lock xadd per burst):
+// Producer:
 //
-//   1. base = atomic_fetch_add(&prod_head, N, relaxed)
-//      Reserve N consecutive slots with a single atomic op.
+//   1. If prod_head - cons_head >= slot_count - headroom, the ring is full:
+//      drop the packet and count it. Nothing is written to the ring.
+//   2. Otherwise, reserve one slot with a fetch_add on prod_head.
+//   3. Write metadata (pkt_len, iface_id, direction, timestamp) and packet
+//      data into the slot.
+//   4. atomic_store(&slot->sequence, pos + 1, release)
+//      Publish: the consumer sees all writes before the sequence update.
 //
-//   2. For each slot i in [base, base+N):
-//      a. Write metadata (pkt_len, iface_id, direction, timestamp)
-//      b. memcpy packet data into slot->data
-//      c. atomic_store(&slot->sequence, i + 1, release)
-//         Publish: the store-release ensures the consumer sees
-//         all writes before the sequence update.
+// Consumer (single reader):
 //
-// Consumer (single reader, no atomics needed for cons_head):
+//   1. Load slot->sequence with acquire. If it differs from cons_head + 1,
+//      the slot is not published yet: the ring is empty or a producer is
+//      still writing.
+//   2. Copy the slot into the caller buffer.
+//   3. atomic_store(&cons_head, pos + 1, release)
+//      Give the slot back to the producers.
 //
-//   1. Check prod_head > cons_head (ring not empty)
-//   2. Load slot->sequence with acquire
-//   3. If sequence == cons_head + 1: slot is ready
-//      a. memcpy slot into caller buffer (snapshot)
-//      b. Re-check sequence (seqlock pattern) - if changed,
-//         a producer overwrote the slot mid-read, discard
-//      c. Advance cons_head
-//   4. If sequence != cons_head + 1: producer lapped us
-//      Skip cons_head forward to catch up
+// A slot belongs to a single producer between its reservation and its
+// publication, then to the consumer until cons_head moves past it. It is never
+// modified while being read. When the consumer is too slow, the newest packets
+// are lost. Producers never block.
+//
+// Steps 1 and 2 are not atomic: several producers can see the same free slot.
+// Each of them exceeds the limit by one slot at most before checking again. The
+// headroom absorbs this as long as there are no more producers than headroom
+// slots. This avoids a CAS loop which is slow when producers are contending.
+//
+// Producers check against cons_cache, a copy of cons_head next to prod_head.
+// They only access cons_head, which the consumer keeps writing to, when the
+// ring looks full.
 //
 // SCENARIOS
 // =========
 //
-// Normal operation (consumer keeps up):
+// These examples use slot_count=8 and headroom=2: the ring is full when 6 slots
+// are used.
 //
-//   prod_head=10  cons_head=6  slot_count=8
-//   Available: 10 - 6 = 4 readable slots (indices 6,7,8,9)
-//   Free: 8 - 4 = 4 slots before wrap
+// Normal operation:
+//
+//   cons_head=6  prod_head=10  used: 10 - 6 = 4
 //
 //          +----+----+----+----+----+----+----+----+
-//          |free|free|RDY |RDY |free|free|RDY |RDY |
+//          |RDY |RDY |free|free|free|free|RDY |RDY |
+//   seq:   |s=9 |s=10|s=3 |s=4 |s=5 |s=6 |s=7 |s=8 |
 //          +----+----+----+----+----+----+----+----+
 //           [0]  [1]  [2]  [3]  [4]  [5]  [6]  [7]
-//                     ^                   ^
+//                      ^                   ^
 //                 prod_head=10        cons_head=6
 //                 (10 & 7 = 2)        (6 & 7 = 6)
 //
-// Consumer lapped (producers too fast):
+// Ring full (consumer too slow or stalled):
 //
-//   prod_head=22  cons_head=6  slot_count=8
-//   Distance: 22 - 6 = 16 > slot_count(8) - consumer is lapped.
-//   All slots have been overwritten at least once.
-//   Consumer skips: cons_head = prod_head - slot_count = 14
-//   Then retries from slot 14 (index 14&7=6).
+//   cons_head=6  prod_head=12  used: 12 - 6 = 6
+//   New packets are dropped and counted. The 6 unread packets stay intact.
+//   Producers resume as soon as the consumer releases a slot.
 //
-//          +----+----+----+----+----+----+----+----+
-//          |s=21|s=22|s=15|s=16|s=17|s=18|s=19|s=20|
-//          +----+----+----+----+----+----+----+----+
-//           [0]  [1]  [2]  [3]  [4]  [5]  [6]  [7]
-//                ^                        ^
-//           prod_head=22           cons_head was 6
-//                                  skips to 14
-//                                  (14 & 7 = 6)
+// Concurrent producers near the limit:
 //
-// Torn read (producer overwrites mid-read):
+//   cons_head=6  prod_head=11  used: 11 - 6 = 5
+//   Workers A and B both see one free slot. A reserves 11, B reserves 12.
+//   prod_head=13, used: 7. The limit is exceeded by one slot, taken from the
+//   headroom. Slot 6 is not overwritten. The next check fails.
 //
-//   Consumer reads slot 6 (seq=7, correct). During the memcpy,
-//   a producer writes the next round into slot 6 (seq=15).
-//   The post-copy sequence re-check sees seq=15 != 7 → discard.
-//   The consumer advances cons_head and retries the next slot.
-//   This is rare in practice (< 0.1% at extreme overwrite rates)
-//   and acceptable for a best-effort capture ring.
+// Slot reserved but not published:
 //
-// Ring full (batch reservation with no space):
-//
-//   Producers never block. If the ring is full, reserved slots
-//   overwrite unconsumed data. The consumer detects staleness via
-//   the sequence mismatch and skips forward. No data corruption
-//   occurs because slot writes are ordered: metadata first, then
-//   packet data, then sequence publish (store-release).
+//   Worker A reserves 6 and is interrupted. Worker B reserves and publishes 7.
+//   The consumer finds an old sequence in slot 6 and waits, even though 7 is
+//   ready. Packets are always read in reservation order.
 //
 // MEMORY ORDERING SUMMARY
 // =======================
 //
-//   prod_head:  fetch_add with relaxed - ordering comes from the
-//               per-slot sequence store-release.
-//   slot->seq:  store with release (producer), load with acquire
-//               (consumer) - ensures all slot writes are visible
-//               before the consumer reads them.
-//   cons_head:  plain uint32_t, only written by the single consumer.
-//               Producers read it without synchronization for the
-//               fullness heuristic (stale reads cause false drops,
-//               not corruption).
+//   prod_head:  relaxed - ordering comes from the two fields below.
+//   slot->seq:  store with release (producer), load with acquire (consumer).
+//               The slot contents are visible before the consumer reads them.
+//   cons_head:  store with release (consumer), load with acquire (producer).
+//               The consumer is done reading before the slot is reused.
+//   cons_cache: store with release, load with acquire (producers). Extends the
+//               cons_head ordering to the producers that did not load it.
 
 #pragma once
 
@@ -185,10 +179,16 @@ struct gr_capture_ring {
 	uint32_t snap_len;
 	uint16_t n_ifaces;
 	uint16_t _reserved;
+	// Producer and consumer indexes are 128 bytes apart to stay on separate cache
+	// lines on all platforms. The layout must not depend on build options.
+	//
 	// Producer index (multiple workers, atomic fetch-add).
-	alignas(64) _Atomic uint32_t prod_head;
-	// Consumer index (single reader, not shared with producers).
-	alignas(64) uint32_t cons_head;
+	alignas(128) _Atomic uint32_t prod_head;
+	// Last value of cons_head seen by producers. On the same cache line as
+	// prod_head on purpose: producers always need both.
+	_Atomic uint32_t cons_cache;
+	// Consumer index (written by the single reader, read by producers).
+	alignas(128) _Atomic uint32_t cons_head;
 };
 
 // Return pointer to the interface table (right after the ring header).
@@ -224,41 +224,19 @@ GR_API_INLINE size_t gr_capture_ring_memsize(uint32_t slot_count, uint16_t n_ifa
 }
 
 // Consumer: try to dequeue one slot into a caller-provided buffer.
-// Returns true on success (slot data copied to *out), false if ring
-// is empty or the slot was overwritten during the read.
-// The buffer copy is necessary because producers can overwrite slots
-// at any time when the ring is full (overwrite semantics).
+// Returns true on success (slot data copied to *out), false if there is no
+// published slot to read.
 GR_API_INLINE bool gr_capture_ring_dequeue(struct gr_capture_ring *r, struct gr_capture_slot *out) {
-	uint32_t prod = atomic_load_explicit(&r->prod_head, memory_order_acquire);
-	uint32_t pos = r->cons_head;
-
-	// Nothing produced yet.
-	if (pos == prod)
-		return false;
-
+	uint32_t pos = atomic_load_explicit(&r->cons_head, memory_order_relaxed);
 	const struct gr_capture_slot *slots = gr_capture_ring_slots_const(r);
 	const struct gr_capture_slot *slot = &slots[pos & (r->slot_count - 1)];
 
-	uint32_t seq = atomic_load_explicit(&slot->sequence, memory_order_acquire);
-	if (seq != pos + 1) {
-		// Producer lapped us. Skip ahead.
-		if (prod - pos > r->slot_count)
-			r->cons_head = prod - r->slot_count;
+	if (atomic_load_explicit(&slot->sequence, memory_order_acquire) != pos + 1)
 		return false;
-	}
 
-	// Copy slot data to caller buffer.
 	memcpy(out, slot, sizeof(*out));
+	atomic_store_explicit(&r->cons_head, pos + 1, memory_order_release);
 
-	// Re-check sequence after copy. If a producer overwrote this slot
-	// during our memcpy, the sequence will have changed - discard.
-	uint32_t seq2 = atomic_load_explicit(&slot->sequence, memory_order_acquire);
-	if (seq2 != seq) {
-		r->cons_head = pos + 1;
-		return false;
-	}
-
-	r->cons_head = pos + 1;
 	return true;
 }
 
@@ -324,8 +302,8 @@ struct gr_capture_info {
 	uint16_t iface_id;
 	gr_capture_dir_t direction;
 	uint32_t snap_len;
-	uint64_t pkt_count;
-	uint64_t drops;
+	uint64_t pkt_count; // packets accepted by the filter, including drops
+	uint64_t drops; // packets lost because the ring was full
 };
 
 // List active captures.
