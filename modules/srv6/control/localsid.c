@@ -89,7 +89,11 @@ static struct nexthop *srv6_local_nh_lookup(const struct gr_nexthop_base *base, 
 	return nh;
 }
 
-static int srv6_local_nh_import_info(struct nexthop *nh, const void *info) {
+static int srv6_local_nh_import_info(
+	struct nexthop *nh,
+	const struct gr_nexthop_base * /*old_base*/,
+	const void *info
+) {
 	struct gr_nexthop_info_srv6_local pub = *(const struct gr_nexthop_info_srv6_local *)info;
 	struct nexthop_info_srv6_local *priv = nexthop_info_srv6_local(nh);
 	struct nexthop *l3_nh = NULL;

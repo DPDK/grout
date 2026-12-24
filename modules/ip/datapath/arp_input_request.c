@@ -53,7 +53,7 @@ static uint16_t arp_input_request_process(
 				iface->vrf_id, arp->arp_data.arp_sip
 			);
 			if (remote != NULL && remote->iface_id == iface->id
-			    && nexthop_info_l3(remote)->flags & GR_NH_F_NEIGH)
+			    && nexthop_info_l3(remote)->neigh_flags & GR_NEIGH_F_LEARN)
 				goto accept;
 
 			edge = DROP;

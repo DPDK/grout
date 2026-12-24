@@ -20,8 +20,11 @@ interface add vlan p1.200 parent p1 vlan-id 200 mac 02:00:00:00:00:01
 address add 172.16.0.1/24 iface p0.100
 address add 172.16.1.1/24 iface p1.200
 
-nexthop add l3 iface p0.100 id 1 address 172.16.0.2 mac 02:00:00:00:01:00
-nexthop add l3 iface p1.200 id 2 address 172.16.1.2 mac 02:00:00:00:01:01
+nexthop add l3 iface p0.100 id 1 address 172.16.0.2
+
+neigh add 172.16.0.2 mac 02:00:00:00:01:00 iface p0.100
+nexthop add l3 iface p1.200 id 2 address 172.16.1.2
+neigh add 172.16.1.2 mac 02:00:00:00:01:01 iface p1.200
 
 route add 16.0.0.0/16 via id 1
 route add 48.0.0.0/16 via id 2

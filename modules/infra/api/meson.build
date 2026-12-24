@@ -6,6 +6,7 @@ src += files(
   'capture.c',
   'diag.c',
   'iface.c',
+  'neigh.c',
   'nexthop.c',
   'stats.c',
   'trace.c',
@@ -14,6 +15,7 @@ src += files(
 api_headers += files(
   'gr_capture.h',
   'gr_infra.h',
+  'gr_neigh.h',
   'gr_nexthop.h',
 )
 api_inc += include_directories('.')

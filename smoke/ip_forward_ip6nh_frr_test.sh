@@ -28,6 +28,8 @@ for n in 0 1; do
 	ll=$(ip -j -n $ns -6 addr show dev x-p$n scope link |
 		jq -er '.[0].addr_info[] | select(.scope == "link") | .local')
 	mac=$(ip -j -n $ns link show x-p$n | jq -er '.[0].address')
-	grcli -j nexthop show | jq -e --arg ll "$ll"  --arg mac "$mac" \
-		'.[] | select(.origin == "zebra" and (.info | contains($ll) and contains($mac)))'
+	grcli -j nexthop show | jq -e --arg ll "$ll" \
+		'.[] | select(.origin == "zebra" and (.info | contains($ll)))'
+	grcli -j neigh show | jq -e --arg ll "$ll" --arg mac "$mac" \
+		'.[] | select(.addr == $ll and .mac == $mac)'
 done

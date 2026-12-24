@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 Robin Jarry
 
-# Verify ARP/ND suppression with manually configured remote nexthops.
+# Verify ARP/ND suppression with manually configured neighbors.
 #
-# A bridge with neigh-suppress has two ports. A remote nexthop (with a known
+# A bridge with neigh-suppress has two ports. A static neighbor (with a known
 # MAC) is installed for a target IP. When a host sends an ARP request for that
-# IP, grout replies locally using the remote nexthop's MAC instead of flooding
+# IP, grout replies locally using the neighbor MAC instead of flooding
 # the request to the other port.
 #
 #   .-------------.      .---------------------------.      .-------------.
@@ -16,7 +16,7 @@
 #   |  +-------+  |      | +----+   +------+  +----+ |      |  +-------+  |
 #   |  | x-p0  + - - - - - + p0 +---+ br0  +--+ p1 + - - - - - + x-p1  |  |
 #   |  +-------+  |      | +----+   +------+  +----+ |      |  +-------+  |
-#   |             |      |    remote nh: 10.0.0.99   |      |             |
+#   |             |      |     neigh: 10.0.0.99      |      |             |
 #   |             |      |   mac ba:d0:ca:ca:99:99   |      |             |
 #   '-------------'      '---------------------------'      '-------------'
 
@@ -40,8 +40,8 @@ ip -n host-b addr add 10.0.0.3/24 dev x-p1
 ip netns exec host-a ping -i0.01 -c3 -W1 -n 10.0.0.3 || fail "L2 ping host-a->host-b failed"
 ip netns exec host-b ping -i0.01 -c3 -W1 -n 10.0.0.2 || fail "L2 ping host-b->host-a failed"
 
-# Install a remote nexthop for the suppressed IP.
-grcli nexthop add l3 iface br0 address 10.0.0.99 mac ba:d0:ca:ca:99:99 remote
+# Install a static neighbor for the suppressed IP.
+grcli neigh add 10.0.0.99 mac ba:d0:ca:ca:99:99 iface br0
 
 # Send an ARP request from host-a for the suppressed IP.
 ip netns exec host-a arping -b -c2 -w3 -I x-p0 10.0.0.99 | tee $tmp/arping.out &

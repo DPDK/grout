@@ -63,7 +63,7 @@ grcli interface add vrf gr-vrf2
 for n in 1 2; do
 	port_add p$n vrf gr-vrf$n
 	grcli address add 172.16.0.1/24 iface p$n
-	grcli nexthop add l3 iface p$n address 172.16.0.2 mac 02:00:00:00:00:0$n
+	grcli neigh add 172.16.0.2 mac 02:00:00:00:00:0$n iface p$n
 	ip link set x-p$n up
 done
 python3 - $(grcli -j interface show name p1 | jq -r .mac) \

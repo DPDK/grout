@@ -110,7 +110,7 @@ ip6_output_process(struct rte_graph *graph, struct rte_node *node, void **objs, 
 		l3 = nexthop_info_l3(nh);
 
 		if (!rte_ipv6_addr_is_mcast(&ip->dst_addr)
-		    && (l3->state != GR_NH_S_REACHABLE
+		    && (!nexthop_l3_is_resolved(l3)
 			|| (l3->flags & GR_NH_F_LINK
 			    && !rte_ipv6_addr_eq(&ip->dst_addr, &l3->ipv6)))) {
 			edge = HOLD;

@@ -28,7 +28,7 @@ static inline bool nexthop_is_suppressable(const struct nexthop *nh) {
 		return false;
 
 	l3 = nexthop_info_l3(nh);
-	if (!(l3->flags & GR_NH_F_REMOTE))
+	if (!(l3->neigh_flags & (GR_NEIGH_F_STATIC | GR_NEIGH_F_EXTERN)))
 		return false;
 	if (l3->state != GR_NH_S_REACHABLE)
 		return false;

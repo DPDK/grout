@@ -33,7 +33,7 @@ done
 # resolve it, then reads the nexthop state through the API and never looks at
 # the ping result. Keep that sequence working.
 ping -c1 -W1 -n 172.16.0.2 >/dev/null 2>&1 || true
-grcli -j nexthop show internal type l3 vrf main |
+grcli -j neigh show vrf main |
 	jq -e '[.[] | select(.addr == "172.16.0.2" and .state == "reachable")] | length > 0' \
 	>/dev/null || fail "gateway nexthop is not reachable after pinging it"
 

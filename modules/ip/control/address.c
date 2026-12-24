@@ -63,7 +63,6 @@ int addr4_expose(struct nexthop *local, uint16_t iface_id) {
 
 	vec_add(l3->exposed_iface_ids, iface_id);
 	l3->flags |= GR_NH_F_EXPOSED;
-	event_push(GR_EVENT_NEXTHOP_UPDATE, local);
 
 	return 0;
 }
@@ -87,7 +86,6 @@ int addr4_unexpose(struct nexthop *local, uint16_t iface_id) {
 		vec_free(l3->exposed_iface_ids);
 		l3->flags &= ~GR_NH_F_EXPOSED;
 	}
-	event_push(GR_EVENT_NEXTHOP_UPDATE, local);
 
 	return 0;
 }
@@ -233,13 +231,14 @@ int addr4_add(uint16_t iface_id, ip4_addr_t ip, uint16_t prefixlen, gr_nh_origin
 		.ipv4 = ip,
 		.prefixlen = prefixlen,
 		.flags = NH_LOCAL_ADDR_FLAGS,
-		.state = GR_NH_S_REACHABLE,
 	};
-	if (iface_get_eth_addr(iface, &l3.mac) < 0 && errno != EOPNOTSUPP)
+	struct rte_ether_addr mac = {0};
+	if (iface_get_eth_addr(iface, &mac) < 0 && errno != EOPNOTSUPP)
 		return -errno;
 
 	if ((nh = nexthop_new(&base, &l3)) == NULL)
 		return -errno;
+	nexthop_l3_neigh_set(nh, &mac, GR_NEIGH_F_LOCAL);
 
 	ret = rib4_insert(iface->vrf_id, ip, prefixlen, origin, nh);
 	if (ret < 0) {
@@ -504,7 +503,6 @@ static void iface_up_cb(uint32_t event, const void *obj) {
 			struct nexthop_info_l3 *l3 = nexthop_info_l3(nh);
 			if (iface_get_eth_addr(iface, &l3->mac) < 0)
 				continue;
-			event_push(GR_EVENT_NEXTHOP_UPDATE, nh);
 			// Addresses on the loopback (VRF) interface are not on any
 			// L2 segment: never announce them with a gratuitous ARP.
 			if (iface->type == GR_IFACE_TYPE_VRF)

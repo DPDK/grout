@@ -665,7 +665,6 @@ struct rib6_cleanup_ctx {
 	const struct nexthop *nh;
 	uint16_t iface_id;
 	bool iface_removed;
-	bool internal_only;
 	vec struct rib6_cleanup_entry *entries;
 };
 
@@ -688,8 +687,6 @@ static int rib6_cleanup_cb(
 	} else {
 		match = ctx->nh == NULL || nh == ctx->nh;
 	}
-	if (ctx->internal_only)
-		match = match && origin == GR_NH_ORIGIN_INTERNAL && depth == RTE_IPV6_MAX_DEPTH;
 
 	if (match) {
 		struct rib6_cleanup_entry entry = {
@@ -762,13 +759,13 @@ static void rib6_cleanup_nh(struct nexthop *nh, bool internal_only, bool notify)
 	// Sample route_count before: nh may be freed by the deletion below.
 	if (rib6_delete_host_route(nh, internal_only, notify))
 		remaining--;
-	if (remaining == 0)
+	// The host route is the only internal route of an L3 nexthop.
+	if (remaining == 0 || internal_only)
 		return;
 
 	struct rib6_cleanup_ctx ctx = {
 		.nh = nh,
 		.iface_id = GR_IFACE_ID_UNDEF,
-		.internal_only = internal_only,
 	};
 	rib6_cleanup_run(&ctx, notify);
 }

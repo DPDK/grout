@@ -17,7 +17,8 @@ interface set port p0 mac 02:00:00:00:00:00
 
 # Underlay: local VTEP address and a static neighbor for the remote VTEP.
 address add 172.16.0.1/24 iface p0
-nexthop add l3 iface p0 id 1 address 172.16.0.2 mac 02:00:00:00:01:00
+nexthop add l3 iface p0 id 1 address 172.16.0.2
+neigh add 172.16.0.2 mac 02:00:00:00:01:00 iface p0
 route add 172.16.0.2/32 via id 1
 
 # Bridge domain: VXLAN tunnel + p1 as an L2 access port.

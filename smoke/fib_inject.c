@@ -252,9 +252,12 @@ static int add_neigh_route(struct gr_api_client *c, bool ipv6, unsigned n, uint3
 	return 0;
 }
 
-// Create resolved L3 nexthops on an interface, each one with the host
+// Create L3 nexthops with a static neighbor on an interface, each one with the host
 // route of its own address, as ARP/NDP learning does for every neighbor.
 static int add_neighbors(struct gr_api_client *c, bool ipv6, uint16_t iface_id, unsigned count) {
+	struct gr_neigh_add_req neigh = {
+		.neigh = {.iface_id = iface_id, .flags = GR_NEIGH_F_STATIC},
+	};
 	struct gr_nexthop_info_l3 *l3;
 	struct gr_nh_add_req *req;
 	int ret = -1;
@@ -271,7 +274,8 @@ static int add_neighbors(struct gr_api_client *c, bool ipv6, uint16_t iface_id, 
 	req->nh.iface_id = iface_id;
 	l3 = (struct gr_nexthop_info_l3 *)req->nh.info;
 	l3->af = ipv6 ? GR_AF_IP6 : GR_AF_IP4;
-	l3->mac.addr_bytes[0] = 0x02;
+	neigh.neigh.af = l3->af;
+	neigh.neigh.mac.addr_bytes[0] = 0x02;
 
 	for (unsigned n = 0; n < count; n++) {
 		req->nh.nh_id = NEIGH_NH_ID + n;
@@ -279,13 +283,18 @@ static int add_neighbors(struct gr_api_client *c, bool ipv6, uint16_t iface_id, 
 			l3->ipv6 = neigh_ip6(n);
 		else
 			l3->ipv4 = neigh_ip4(n);
-		l3->mac.addr_bytes[2] = (n >> 24) & 0xff;
-		l3->mac.addr_bytes[3] = (n >> 16) & 0xff;
-		l3->mac.addr_bytes[4] = (n >> 8) & 0xff;
-		l3->mac.addr_bytes[5] = n & 0xff;
+		neigh.neigh.ipv6 = l3->ipv6; // ipv6 encompasses ipv4
+		neigh.neigh.mac.addr_bytes[2] = (n >> 24) & 0xff;
+		neigh.neigh.mac.addr_bytes[3] = (n >> 16) & 0xff;
+		neigh.neigh.mac.addr_bytes[4] = (n >> 8) & 0xff;
+		neigh.neigh.mac.addr_bytes[5] = n & 0xff;
 
 		if (gr_api_client_send_recv(c, GR_NH_ADD, len, req, NULL) < 0) {
 			perror("GR_NH_ADD");
+			goto out;
+		}
+		if (gr_api_client_send_recv(c, GR_NEIGH_ADD, sizeof(neigh), &neigh, NULL) < 0) {
+			perror("GR_NEIGH_ADD");
 			goto out;
 		}
 		if (add_neigh_route(c, ipv6, n, req->nh.nh_id) < 0)

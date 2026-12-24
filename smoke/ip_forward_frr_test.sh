@@ -36,3 +36,7 @@ ip netns exec n0 traceroute -N1 -n 16.1.0.1
 ip netns exec n1 traceroute -N1 -n 16.0.0.1
 ip netns exec n0 traceroute -N1 -n 172.16.1.2
 ip netns exec n1 traceroute -N1 -n 172.16.0.2
+
+grep -F "that we are still using for a route" "$frr_log" &&
+	fail "zebra was told again about its own nexthops"
+exit 0

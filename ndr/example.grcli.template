@@ -32,8 +32,10 @@ address add 172.16.0.1/24 iface p0
 address add 172.16.1.1/24 iface p1
 
 # Static next hops toward the TRex ports (hardcoded MAC, no ARP/NDP).
-nexthop add l3 iface p0 id 1 address 172.16.0.2 mac 02:00:00:00:01:00
-nexthop add l3 iface p1 id 2 address 172.16.1.2 mac 02:00:00:00:01:01
+nexthop add l3 iface p0 id 1 address 172.16.0.2
+neigh add 172.16.0.2 mac 02:00:00:00:01:00 iface p0
+nexthop add l3 iface p1 id 2 address 172.16.1.2
+neigh add 172.16.1.2 mac 02:00:00:00:01:01 iface p1
 
 # Routes to the traffic subnets living behind each TRex port.
 route add 16.0.0.0/16 via id 1

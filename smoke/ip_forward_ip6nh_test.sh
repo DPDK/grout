@@ -24,6 +24,5 @@ for n in 0 1; do
 	ns=n$n
 	ip netns exec $ns ping -i0.01 -c3 -n 16.$((n^1)).0.1
 	mac=$(ip -j -n $ns link show x-p$n | jq -er '.[0].address')
-	grcli -j nexthop show | jq -e --argjson id $((n+42)) --arg mac "$mac" \
-		'.[] | select(.id == $id and (.info | contains($mac)))'
+	grcli -j neigh show iface p$n | jq -e --arg mac "$mac" '.[] | select(.mac == $mac)'
 done

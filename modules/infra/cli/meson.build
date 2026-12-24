@@ -11,6 +11,7 @@ cli_src += files(
   'graph.c',
   'iface.c',
   'mac.c',
+  'neigh.c',
   'nexthop.c',
   'pcapng.c',
   'port.c',
