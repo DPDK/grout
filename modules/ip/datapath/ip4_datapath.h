@@ -10,6 +10,7 @@
 #include <gr_net_types.h>
 
 #include <rte_byteorder.h>
+#include <rte_icmp.h>
 #include <rte_ip.h>
 
 #include <stdint.h>
@@ -39,6 +40,20 @@ void arp_update_nexthop(
 	const struct iface *iface,
 	const struct rte_ether_addr *mac
 );
+
+// ICMP errors and redirects, which carry the header of another datagram.
+static inline bool icmp_quotes_datagram(uint8_t type) {
+	switch (type) {
+	case RTE_ICMP_TYPE_DEST_UNREACHABLE:
+	case 4: // source quench, deprecated by RFC 6633
+	case RTE_ICMP_TYPE_REDIRECT:
+	case RTE_ICMP_TYPE_TTL_EXCEEDED:
+	case RTE_ICMP_TYPE_PARAM_PROBLEM:
+		return true;
+	default:
+		return false;
+	}
+}
 
 #define IPV4_VERSION_IHL 0x45
 #define IPV4_DEFAULT_TTL 64

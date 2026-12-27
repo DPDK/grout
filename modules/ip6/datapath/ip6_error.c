@@ -30,6 +30,43 @@ enum edges {
 	EDGE_COUNT,
 };
 
+// More extension headers than a packet has any use for (RFC 8200, section 4.1).
+#define MAX_EXT_HDRS 8
+
+// RFC 4443, section 2.4 (e): no error is sent about an ICMPv6 error or redirect.
+static inline bool error_forbidden(const struct rte_mbuf *m, const struct rte_ipv6_hdr *ip) {
+	const struct rte_ipv6_fragment_ext *frag;
+	struct rte_ipv6_fragment_ext _frag;
+	uint32_t offset = sizeof(*ip);
+	int proto = ip->proto;
+	const uint8_t *data;
+	uint8_t _data[2];
+	size_t ext_len;
+
+	for (unsigned i = 0; i < MAX_EXT_HDRS; i++) {
+		if (proto == IPPROTO_ICMPV6) {
+			data = rte_pktmbuf_read(m, offset, 1, _data);
+			return data == NULL || *data < ICMP6_TYPE_ECHO_REQUEST
+				|| *data == ICMP6_TYPE_REDIRECT;
+		}
+		if (proto == IPPROTO_FRAGMENT) {
+			frag = rte_pktmbuf_read(m, offset, sizeof(_frag), &_frag);
+			// Only the first fragment has the headers that follow.
+			if (frag != NULL
+			    && rte_be_to_cpu_16(frag->frag_data) & RTE_IPV6_EHDR_FO_MASK)
+				return false;
+		}
+		data = rte_pktmbuf_read(m, offset, sizeof(_data), _data);
+		if (data == NULL)
+			return false;
+		proto = rte_ipv6_get_next_ext(data, proto, &ext_len);
+		if (proto < 0)
+			return false;
+		offset += ext_len;
+	}
+	return true;
+}
+
 static uint16_t
 ip6_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
@@ -63,16 +100,20 @@ ip6_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 			goto next;
 		}
 
+		// Get the pointer to the start of the ipv6 header before
+		// prepending any data
+		ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv6_hdr *);
+		if (error_forbidden(mbuf, ip)) {
+			edge = ERR_IGNORED;
+			goto next;
+		}
+
 		// Charge the budget only once it is certain that an error would be
 		// emitted, so that interfaces which ignore errors cost nothing.
 		if (rate_limited(ctx->limit, now, hz)) {
 			edge = RATE_LIMITED;
 			goto next;
 		}
-
-		// Get the pointer to the start of the ipv6 header before
-		// prepending any data
-		ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv6_hdr *);
 
 		// https://www.rfc-editor.org/rfc/rfc4443.html#section-3
 		// ICMPv6 error messages should contain "As much of invoking
