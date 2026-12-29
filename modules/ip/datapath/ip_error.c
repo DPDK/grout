@@ -27,6 +27,22 @@ enum edges {
 	EDGE_COUNT,
 };
 
+// RFC 1812, section 4.3.2.7: no error is sent about an ICMP error or about
+// a fragment other than the first one.
+static inline bool error_forbidden(const struct rte_mbuf *m, const struct rte_ipv4_hdr *ip) {
+	const uint8_t *type;
+	uint8_t _type;
+
+	if (ip->fragment_offset & RTE_BE16(RTE_IPV4_HDR_OFFSET_MASK))
+		return true;
+	if (ip->next_proto_id != IPPROTO_ICMP)
+		return false;
+
+	type = rte_pktmbuf_read(m, rte_ipv4_hdr_len(ip), sizeof(_type), &_type);
+
+	return type == NULL || icmp_quotes_datagram(*type);
+}
+
 static uint16_t
 ip_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
 	const uint64_t now = rte_rdtsc(), hz = rte_get_tsc_hz();
@@ -56,6 +72,12 @@ ip_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, ui
 			goto next;
 		}
 
+		ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv4_hdr *);
+		if (error_forbidden(mbuf, ip)) {
+			edge = ERR_IGNORED;
+			goto next;
+		}
+
 		// Charge the budget only once it is certain that an error would be
 		// emitted, so that interfaces which ignore errors cost nothing.
 		if (rate_limited(ctx->limit, now, hz)) {
@@ -63,7 +85,6 @@ ip_error_process(struct rte_graph *graph, struct rte_node *node, void **objs, ui
 			goto next;
 		}
 
-		ip = rte_pktmbuf_mtod(mbuf, struct rte_ipv4_hdr *);
 		src = ip->src_addr;
 		// RFC792 payload size: ip header + 64 bits of original datagram
 		len = rte_ipv4_hdr_len(ip) + 8;

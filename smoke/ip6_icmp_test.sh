@@ -108,3 +108,71 @@ grcli -j stats show software brief pattern error_ignored |
 	jq -e '.error_ignored > 0' ||
 	fail "err-ignore flag did not drop any ICMPv6 error"
 grcli interface set port p0 err-ignore off
+
+# No ICMPv6 error is sent about another ICMPv6 error, nor about a redirect, also
+# behind extension headers (RFC 4443, section 2.4 e). They don't use up the budget
+# of others. No error is sent about a packet with more than eight such headers.
+grcli stats reset
+grcli graph config set icmp-error-rate 1
+ip netns exec n0 python3 -c "
+from scapy.layers.inet6 import (
+    ICMPv6DestUnreach,
+    ICMPv6ND_Redirect,
+    ICMPv6PacketTooBig,
+    ICMPv6ParamProblem,
+    ICMPv6TimeExceeded,
+    IPv6,
+    IPv6ExtHdrDestOpt,
+    IPv6ExtHdrFragment,
+    UDP,
+)
+from scapy.sendrecv import send
+
+ip = IPv6(dst='fd00:ba4:1::2', hlim=1)
+quoted = IPv6(src='fd00:ba4:1::2', dst='fd00:ba4:0::2') / UDP()
+send(ip / ICMPv6DestUnreach() / quoted, verbose=0)
+send(ip / ICMPv6PacketTooBig() / quoted, verbose=0)
+send(ip / ICMPv6TimeExceeded() / quoted, verbose=0)
+send(ip / ICMPv6ParamProblem() / quoted, verbose=0)
+send(ip / ICMPv6ND_Redirect(), verbose=0)
+send(ip / IPv6ExtHdrDestOpt() / IPv6ExtHdrFragment(m=1) / ICMPv6TimeExceeded() / quoted, verbose=0)
+for count in 7, 9:
+    err = ICMPv6TimeExceeded() / quoted
+    for _ in range(count):
+        err = IPv6ExtHdrDestOpt() / err
+    send(ip / err, verbose=0)
+"
+SECONDS=0
+until grcli -j stats show software brief pattern ip6_error_ttl_exceeded |
+	jq -e '.ip6_error_ttl_exceeded == 8' >/dev/null
+do
+	[ "$SECONDS" -lt 5 ] || fail "packets with a hop limit of 1 not received"
+	sleep 0.1
+done
+grcli -j stats show software brief pattern error_ignored |
+	jq -e '.error_ignored == 8' ||
+	fail "ICMPv6 error sent about an ICMPv6 error"
+out=$(ip netns exec n0 ping6 -W 1 -c 1 -t 1 -n fd00:ba4:1::2 || true)
+echo "$out" | grep -qF 'Hop limit' ||
+	fail "no ICMPv6 error sent about an echo request"
+grcli graph config set icmp-error-rate 0
+
+# A later fragment does not tell what it is a part of, so an error is sent.
+grcli stats reset
+ip netns exec n0 python3 -c "
+from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
+from scapy.sendrecv import send
+
+ip = IPv6(dst='fd00:ba4:1::2', hlim=1)
+send(ip / IPv6ExtHdrFragment(nh=58, offset=100) / bytes([3] * 64), verbose=0)
+"
+SECONDS=0
+until grcli -j stats show software brief pattern ip6_error_ttl_exceeded |
+	jq -e '.ip6_error_ttl_exceeded == 1' >/dev/null
+do
+	[ "$SECONDS" -lt 5 ] || fail "later fragment with a hop limit of 1 not received"
+	sleep 0.1
+done
+grcli -j stats show software brief pattern error_ignored |
+	jq -e '(.error_ignored // 0) == 0' ||
+	fail "no ICMPv6 error sent about a later fragment"

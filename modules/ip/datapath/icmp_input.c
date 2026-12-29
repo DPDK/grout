@@ -27,19 +27,6 @@ enum {
 // message carries after the quoted IP header.
 #define ICMP_QUOTED_DATA_LEN 8
 
-// Source quench belongs here too, deprecated by RFC 6633 and never punted.
-static inline bool icmp_quotes_datagram(uint8_t type) {
-	switch (type) {
-	case RTE_ICMP_TYPE_DEST_UNREACHABLE:
-	case RTE_ICMP_TYPE_REDIRECT:
-	case RTE_ICMP_TYPE_TTL_EXCEEDED:
-	case RTE_ICMP_TYPE_PARAM_PROBLEM:
-		return true;
-	default:
-		return false;
-	}
-}
-
 // RFC 792: an error message carries its own header, the header of the datagram
 // in error and the next 64 bits of it.
 static inline bool icmp_quoted_datagram_valid(const struct rte_icmp_hdr *icmp, uint16_t len) {

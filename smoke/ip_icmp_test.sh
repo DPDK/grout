@@ -112,3 +112,31 @@ grcli -j stats show software brief pattern error_ignored |
 	jq -e '.error_ignored > 0' ||
 	fail "err-ignore flag did not drop any ICMP error"
 grcli interface set port p0 err-ignore off
+
+# No ICMP error is sent about another ICMP error, nor about a fragment other than
+# the first one (RFC 1812, section 4.3.2.7). They don't use up the budget of others.
+grcli stats reset
+grcli graph config set icmp-error-rate 1
+ip netns exec n0 python3 -c "
+from scapy.layers.inet import ICMP, IP, UDP
+from scapy.sendrecv import send
+
+quoted = IP(src='172.16.1.2', dst='172.16.0.2') / UDP()
+for icmp_type in 3, 4, 5, 11, 12:
+    send(IP(dst='172.16.1.2', ttl=1) / ICMP(type=icmp_type) / quoted, verbose=0)
+send(IP(dst='172.16.1.2', ttl=1, proto=17, frag=100) / bytes(64), verbose=0)
+"
+SECONDS=0
+until grcli -j stats show software brief pattern ip_error_ttl_exceeded |
+	jq -e '.ip_error_ttl_exceeded == 6' >/dev/null
+do
+	[ "$SECONDS" -lt 5 ] || fail "packets with a TTL of 1 not received"
+	sleep 0.1
+done
+grcli -j stats show software brief pattern error_ignored |
+	jq -e '.error_ignored == 6' ||
+	fail "ICMP error sent about an ICMP error or a later fragment"
+out=$(ip netns exec n0 ping -W 1 -c 1 -t 1 -n 172.16.1.2 || true)
+echo "$out" | grep -qF 'Time to live exceeded' ||
+	fail "no ICMP error sent about an echo request"
+grcli graph config set icmp-error-rate 0
