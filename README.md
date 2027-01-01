@@ -41,6 +41,7 @@ FRR for dynamic routing via a dedicated zebra dplane plugin.
 * VXLAN tunnels
 * Bond/LACP interfaces
 * IP in IP tunnels
+* IPsec ESP tunnels (AES-GCM), keyed manually or by an IKE daemon
 * SRv6
 * DHCP client
 * Static IPv4 DNAT
@@ -253,6 +254,32 @@ eth_output  333675  22623757       67.8       1323.4        19.5
 ip_output   333675  22623757       67.8        926.3        13.7
 ip_forward  333675  22623757       67.8        691.8        10.2
 ```
+
+### IPsec with manual keys
+
+IPsec security associations can be installed by hand, without an IKE daemon.
+Each direction needs its own key: an AES key followed by a 4 byte salt, i.e. 20
+random bytes for AES-128 or 36 for AES-256.
+
+```sh
+key_out=0x$(od -An -v -N36 -tx1 /dev/urandom | tr -d ' \n')
+key_in=0x$(od -An -v -N36 -tx1 /dev/urandom | tr -d ' \n')
+grcli interface add ipsec esp0 if_id 7
+grcli address add 10.98.0.1/24 iface esp0
+grcli ipsec sa add out spi 0x1000 if_id 7 src 172.16.1.1 dst 172.16.1.2 key $key_out
+grcli ipsec sa add in spi 0x2000 if_id 7 src 172.16.1.2 dst 172.16.1.1 key $key_in
+grcli ipsec sa show
+```
+
+The peer needs the same keys, with the directions swapped. IPv6 traffic needs
+its own pair of security associations, added with `ipv6` after the key.
+
+> [!WARNING]
+> Manual keys are for testing only. Generate new keys every time: never install
+> the same key again after deleting a security association or restarting grout,
+> and do not store keys in a startup configuration. Sequence numbers restart
+> from 1, so AES-GCM nonces would repeat, which breaks both confidentiality and
+> integrity. Use an IKE daemon in production.
 
 ## Packet graph
 

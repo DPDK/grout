@@ -67,3 +67,10 @@ GR_IFACE_INFO(GR_IFACE_TYPE_IPSEC, iface_info_ipsec, {
 
 // Find an inbound SA by SPI (host byte order). Datapath safe.
 struct ipsec_sa *ipsec_sa_lookup_in(uint32_t spi);
+
+struct trace_ipsec_data {
+	uint32_t spi;
+	uint16_t iface_id;
+};
+
+int trace_ipsec_format(char *buf, size_t len, const void *data, size_t data_len);
