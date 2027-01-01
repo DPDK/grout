@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Thilak Raj Surendra Babu
+
+# The ipsec_mb crypto drivers of DPDK allocate an IMB_MGR for each thread
+# that uses them, and only free the one of the thread that removes the
+# device: the IMB_MGR of the datapath workers is never freed.
+leak:alloc_mb_mgr

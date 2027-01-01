@@ -492,6 +492,7 @@ _wait_grout_started() {
 
 if [ "$run_grout" = true ]; then
 	smoke_setenv ASAN_OPTIONS disable_coredump=0
+	smoke_setenv LSAN_OPTIONS suppressions=$(realpath $here/lsan.supp)
 	if [ "$use_hardware_ports" = false ]; then
 		grout_extra_options+=" -t"
 		smoke_setenv GROUT_MAX_IFACES 64
