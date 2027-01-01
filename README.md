@@ -276,6 +276,9 @@ dnf install git gcc make meson ninja-build pkgconf \
         libcmocka-devel libevent-devel libpcap-devel numactl-devel \
         libarchive-devel rdma-core-devel
 
+# IPsec build dependency (x86_64 only, from EPEL on RHEL)
+dnf install intel-ipsec-mb-devel
+
 # grcli build dependencies
 if ! dnf install libecoli-devel; then
         # libecoli is not available, install its dependencies to build from source
@@ -296,6 +299,9 @@ apt install git gcc make meson ninja-build pkgconf \
         python3-pyelftools scdoc \
         libcmocka-dev libevent-dev libnuma-dev libmnl-dev libpcap-dev \
         libarchive-dev libibverbs-dev
+
+# IPsec build dependency (x86_64 only)
+apt install libipsec-mb-dev
 
 # grcli build dependencies
 if ! apt install libecoli-dev; then
