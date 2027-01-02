@@ -86,6 +86,17 @@ dpdk_drivers = [
   'net/virtio',
   'net/vmxnet3',
 ]
+# The aesni_gcm driver, for IPsec, needs libIPSec_MB 1.4 or later. DPDK
+# fails instead of skipping an explicitly requested driver that it cannot
+# build: only request it when the library is usable.
+ipsec_mb_dep = compiler.find_library('IPSec_MB', required: false)
+if ipsec_mb_dep.found() and compiler.has_header('intel-ipsec-mb.h')
+  ipsec_mb_ver = compiler.get_define('IMB_VERSION_STR', prefix: '#include <intel-ipsec-mb.h>')
+  ipsec_mb_ver = ipsec_mb_ver.split('"')
+  if ipsec_mb_ver.length() == 3 and ipsec_mb_ver[1].version_compare('>=1.4.0')
+    dpdk_drivers += 'crypto/ipsec_mb'
+  endif
+endif
 dpdk_libs = [
   'bpf',
   'cryptodev',
@@ -95,6 +106,7 @@ dpdk_libs = [
   'gso',
   'hash',
   'ip_frag',
+  'ipsec',
   'pcapng',
   'rib',
   'security',

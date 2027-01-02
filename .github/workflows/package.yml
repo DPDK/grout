@@ -41,6 +41,7 @@ jobs:
             libedit-dev \
             libevent-dev \
             libibverbs-dev \
+            libipsec-mb-dev \
             libmnl-dev \
             libnuma-dev \
             libpcap-dev \
@@ -147,6 +148,10 @@ jobs:
             scdoc \
             systemd \
             systemd-devel
+          # ESP with the aesni_gcm crypto driver of DPDK, x86_64 only (EPEL)
+          if [ "$(uname -m)" = x86_64 ]; then
+            dnf install -y --nodocs --setopt=install_weak_deps=0 intel-ipsec-mb-devel
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # force fetch all history

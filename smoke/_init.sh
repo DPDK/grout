@@ -177,7 +177,7 @@ cleanup() {
 
 	if socat FILE:/dev/null UNIX-CONNECT:$GROUT_SOCK_PATH 2>/dev/null; then
 		# delete interfaces in reverse dependency order
-		for type in vlan port bond vxlan ipip bridge vrf; do
+		for type in vlan port bond vxlan ipip ipsec bridge vrf; do
 			echo interface show type $type
 		done | grcli -j | jq '.[].name' | sed 's/^/interface del /' |
 		grcli -x
@@ -492,6 +492,7 @@ _wait_grout_started() {
 
 if [ "$run_grout" = true ]; then
 	smoke_setenv ASAN_OPTIONS disable_coredump=0
+	smoke_setenv LSAN_OPTIONS suppressions=$(realpath $here/lsan.supp)
 	if [ "$use_hardware_ports" = false ]; then
 		grout_extra_options+=" -t"
 		smoke_setenv GROUT_MAX_IFACES 64

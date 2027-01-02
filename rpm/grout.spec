@@ -54,6 +54,10 @@ BuildRequires: numactl-devel
 BuildRequires: pkgconf
 BuildRequires: python3-pyelftools
 BuildRequires: rdma-core-devel
+%ifarch x86_64
+# ESP with the aesni_gcm crypto driver of DPDK
+BuildRequires: intel-ipsec-mb-devel
+%endif
 %if %{with frr} && %{without download}
 BuildRequires: frr-headers >= 10.5
 %endif
