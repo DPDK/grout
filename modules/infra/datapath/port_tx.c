@@ -117,45 +117,49 @@ static inline uint16_t tx_add_vlan(
 	return ok;
 }
 
-uint16_t tx_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+// Transmit the packets in chunks: nb_objs may exceed RTE_GRAPH_BURST_SIZE when
+// a previous node multiplied them, e.g. ip_fragment.
+static inline uint16_t tx_burst(
+	struct rte_graph *graph,
+	struct rte_node *node,
+	void **objs,
+	uint16_t nb_objs,
+	rxtx_flags_t flags
+) {
 	const struct tx_node_ctx *ctx = tx_node_ctx(node);
 	struct rte_mbuf *mbufs[RTE_GRAPH_BURST_SIZE];
-	uint16_t tx_ok;
+	uint16_t n, tx_ok, sent = 0;
 
-	if (unlikely(!tx_begin(graph, node, objs, nb_objs, 0)))
+	if (unlikely(!tx_begin(graph, node, objs, nb_objs, flags)))
 		return 0;
 
-	nb_objs = tx_add_vlan(graph, node, objs, nb_objs, mbufs);
-	if (unlikely(nb_objs == 0))
-		return 0;
+	for (uint16_t i = 0; i < nb_objs; i += n) {
+		n = RTE_MIN(nb_objs - i, RTE_GRAPH_BURST_SIZE);
 
-	tx_ok = rte_eth_tx_burst(ctx->txq.port_id, ctx->txq.queue_id, mbufs, nb_objs);
+		uint16_t ok = tx_add_vlan(graph, node, &objs[i], n, mbufs);
+		if (unlikely(ok == 0))
+			continue;
 
-	tx_finish(graph, node, (void **)mbufs, nb_objs, tx_ok, 0);
+		if (flags & RXTX_F_TXQ_SHARED)
+			rte_spinlock_lock(ctx->lock);
+		tx_ok = rte_eth_tx_burst(ctx->txq.port_id, ctx->txq.queue_id, mbufs, ok);
+		if (flags & RXTX_F_TXQ_SHARED)
+			rte_spinlock_unlock(ctx->lock);
 
-	return nb_objs;
+		tx_finish(graph, node, (void **)mbufs, ok, tx_ok, flags);
+		sent += ok;
+	}
+
+	return sent;
+}
+
+uint16_t tx_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	return tx_burst(graph, node, objs, nb_objs, 0);
 }
 
 uint16_t
 tx_shared_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
-	const struct tx_node_ctx *ctx = tx_node_ctx(node);
-	struct rte_mbuf *mbufs[RTE_GRAPH_BURST_SIZE];
-	uint16_t tx_ok;
-
-	if (unlikely(!tx_begin(graph, node, objs, nb_objs, RXTX_F_TXQ_SHARED)))
-		return 0;
-
-	nb_objs = tx_add_vlan(graph, node, objs, nb_objs, mbufs);
-	if (unlikely(nb_objs == 0))
-		return 0;
-
-	rte_spinlock_lock(ctx->lock);
-	tx_ok = rte_eth_tx_burst(ctx->txq.port_id, ctx->txq.queue_id, mbufs, nb_objs);
-	rte_spinlock_unlock(ctx->lock);
-
-	tx_finish(graph, node, (void **)mbufs, nb_objs, tx_ok, RXTX_F_TXQ_SHARED);
-
-	return nb_objs;
+	return tx_burst(graph, node, objs, nb_objs, RXTX_F_TXQ_SHARED);
 }
 
 static struct rte_node_register node = {

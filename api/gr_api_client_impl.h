@@ -262,7 +262,9 @@ long int gr_api_client_send(
 				poll(&pfd, 1, -1);
 				continue;
 			}
-			return n;
+			// A negative errno value, as documented, e.g. -EPIPE when the
+			// server went away: not -1, which callers would read as -EPERM.
+			return -errno;
 		}
 		remaining -= n;
 		while (n > 0) {
